@@ -29,6 +29,33 @@ use super::packs;
 use super::skill_store::{SkillRecord, SkillStore};
 use super::sync_metadata::{self, DeferredEditsSnapshot, DeferredSkillTagDelta, SkillMetaFile};
 
+/// Typed validation failure for caller-supplied tag facet migration actions
+/// (`AGY-W10-W2-6`), enabling exact `AppError::invalid_input` mapping without
+/// brittle substring heuristics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagFacetValidationError(pub String);
+
+impl std::fmt::Display for TagFacetValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TagFacetValidationError {}
+
+/// Typed I/O, lock, or metadata-containment failure during tag facet migration
+/// (`AGY-W10-W2-6`), enabling exact `AppError::io` mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagFacetIoError(pub String);
+
+impl std::fmt::Display for TagFacetIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TagFacetIoError {}
+
 /// Known persisted tag facet categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -443,17 +470,18 @@ fn validate_action_targets(actions: &[TagFacetMigrationAction]) -> Result<()> {
     for item in actions {
         if item.action == TagFacetMigrationActionKind::Rename {
             let Some(to) = item.to_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                bail!(
+                return Err(TagFacetValidationError(format!(
                     "Tag migration rename action for {:?} is missing a non-empty target tag",
                     item.from_tag
-                );
+                ))
+                .into());
             };
             if parse_tag(to).is_none() {
-                bail!(
+                return Err(TagFacetValidationError(format!(
                     "Invalid target tag {:?} for tag migration action {:?}",
-                    to,
-                    item.from_tag
-                );
+                    to, item.from_tag
+                ))
+                .into());
             }
         }
     }
@@ -639,6 +667,33 @@ fn apply_tag_deltas(existing_tags: &[String], deltas: &[SkillTagDelta]) -> Vec<S
     updated
 }
 
+/// Plan and apply tag facet migration inside a single `RepoLock` critical
+/// section so plan and apply cannot race (`sm-9ts.2`).
+pub fn plan_and_apply_tag_facet_migration(
+    store: &SkillStore,
+    drop_profile_tags: bool,
+) -> Result<TagFacetMigrationReport> {
+    let locked: Result<TagFacetMigrationReport> =
+        sync_metadata::with_repo_lock("migrate tag facets", || {
+            let plan = plan_tag_facet_migration(store, drop_profile_tags)?;
+            validate_action_targets(&plan.actions)?;
+            apply_tag_facet_migration_locked(store, plan.actions)
+        })
+        .map_err(|err| {
+            if err.chain().any(|c| {
+                c.is::<TagFacetValidationError>()
+                    || c.is::<TagFacetIoError>()
+                    || c.is::<rusqlite::Error>()
+                    || c.is::<std::io::Error>()
+            }) {
+                err
+            } else {
+                TagFacetIoError(format!("{err:#}")).into()
+            }
+        });
+    locked
+}
+
 /// Apply (or dry-run) a tag facet migration plan.
 ///
 /// When `dry_run == true`, validates all target tags and returns the projected
@@ -654,6 +709,10 @@ pub fn apply_tag_facet_migration(
     actions: Option<Vec<TagFacetMigrationAction>>,
     dry_run: bool,
 ) -> Result<TagFacetMigrationReport> {
+    if !dry_run && actions.is_none() {
+        return plan_and_apply_tag_facet_migration(store, false);
+    }
+
     let actions = match actions {
         Some(custom) => custom,
         None => plan_tag_facet_migration(store, false)?.actions,
@@ -708,9 +767,31 @@ pub fn apply_tag_facet_migration(
     }
 
     sync_metadata::with_repo_lock("migrate tag facets", || {
-        curation_notes::preflight_metadata_root()?;
-        let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
-        curation_notes::preflight_real_dir(&skills_meta_dir)?;
+        apply_tag_facet_migration_locked(store, actions)
+    })
+    .map_err(|err| {
+        if err.chain().any(|c| {
+            c.is::<TagFacetValidationError>()
+                || c.is::<TagFacetIoError>()
+                || c.is::<rusqlite::Error>()
+                || c.is::<std::io::Error>()
+        }) {
+            err
+        } else {
+            TagFacetIoError(format!("{err:#}")).into()
+        }
+    })
+}
+
+fn apply_tag_facet_migration_locked(
+    store: &SkillStore,
+    actions: Vec<TagFacetMigrationAction>,
+) -> Result<TagFacetMigrationReport> {
+    curation_notes::preflight_metadata_root()
+        .map_err(|err| TagFacetIoError(format!("{err:#}")))?;
+    let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
+    curation_notes::preflight_real_dir(&skills_meta_dir)
+        .map_err(|err| TagFacetIoError(format!("{err:#}")))?;
 
         let live_skills = store.get_all_skills_strict()?;
         let skills_by_id: HashMap<String, &SkillRecord> =
@@ -787,12 +868,13 @@ pub fn apply_tag_facet_migration(
                 TagFacetMigrationActionKind::DropRedundantSource
                 | TagFacetMigrationActionKind::DropLegacyProfile => {
                     if let Some((bad_path, reason)) = meta_index.unreadable_files.first() {
-                        bail!(
+                        return Err(TagFacetIoError(format!(
                             "Refusing destructive tag drop of {:?}: unreadable portable skill \
                              metadata {} ({reason})",
                             from,
                             bad_path.display()
-                        );
+                        ))
+                        .into());
                     }
 
                     let expected = authorized_skill_set(item);
@@ -814,22 +896,23 @@ pub fn apply_tag_facet_migration(
                     // `expected_skill_ids` NEVER disables authorization when any
                     // SQLite or portable disk carrier holds `from`.
                     if expected.is_empty() {
-                        bail!(
+                        return Err(TagFacetValidationError(format!(
                             "Refusing destructive drop of {:?}: migration action lists no \
                              authorized carrier skills; re-preview first",
                             from
-                        );
+                        ))
+                        .into());
                     }
                     if let Some(unexpected) = all_carriers
                         .iter()
                         .find(|id| !expected.contains(id.as_str()))
                     {
-                        bail!(
+                        return Err(TagFacetValidationError(format!(
                             "Stale tag migration plan: destructive drop of {:?} encountered \
                              unauthorized carrier skill {:?} not in approved plan; re-preview first",
-                            from,
-                            unexpected
-                        );
+                            from, unexpected
+                        ))
+                        .into());
                     }
 
                     // Revalidate pack-slug redundancy under RepoLock across all
@@ -838,11 +921,12 @@ pub fn apply_tag_facet_migration(
                         let lower = from.to_ascii_lowercase();
                         let carrier_vec: Vec<String> = all_carriers.iter().cloned().collect();
                         if !is_redundant_source_tag(&lower, &carrier_vec, &pack_slugs_by_skill) {
-                            bail!(
+                            return Err(TagFacetValidationError(format!(
                                 "Refusing to drop tag {:?}: it no longer matches the source pack \
                                  of every carrying skill",
                                 from
-                            );
+                            ))
+                            .into());
                         }
                     }
 
@@ -1100,7 +1184,6 @@ pub fn apply_tag_facet_migration(
             affected_skill_ids: affected_list,
             actions,
         })
-    })
 }
 
 #[cfg(test)]

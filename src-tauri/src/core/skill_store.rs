@@ -8,6 +8,19 @@ use std::sync::Mutex;
 use super::audit_log::{AuditDraft, AuditEntry};
 use super::crypto;
 
+static GET_ALL_SKILLS_CALL_COUNTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Reset and inspect the process-local `SkillStore::get_all_skills` call counter
+/// for single-snapshot CLI regression tests (`AGY-W10-W2-7`).
+pub fn reset_get_all_skills_call_count() {
+    GET_ALL_SKILLS_CALL_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn get_all_skills_call_count() -> usize {
+    GET_ALL_SKILLS_CALL_COUNTER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Create an OS temporary directory with owner-only (`0o700`) permissions on
 /// Unix before any files are written inside (`R2-14` security fix).
 pub(crate) fn create_private_tempdir(prefix: &str) -> Result<tempfile::TempDir> {
@@ -715,6 +728,7 @@ impl SkillStore {
     }
 
     pub fn get_all_skills(&self) -> Result<Vec<SkillRecord>> {
+        GET_ALL_SKILLS_CALL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, description, source_type, source_ref, source_ref_resolved, source_subpath,

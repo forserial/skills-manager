@@ -169,6 +169,13 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     };
 
     let mut path = strip_git_subpath(strip_slashes(raw_path));
+    // Match shipped Wave 1 (`ef0c07e1`) and frontend `src/lib/skillSource.ts:66`:
+    // strip a trailing `.git` suffix case-insensitively at most once, then trim
+    // slashes so `.../tools.git` (`repo:github.com/team/tools`),
+    // `.../tools.git.git` (`repo:github.com/team/tools.git`), and
+    // `https://git.example.org/team/tools/.git` (`repo:git.example.org/team/tools`)
+    // preserve exact shipped Wave 1 pack identities while bare `/.git` trims to
+    // empty and falls back to `unknown`.
     if path.to_ascii_lowercase().ends_with(".git") {
         path.truncate(path.len() - 4);
     }
@@ -178,6 +185,10 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     }
 
     let host = host.to_ascii_lowercase();
+    let pack_key = format!("repo:{host}/{path}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     let pack_label = if host == "github.com" {
         path.clone()
     } else {
@@ -185,7 +196,7 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     };
 
     Some(PackIdentity {
-        pack_key: format!("repo:{host}/{path}"),
+        pack_key,
         pack_label,
         pack_kind: PackKind::Repo,
         host: Some(host),
@@ -204,13 +215,16 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
     if let Some(site_idx) = segments.iter().position(|&s| s == "site") {
         if let Some(domain) = segments.get(site_idx + 1) {
             let domain = domain.to_ascii_lowercase();
-            return Some(PackIdentity {
-                pack_key: format!("site:{domain}"),
-                pack_label: domain.clone(),
-                pack_kind: PackKind::Site,
-                host: Some(domain),
-                owner_repo: None,
-            });
+            let pack_key = format!("site:{domain}");
+            if is_canonical_pack_key(&pack_key) {
+                return Some(PackIdentity {
+                    pack_key,
+                    pack_label: domain.clone(),
+                    pack_kind: PackKind::Site,
+                    host: Some(domain),
+                    owner_repo: None,
+                });
+            }
         }
     }
 
@@ -224,14 +238,19 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
     }
     // `url::Url` implements the WHATWG URL standard matching JS `new URL(trimmed).host`:
     // default ports (80/443, including leading-zero forms like `:0443`) are omitted,
-    // non-default ports are normalized numerically (`:08443` -> `:8443`), and IPv6
-    // literals keep bracketed canonical form (`[::1]`, `[2001:db8::1]:8443`) (`CODEX-W10-W1-12`).
+    // non-default ports are normalized numerically (`:08443` -> `:8443`, `:0` -> `:0`),
+    // and IPv6 literals keep bracketed canonical form (`[::1]`, `[2001:db8::1]:8443`)
+    // (`CODEX-W10-W1-12`).
     let host_with_port = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
+    let pack_key = format!("site:{host_with_port}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     Some(PackIdentity {
-        pack_key: format!("site:{host_with_port}"),
+        pack_key,
         pack_label: host_with_port.clone(),
         pack_kind: PackKind::Site,
         host: Some(host_with_port),
@@ -252,6 +271,10 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
     if trimmed.is_empty() {
         return None;
     }
+    let pack_key = format!("path:{trimmed}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     let label = trimmed
         .split('/')
         .filter(|s| !s.is_empty())
@@ -259,7 +282,7 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
         .unwrap_or(trimmed)
         .to_string();
     Some(PackIdentity {
-        pack_key: format!("path:{trimmed}"),
+        pack_key,
         pack_label: label,
         pack_kind,
         host: None,
@@ -267,8 +290,125 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
     })
 }
 
+/// Return `true` iff `key` matches a canonical pack key syntax emitted by
+/// [`derive_skill_pack`]:
+/// - `"unknown"`, `"local:import"`, `"local:folder"`
+/// - `"repo:<lowercase-host>/<lowercase-owner>/<lowercase-repo...>"`
+/// - `"site:<canonical-host[:port]>"` (validated via WHATWG `url::Url`)
+/// - `"path:<normalized-non-empty-path>"`
+///
+/// Rejects raw URLs (`https://...`), bare `owner/repo` / `host/owner/repo`,
+/// and mistyped human labels (`"Acem Tools"`).
+pub fn is_canonical_pack_key(key: &str) -> bool {
+    if key.is_empty() || key.trim() != key || key.chars().any(char::is_control) {
+        return false;
+    }
+    if matches!(key, "unknown" | "local:import" | "local:folder") {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("repo:") {
+        let Some((host, path)) = rest.split_once('/') else {
+            return false;
+        };
+        if !is_valid_host_token(host) || host != host.to_ascii_lowercase() {
+            return false;
+        }
+        if path.is_empty()
+            || path != path.to_ascii_lowercase()
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.contains("://")
+            || path.contains(['?', '#', '\\'])
+            || path.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        return !segments.is_empty()
+            && segments
+                .iter()
+                .all(|seg| !seg.is_empty() && *seg != "." && *seg != "..");
+    }
+    if let Some(rest) = key.strip_prefix("site:") {
+        if rest.is_empty()
+            || rest.contains("://")
+            || rest.contains('/')
+            || rest.contains(['?', '#', '@', '\\'])
+            || rest.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        // Split optional trailing `:<port>` without stripping `:80` or `:443`,
+        // because `parse_site_ref` preserves non-default ports for either scheme
+        // (`http://example.org:443` -> `site:example.org:443`,
+        // `https://example.org:80` -> `site:example.org:80`) (`CODEX-W10-W2-11`).
+        let (host_part, port_part) = if let Some(bracket_end) = rest.find(']') {
+            if !rest.starts_with('[') {
+                return false;
+            }
+            let after = &rest[bracket_end + 1..];
+            if after.is_empty() {
+                (rest, None)
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                (&rest[..=bracket_end], Some(port_str))
+            } else {
+                return false;
+            }
+        } else if let Some((h, p)) = rest.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (rest, None)
+        };
+        if let Some(port_str) = port_part {
+            let Ok(port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            // Accept canonical `0..=65535` (including `0`, matching `url::Url::port()`
+            // for `http://example.org:0/skill`) while rejecting zero-padded forms
+            // like `:00` or `:0443` (`CODEX-W10-W2-11`).
+            if port.to_string() != port_str {
+                return false;
+            }
+        }
+        let Ok(parsed) = url::Url::parse(&format!("http://{host_part}")) else {
+            return false;
+        };
+        if parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+        {
+            return false;
+        }
+        return parsed.host_str() == Some(host_part);
+    }
+    if let Some(rest) = key.strip_prefix("path:") {
+        return !rest.is_empty()
+            && rest.trim() == rest
+            && !rest.contains("://")
+            && !rest.contains('\\')
+            && !rest.ends_with('/');
+    }
+    false
+}
+
 /// Derive the canonical pack identity for a managed skill.
+///
+/// Invariant: every returned `PackIdentity.pack_key` satisfies
+/// [`is_canonical_pack_key`].
 pub fn derive_skill_pack(skill: &SkillRecord) -> PackIdentity {
+    let id = derive_skill_pack_inner(skill);
+    debug_assert!(
+        is_canonical_pack_key(&id.pack_key),
+        "derive_skill_pack emitted non-canonical pack_key: {:?}",
+        id.pack_key
+    );
+    id
+}
+
+fn derive_skill_pack_inner(skill: &SkillRecord) -> PackIdentity {
     let raw_ref = skill.source_ref.as_deref().map(str::trim).unwrap_or("");
     let resolved = skill
         .source_ref_resolved
@@ -581,16 +721,23 @@ pub fn summarize_packs_from_inputs(
     summaries
 }
 
-/// Load all required library signals from `store` and return sorted pack summaries.
-pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
-    let skills = store.get_all_skills()?;
-    let projections = store.list_all_skill_deployment_projections()?;
+/// Summarize packs using caller-provided `skills`, authoritative `projections`,
+/// and optional precomputed `hermes_usage` and `pack_notes` so callers reuse one
+/// consistent snapshot without redundant DB or filesystem scans (`AGY-W10-W2-1`,
+/// `AGY-W10-W2-7`, `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
+pub fn summarize_packs_with_projections(
+    store: &SkillStore,
+    skills: &[SkillRecord],
+    projections: &[SkillDeploymentProjection],
+    preloaded_hermes_usage: Option<&HashMap<String, usage_signals::HermesUsageSummary>>,
+    preloaded_pack_notes: Option<&HashMap<String, String>>,
+) -> Result<Vec<PackSummaryDto>> {
     let mut deployments_by_skill: HashMap<String, Vec<SkillDeploymentProjection>> = HashMap::new();
     for proj in projections {
         deployments_by_skill
             .entry(proj.skill_id.clone())
             .or_default()
-            .push(proj);
+            .push(proj.clone());
     }
 
     let skills_in_any_preset = compute_skills_in_any_preset(store)?;
@@ -604,23 +751,44 @@ pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
         .filter(|m| m.moved_count > 0)
         .map(|m| m.skill_id)
         .collect();
-    let hermes_used_skill_ids: HashSet<String> =
-        usage_signals::collect_hermes_usage_for_skills(store, &skills)
-            .into_iter()
-            .filter(|(_, summary)| summary.use_count > 0)
-            .map(|(skill_id, _)| skill_id)
-            .collect();
-    let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+    let owned_usage;
+    let usage_ref = match preloaded_hermes_usage {
+        Some(map) => map,
+        None => {
+            owned_usage = usage_signals::collect_hermes_usage_for_skills(store, skills);
+            &owned_usage
+        }
+    };
+    let hermes_used_skill_ids: HashSet<String> = usage_ref
+        .iter()
+        .filter(|(_, summary)| summary.use_count > 0)
+        .map(|(skill_id, _)| skill_id.clone())
+        .collect();
+    let owned_pack_notes;
+    let pack_notes_ref = match preloaded_pack_notes {
+        Some(notes) => notes,
+        None => {
+            owned_pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+            &owned_pack_notes
+        }
+    };
 
     Ok(summarize_packs_from_inputs(
-        &skills,
+        skills,
         &deployments_by_skill,
         &skills_in_any_preset,
         &evaluated_skill_ids,
         &watched_moved_skill_ids,
         &hermes_used_skill_ids,
-        &pack_notes,
+        pack_notes_ref,
     ))
+}
+
+/// Load all required library signals from `store` and return sorted pack summaries.
+pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
+    let skills = store.get_all_skills()?;
+    let projections = store.list_all_skill_deployment_projections()?;
+    summarize_packs_with_projections(store, &skills, &projections, None, None)
 }
 
 #[cfg(test)]
@@ -1008,5 +1176,151 @@ mod tests {
             })
             .unwrap();
         assert!(summarize_packs(&repo.store).is_err());
+    }
+
+    #[test]
+    fn r1_canonical_pack_key_validator_accepts_canonical_and_rejects_raw_urls_and_typos() {
+        for valid in [
+            "unknown",
+            "local:import",
+            "local:folder",
+            "repo:git.example.com/tools",
+            "repo:github.com/acme/tools",
+            "repo:github.com/team/tools.git",
+            "repo:github.com/team/.git",
+            "repo:gitlab.com/group/sub/repo",
+            "site:example.com",
+            "site:example.org:0",
+            "site:example.org:443",
+            "site:example.org:80",
+            "site:example.com:8443",
+            "site:example.org:65535",
+            "site:[::1]",
+            "site:[::1]:8443",
+            "path:/home/user/skills",
+            "path:C:/Users/dev/skills",
+        ] {
+            assert!(
+                is_canonical_pack_key(valid),
+                "expected canonical pack key to be accepted: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "https://github.com/acme/tools",
+            "http://example.com",
+            "github.com/acme/tools",
+            "acme/tools",
+            "Acem Tools",
+            "typo-label",
+            "repo:github.com/acme/tools.GIT",
+            "repo:GitHub.com/acme/tools",
+            "repo:github.com/",
+            "repo:github.com/acme/tools?ref=main",
+            "repo:github.com/acme/../tools",
+            "site:example.com/path",
+            "site:example.com:0443",
+            "site:example.com:00",
+            "site:EXAMPLE.COM",
+            "site:https://example.com",
+            "path:",
+            "path:https://example.com/a",
+            "path:/trailing/slash/",
+            "path:C:\\windows\\slashes",
+            "repo:github.com/acme/tools\n",
+        ] {
+            assert!(
+                !is_canonical_pack_key(invalid),
+                "expected non-canonical pack key to be rejected: {invalid:?}"
+            );
+        }
+
+        // Every pack key produced by `derive_skill_pack` must round-trip through
+        // `is_canonical_pack_key` (`CODEX-W10-W2-11`), preserving shipped Wave 1
+        // and frontend `skillSource.ts:66` single `.git` suffix parity.
+        let make_rec = |source_type: &str, source_ref: Option<&str>| SkillRecord {
+            id: "s-rt".to_string(),
+            name: "rt".to_string(),
+            description: None,
+            source_type: source_type.to_string(),
+            source_ref: source_ref.map(str::to_string),
+            source_ref_resolved: source_ref.map(str::to_string),
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: "/lib/s-rt".to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "up_to_date".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://github.com/team/tools.git"))).pack_key,
+            "repo:github.com/team/tools"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://github.com/team/tools.git.git")))
+                .pack_key,
+            "repo:github.com/team/tools.git"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec(
+                "git",
+                Some("https://git.example.org/team/tools/.git")
+            ))
+            .pack_key,
+            "repo:git.example.org/team/tools"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://git.example.org/.git"))).pack_key,
+            "unknown"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("git@github.com:.git"))).pack_key,
+            "unknown"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("git@github.com:team/.git.git"))).pack_key,
+            "repo:github.com/team/.git"
+        );
+
+        let cases: &[(&str, Option<&str>)] = &[
+            ("git", Some("https://git.example.com/tools.git")),
+            ("git", Some("https://git.example.org/team/tools/.git")),
+            ("git", Some("https://git.example.org/.git")),
+            ("git", Some("https://github.com/team/tools.git.git")),
+            ("git", Some("git@github.com:.git")),
+            ("git", Some("git@github.com:team/.git")),
+            ("git", Some("git@github.com:team/.git.git")),
+            ("git", Some("https://github.com/acme/tools.git")),
+            ("git", Some("https://gitlab.com/group/sub/tools.git")),
+            ("well-known", Some("http://example.org:0/skill")),
+            ("well-known", Some("http://example.org:443/skill")),
+            ("well-known", Some("https://example.org:80/skill")),
+            ("well-known", Some("https://example.org:0443/skill")),
+            ("well-known", Some("https://example.org:65535/skill")),
+            ("well-known", Some("https://[::1]:8443/skill")),
+            ("import", Some("C:\\Users\\dev\\skills-pack")),
+            ("import", Some("https://not-a-local-path.example.com/x")),
+            ("import", None),
+            ("local", None),
+            ("unknown", None),
+        ];
+        for (source_type, source_ref) in cases {
+            let rec = make_rec(source_type, *source_ref);
+            let derived = derive_skill_pack(&rec);
+            assert!(
+                is_canonical_pack_key(&derived.pack_key),
+                "derived pack_key {:?} from ({source_type:?}, {source_ref:?}) must pass is_canonical_pack_key",
+                derived.pack_key
+            );
+        }
     }
 }

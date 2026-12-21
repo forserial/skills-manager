@@ -89,13 +89,18 @@ fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &st
 /// an empty one. Never written back: the skills table stays upstream's.
 pub(crate) fn live_content_hash(central_path: &str, db_hash: Option<String>) -> Option<String> {
     let dir = Path::new(central_path);
-    if !dir.is_dir() {
-        return db_hash;
-    }
-    match content_hash::hash_directory(dir) {
+    let resolved_dir = match super::skill_identity::resolve_path_non_waking(dir, true, false) {
+        super::skill_identity::NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        _ => return db_hash,
+    };
+    match content_hash::hash_directory(&resolved_dir) {
         Ok(hash) => Some(hash),
         Err(e) => {
-            log::warn!("could not hash {}: {e}", dir.display());
+            log::warn!("could not hash {}: {e}", resolved_dir.display());
             db_hash
         }
     }
@@ -328,6 +333,121 @@ impl SkillStore {
             })
             .collect())
     }
+
+    /// Single-skill latest successful library evaluation with `verdict`, `agent`,
+    /// and non-waking `stale` check in one SQL query and at most one guarded
+    /// directory hash (`CODEX-W10-W2-10`).
+    pub fn latest_enriched_evaluation_for_skill(
+        &self,
+        skill_id: &str,
+    ) -> Result<Option<EnrichedEvaluationSummary>> {
+        let row = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT e.skill_id, e.id, e.grade, e.score_value, e.score_max,
+                        e.result_json, e.agent, e.skill_content_hash, e.finished_at,
+                        s.central_path, s.content_hash
+                 FROM skill_evaluations e JOIN skills s ON s.id = e.skill_id
+                 WHERE e.skill_id = ?1 AND e.status = 'succeeded'
+                   AND COALESCE(e.subject, 'library') = 'library'
+                 ORDER BY e.started_at DESC, e.id DESC
+                 LIMIT 1",
+                params![skill_id],
+                map_enriched_summary_row,
+            )
+            .optional()?
+        };
+        Ok(row.map(|(mut summary, recorded, location)| {
+            let current = live_content_hash(&location.central_path, location.db_hash);
+            summary.stale = is_stale(&recorded, Some(&current));
+            summary
+        }))
+    }
+
+    /// Library-wide latest successful evaluations with `verdict`, `agent`, and
+    /// single-pass non-waking `stale` check (`CODEX-W10-W2-10`).
+    pub fn latest_enriched_evaluation_summaries(&self) -> Result<Vec<EnrichedEvaluationSummary>> {
+        let rows = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.skill_id, e.id, e.grade, e.score_value, e.score_max,
+                        e.result_json, e.agent, e.skill_content_hash, e.finished_at,
+                        s.central_path, s.content_hash
+                 FROM skill_evaluations e JOIN skills s ON s.id = e.skill_id
+                 WHERE e.id = (
+                     SELECT latest.id FROM skill_evaluations latest
+                     WHERE latest.skill_id = e.skill_id AND latest.status = 'succeeded'
+                       AND {LIBRARY_SUBJECT_SQL}
+                     ORDER BY latest.started_at DESC, latest.id DESC
+                     LIMIT 1
+                 )
+                 ORDER BY e.skill_id"
+            ))?;
+            let rows = stmt.query_map([], map_enriched_summary_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let mut skills = HashMap::with_capacity(rows.len());
+        let mut summaries = Vec::with_capacity(rows.len());
+        for (summary, recorded, location) in rows {
+            skills.insert(summary.skill_id.clone(), location);
+            summaries.push((summary, recorded));
+        }
+        let current = live_hashes(skills);
+        Ok(summaries
+            .into_iter()
+            .map(|(mut summary, recorded)| {
+                summary.stale = is_stale(&recorded, current.get(&summary.skill_id));
+                summary
+            })
+            .collect())
+    }
+}
+
+/// Latest successful library evaluation summary enriched with `verdict` and
+/// `agent` in one SQLite query (`CODEX-W10-W2-10`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnrichedEvaluationSummary {
+    pub skill_id: String,
+    pub evaluation_id: String,
+    pub grade: Option<String>,
+    pub score_value: Option<f64>,
+    pub score_max: Option<f64>,
+    pub verdict: Option<String>,
+    pub stale: bool,
+    pub finished_at: i64,
+    pub agent: Option<String>,
+}
+
+fn extract_verdict_from_result_json(result_json: Option<String>) -> Option<String> {
+    let raw = result_json?;
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("verdict")?.as_str().map(str::to_string))
+}
+
+fn map_enriched_summary_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(EnrichedEvaluationSummary, Option<String>, SkillLocation)> {
+    let result_json: Option<String> = row.get(5)?;
+    let agent: Option<String> = row.get(6)?;
+    let recorded: Option<String> = row.get(7)?;
+    let summary = EnrichedEvaluationSummary {
+        skill_id: row.get(0)?,
+        evaluation_id: row.get(1)?,
+        grade: row.get(2)?,
+        score_value: row.get(3)?,
+        score_max: row.get(4)?,
+        verdict: extract_verdict_from_result_json(result_json),
+        stale: false,
+        finished_at: row.get(8)?,
+        agent,
+    };
+    let location = SkillLocation {
+        central_path: row.get(9)?,
+        db_hash: row.get(10)?,
+    };
+    Ok((summary, recorded, location))
 }
 
 #[cfg(test)]
@@ -760,5 +880,78 @@ mod tests {
         assert!(!summaries[0].stale);
         assert_eq!(summaries[1].skill_id, "b");
         assert!(summaries[1].stale);
+    }
+
+    #[test]
+    fn r1_codex10_single_skill_evaluation_query_and_non_waking_hash_never_probe_offline_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SkillStore::new(&tmp.path().join("test.db")).unwrap();
+
+        let local_dir = tmp.path().join("local-skill");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        std::fs::write(local_dir.join("SKILL.md"), "---\nname: local\n---\n").unwrap();
+        let local_hash = crate::core::content_hash::hash_directory(&local_dir).unwrap();
+
+        let offline_root = tmp.path().join("offline-wsl-root");
+        let offline_skill_dir = offline_root.join("offline-skill");
+        std::fs::create_dir_all(&offline_skill_dir).unwrap();
+        std::fs::write(offline_skill_dir.join("SKILL.md"), "---\nname: offline\n---\n").unwrap();
+
+        let mut s_local = skill("s-local", &local_hash);
+        s_local.central_path = local_dir.to_string_lossy().to_string();
+        let mut s_offline = skill("s-offline", "offline-h1");
+        s_offline.central_path = offline_skill_dir.to_string_lossy().to_string();
+        store.insert_skill(&s_local).unwrap();
+        store.insert_skill(&s_offline).unwrap();
+
+        store
+            .insert_evaluation(&evaluation(
+                "e-local",
+                "s-local",
+                &local_hash,
+                10,
+                EvaluationStatus::Succeeded,
+                "A",
+            ))
+            .unwrap();
+        store
+            .insert_evaluation(&evaluation(
+                "e-offline",
+                "s-offline",
+                "offline-h1",
+                20,
+                EvaluationStatus::Succeeded,
+                "B",
+            ))
+            .unwrap();
+
+        let _offline_guard =
+            crate::core::skill_identity::OfflineRootGuard::new(vec![offline_root.clone()]);
+        let fs_log = crate::core::skill_identity::FsAccessLogGuard::start();
+
+        let single = store
+            .latest_enriched_evaluation_for_skill("s-local")
+            .unwrap()
+            .expect("local skill evaluation");
+        assert_eq!(single.grade.as_deref(), Some("A"));
+        assert_eq!(single.verdict.as_deref(), Some("ok"));
+        assert_eq!(single.agent.as_deref(), Some("claude_code"));
+        assert!(!single.stale);
+
+        let all = store.latest_enriched_evaluation_summaries().unwrap();
+        assert_eq!(all.len(), 2);
+
+        let touched = fs_log.snapshot();
+        let offline_norm = crate::core::target_registry::normalize_platform_dir_key(
+            &offline_root.to_string_lossy(),
+        );
+        assert!(
+            touched.iter().all(|p| {
+                let norm =
+                    crate::core::target_registry::normalize_platform_dir_key(&p.to_string_lossy());
+                !norm.starts_with(&offline_norm)
+            }),
+            "evaluation queries must perform 0 probes inside offline root {offline_norm}; touched={touched:?}"
+        );
     }
 }

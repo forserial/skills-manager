@@ -15,6 +15,7 @@ use crate::core::deployment_diagnostics::{
 };
 use crate::core::error::TargetConflictDetail;
 use crate::core::repo_lock::RepoLock;
+use crate::core::skill_identity::{self, NonWakingPathStatus, PhysicalEntryId};
 use crate::core::skill_store::{ProjectRecord, SkillRecord, SkillStore};
 use crate::core::target_registry::{
     self, DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord, TargetKind,
@@ -193,15 +194,109 @@ pub(crate) fn scan_workspace_with_report(
     configs: &[project_scanner::AgentSkillConfig],
 ) -> project_scanner::WorkspaceScanReport {
     if rec.workspace_type == "linked" {
-        return project_scanner::scan_linked_workspace(
-            Path::new(&rec.path),
-            rec.disabled_path.as_deref().map(Path::new),
-            &linked_workspace_agent_key(rec),
-            &linked_workspace_agent_name(rec),
+        let agent_key = linked_workspace_agent_key(rec);
+        let agent_name = linked_workspace_agent_name(rec);
+        let enabled_resolved =
+            match skill_identity::resolve_path_non_waking(Path::new(&rec.path), true, false) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path,
+                    is_dir: true,
+                    ..
+                } => resolved_path,
+                _ => {
+                    return project_scanner::WorkspaceScanReport {
+                        root_accessible: false,
+                        ..Default::default()
+                    };
+                }
+            };
+
+        let mut report = project_scanner::scan_linked_workspace_single_root(
+            &enabled_resolved,
+            true,
+            &agent_key,
+            &agent_name,
             true,
         );
+
+        if let Some(disabled_raw) = rec
+            .disabled_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match skill_identity::resolve_path_non_waking(Path::new(disabled_raw), true, true) {
+                NonWakingPathStatus::Resolved {
+                    resolved_path: disabled_resolved,
+                    is_dir: true,
+                    ..
+                } => {
+                    let disabled_report = project_scanner::scan_linked_workspace_single_root(
+                        &disabled_resolved,
+                        false,
+                        &agent_key,
+                        &agent_name,
+                        true,
+                    );
+                    report.skills.extend(disabled_report.skills);
+                    report.dangling_links.extend(disabled_report.dangling_links);
+                    report.dir_reports.extend(disabled_report.dir_reports);
+                }
+                NonWakingPathStatus::MissingTail { .. } => {}
+                NonWakingPathStatus::UnavailableOffline { reason }
+                | NonWakingPathStatus::IoError(reason) => {
+                    report.dir_reports.push(project_scanner::DirScanReport {
+                        agent: agent_key,
+                        relative_skills_dir: disabled_raw.to_string(),
+                        complete: false,
+                        error: Some(reason),
+                    });
+                }
+                NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                    report.dir_reports.push(project_scanner::DirScanReport {
+                        agent: agent_key,
+                        relative_skills_dir: disabled_raw.to_string(),
+                        complete: false,
+                        error: Some(format!(
+                            "disabled skills root exceeded symlink hop limit or looped: {disabled_raw}"
+                        )),
+                    });
+                }
+                NonWakingPathStatus::Broken { .. }
+                | NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+                    report.dir_reports.push(project_scanner::DirScanReport {
+                        agent: agent_key,
+                        relative_skills_dir: disabled_raw.to_string(),
+                        complete: false,
+                        error: Some(format!(
+                            "disabled skills root is not an accessible directory: {disabled_raw}"
+                        )),
+                    });
+                }
+            }
+        }
+
+        report
+            .skills
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        return report;
     }
-    project_scanner::scan_project_workspace(Path::new(&rec.path), configs)
+
+    let project_resolved =
+        match skill_identity::resolve_path_non_waking(Path::new(&rec.path), true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => resolved_path,
+            _ => {
+                return project_scanner::WorkspaceScanReport {
+                    root_accessible: false,
+                    ..Default::default()
+                };
+            }
+        };
+    project_scanner::scan_project_workspace(&project_resolved, configs)
 }
 
 pub(crate) fn read_workspace_skills(
@@ -317,7 +412,9 @@ fn detect_deployment_mode(path: &Path) -> &'static str {
 pub(crate) struct CenterSkillIndex<'a> {
     by_id: HashMap<&'a str, &'a SkillRecord>,
     canonical_by_id: HashMap<&'a str, PathBuf>,
+    physical_by_id: HashMap<&'a str, PhysicalEntryId>,
     by_canonical_central: HashMap<PathBuf, &'a SkillRecord>,
+    by_physical_central: HashMap<PhysicalEntryId, &'a SkillRecord>,
     by_raw_source_ref: HashMap<&'a str, &'a SkillRecord>,
     by_canonical_source_ref: HashMap<PathBuf, &'a SkillRecord>,
     by_unique_hash: HashMap<&'a str, Option<&'a SkillRecord>>,
@@ -329,7 +426,9 @@ impl<'a> CenterSkillIndex<'a> {
     pub(crate) fn new(all_managed: &'a [SkillRecord]) -> Self {
         let mut by_id = HashMap::with_capacity(all_managed.len());
         let mut canonical_by_id = HashMap::with_capacity(all_managed.len());
+        let mut physical_by_id = HashMap::with_capacity(all_managed.len());
         let mut by_canonical_central = HashMap::with_capacity(all_managed.len());
+        let mut by_physical_central = HashMap::with_capacity(all_managed.len());
         let mut by_raw_source_ref = HashMap::new();
         let mut by_canonical_source_ref = HashMap::new();
         let mut by_unique_hash: HashMap<&'a str, Option<&'a SkillRecord>> = HashMap::new();
@@ -339,19 +438,27 @@ impl<'a> CenterSkillIndex<'a> {
         for managed in all_managed {
             by_id.insert(managed.id.as_str(), managed);
 
-            if let Ok(canon) = dunce::canonicalize(&managed.central_path) {
+            if let Some(canon) =
+                skill_identity::canonicalize_dir_non_waking(Path::new(&managed.central_path))
+            {
+                if let Some(pid) = skill_identity::physical_entry_id_non_waking(&canon) {
+                    physical_by_id.insert(managed.id.as_str(), pid);
+                    by_physical_central.entry(pid).or_insert(managed);
+                }
                 canonical_by_id.insert(managed.id.as_str(), canon.clone());
                 by_canonical_central.entry(canon).or_insert(managed);
             }
 
             if let Some(source_ref) = managed.source_ref.as_deref() {
                 by_raw_source_ref.entry(source_ref).or_insert(managed);
-                // Avoid filesystem syscalls on git/http URLs.
+                // Avoid filesystem syscalls on git/http URLs and offline roots.
                 let looks_like_url = source_ref.starts_with("http://")
                     || source_ref.starts_with("https://")
                     || source_ref.starts_with("git@");
                 if !looks_like_url {
-                    if let Ok(canon) = dunce::canonicalize(source_ref) {
+                    if let Some(canon) =
+                        skill_identity::canonicalize_existing_non_waking(Path::new(source_ref))
+                    {
                         by_canonical_source_ref.entry(canon).or_insert(managed);
                     }
                 }
@@ -380,7 +487,9 @@ impl<'a> CenterSkillIndex<'a> {
         Self {
             by_id,
             canonical_by_id,
+            physical_by_id,
             by_canonical_central,
+            by_physical_central,
             by_raw_source_ref,
             by_canonical_source_ref,
             by_unique_hash,
@@ -393,22 +502,49 @@ impl<'a> CenterSkillIndex<'a> {
         self.by_id.get(id).copied()
     }
 
-    /// Match a symlink or junction strictly by its canonical destination inside
-    /// the central library (`CODEX-12`): never falls back to name/hash heuristics.
+    /// Match a symlink or junction strictly by its non-waking physical/canonical
+    /// destination inside the central library (`CODEX-12`, `CODEX-W10-W2-4`):
+    /// never falls back to name/hash heuristics.
     pub(crate) fn match_symlink_to_center(&self, skill_path: &Path) -> Option<&'a SkillRecord> {
-        let resolved = dunce::canonicalize(skill_path).ok()?;
-        self.by_canonical_central.get(&resolved).copied()
+        let resolved = match skill_identity::resolve_path_non_waking(skill_path, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => resolved_path,
+            _ => return None,
+        };
+        if let Some(pid) = skill_identity::physical_entry_id_non_waking(&resolved) {
+            if let Some(managed) = self.by_physical_central.get(&pid).copied() {
+                return Some(managed);
+            }
+        }
+        let canon = skill_identity::canonicalize_dir_non_waking(&resolved)?;
+        self.by_canonical_central.get(&canon).copied()
     }
 
     /// Check whether a symlink or junction still points to the bound managed
-    /// skill's canonical central directory.
+    /// skill's physical/canonical central directory.
     pub(crate) fn symlink_matches_skill(&self, skill_path: &Path, skill_id: &str) -> bool {
+        let resolved = match skill_identity::resolve_path_non_waking(skill_path, true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => resolved_path,
+            _ => return false,
+        };
+        if let (Some(expected_pid), Some(actual_pid)) = (
+            self.physical_by_id.get(skill_id),
+            skill_identity::physical_entry_id_non_waking(&resolved),
+        ) {
+            return expected_pid == &actual_pid;
+        }
         let Some(expected) = self.canonical_by_id.get(skill_id) else {
             return false;
         };
-        dunce::canonicalize(skill_path)
-            .ok()
-            .is_some_and(|resolved| &resolved == expected)
+        skill_identity::canonicalize_dir_non_waking(&resolved)
+            .is_some_and(|canon| &canon == expected)
     }
 
     /// Heuristic library match for copy-mode directories (same precedence as
@@ -420,7 +556,7 @@ impl<'a> CenterSkillIndex<'a> {
         if let Some(managed) = self.by_raw_source_ref.get(skill.path.as_str()).copied() {
             return Some(managed);
         }
-        if let Ok(canon) = dunce::canonicalize(&skill.path) {
+        if let Some(canon) = skill_identity::canonicalize_dir_non_waking(Path::new(&skill.path)) {
             if let Some(managed) = self.by_canonical_source_ref.get(&canon).copied() {
                 return Some(managed);
             }
@@ -1183,6 +1319,196 @@ pub(crate) fn reconcile_project_deployments_from_scan(
 /// Device-local setting marking that initial post-v10 project reconciliation has
 /// scanned every registered project at least once while accessible (`CODEX-23`).
 const PROJECTS_V10_RECONCILED_KEY: &str = "projects_v10_reconciled";
+
+/// Result of loading authoritative unified deployment projections across SQLite
+/// plus (when `projects_v10_reconciled != "1"`) strictly read-only, non-waking
+/// in-memory synthesis of registered projects and linked workspaces
+/// (`AGY-W10-W2-1`, `CODEX-W10-W2-1`, `CODEX-W10-W2-4`, `CODEX-W10-W2-5`).
+#[derive(Debug, Clone)]
+pub struct ReadOnlyProjectionsReport {
+    pub projections: Vec<target_registry::SkillDeploymentProjection>,
+    pub projects_v10_reconciled: bool,
+    pub has_uninspected_offline_project_root: bool,
+    pub incomplete_project_evidence: bool,
+    pub uninspected_project_ids: Vec<String>,
+    pub scanned_project_roots: usize,
+}
+
+static READ_ONLY_PROJECT_SCAN_COUNTER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Reset and read the process-local read-only project scan counter for
+/// single-snapshot regression tests (`AGY-W10-W2-7`, `CODEX-W10-W2-8`).
+pub fn reset_read_only_project_scan_count() {
+    READ_ONLY_PROJECT_SCAN_COUNTER.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn read_only_project_scan_count() -> usize {
+    READ_ONLY_PROJECT_SCAN_COUNTER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Authoritative, strictly read-only unified deployment projection loader.
+///
+/// Never writes to SQLite and never wakes stopped WSL distributions or offline
+/// roots. Uses the exact same `CenterSkillIndex` physical-link / unambiguous-copy
+/// rules and recursive per-root linked-workspace scan as full reconciliation.
+pub fn load_authoritative_deployment_projections_read_only(
+    store: &SkillStore,
+    all_managed: &[SkillRecord],
+) -> Result<ReadOnlyProjectionsReport, AppError> {
+    let mut projections = store
+        .list_all_skill_deployment_projections()
+        .map_err(AppError::db)?;
+    let projects_v10_reconciled = store
+        .get_setting(PROJECTS_V10_RECONCILED_KEY)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if projects_v10_reconciled {
+        return Ok(ReadOnlyProjectionsReport {
+            projections,
+            projects_v10_reconciled: true,
+            has_uninspected_offline_project_root: false,
+            incomplete_project_evidence: false,
+            uninspected_project_ids: Vec::new(),
+            scanned_project_roots: 0,
+        });
+    }
+
+    let projects = store.get_all_projects().map_err(AppError::db)?;
+    if projects.is_empty() {
+        return Ok(ReadOnlyProjectionsReport {
+            projections,
+            projects_v10_reconciled: false,
+            has_uninspected_offline_project_root: false,
+            incomplete_project_evidence: false,
+            uninspected_project_ids: Vec::new(),
+            scanned_project_roots: 0,
+        });
+    }
+
+    let index = CenterSkillIndex::new(all_managed);
+    let configs = agent_skill_configs(store);
+    let mut has_uninspected_offline_project_root = false;
+    let mut uninspected_project_ids = Vec::new();
+    let mut scanned_project_roots = 0usize;
+
+    for project in &projects {
+        scanned_project_roots += 1;
+        READ_ONLY_PROJECT_SCAN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let scan = scan_workspace_with_report(project, &configs);
+        if !scan.root_accessible || !scan.is_complete() {
+            has_uninspected_offline_project_root = true;
+            uninspected_project_ids.push(project.id.clone());
+        }
+        if !scan.root_accessible {
+            continue;
+        }
+
+        let target_kind = if project.workspace_type == "linked" {
+            TargetKind::LinkedWorkspace
+        } else {
+            TargetKind::ProjectDir
+        };
+
+        // Mirror `reconcile_single_target_entries_in_conn`: when both an
+        // enabled and disabled entry share a normalized `(target_id, rel_path)`,
+        // the enabled entry wins.
+        let mut effective_by_slot: std::collections::BTreeMap<
+            (String, String),
+            (&project_scanner::ProjectSkillInfo, String),
+        > = std::collections::BTreeMap::new();
+
+        for item in &scan.skills {
+            let rel_skills_dir = configs
+                .iter()
+                .find(|c| c.key == item.agent)
+                .map(|c| c.relative_skills_dir.as_str())
+                .unwrap_or(&item.agent);
+            let target_id = if target_kind == TargetKind::LinkedWorkspace {
+                format!("linked:{}", project.id)
+            } else {
+                target_registry::project_dir_target_id(&project.id, rel_skills_dir)
+            };
+            let target_skills_dir = if target_kind == TargetKind::LinkedWorkspace {
+                project.path.clone()
+            } else {
+                Path::new(&project.path)
+                    .join(rel_skills_dir)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let rel_path = target_registry::normalize_relative_path(
+                if item.relative_path.trim().is_empty() {
+                    &item.dir_name
+                } else {
+                    &item.relative_path
+                },
+            );
+            let slot_key = (target_id, rel_path.to_ascii_lowercase());
+            match effective_by_slot.get(&slot_key) {
+                Some(&(prev, _)) if !prev.enabled && item.enabled => {
+                    effective_by_slot.insert(slot_key, (item, target_skills_dir));
+                }
+                None => {
+                    effective_by_slot.insert(slot_key, (item, target_skills_dir));
+                }
+                _ => {}
+            }
+        }
+
+        for ((target_id, _), (item, target_skills_dir)) in effective_by_slot {
+            let mode = detect_deployment_mode(Path::new(&item.path));
+            let Some(matched) = index.match_skill(item, mode) else {
+                continue;
+            };
+            let rel_path = target_registry::normalize_relative_path(
+                if item.relative_path.trim().is_empty() {
+                    &item.dir_name
+                } else {
+                    &item.relative_path
+                },
+            );
+            let already_present = projections.iter().any(|existing| {
+                existing.skill_id == matched.id
+                    && existing.target_id == target_id
+                    && existing.relative_path.eq_ignore_ascii_case(&rel_path)
+            });
+            if already_present {
+                continue;
+            }
+            projections.push(target_registry::SkillDeploymentProjection {
+                id: format!("ro:{}:{target_id}:{rel_path}", matched.id),
+                skill_id: matched.id.clone(),
+                target_id,
+                target_kind,
+                agent_key: item.agent.clone(),
+                instance_key: None,
+                display_name: format!("{} ({})", project.name, item.agent_display_name),
+                project_id: Some(project.id.clone()),
+                project_name: Some(project.name.clone()),
+                relative_path: rel_path,
+                target_path: item.path.clone(),
+                mode: mode.to_string(),
+                enabled: item.enabled,
+                target_enabled: true,
+                target_skills_dir,
+                status: "ok".to_string(),
+                synced_at: None,
+            });
+        }
+    }
+
+    Ok(ReadOnlyProjectionsReport {
+        projections,
+        projects_v10_reconciled: false,
+        has_uninspected_offline_project_root,
+        incomplete_project_evidence: has_uninspected_offline_project_root,
+        uninspected_project_ids,
+        scanned_project_roots,
+    })
+}
 
 /// Ensure existing registered projects (e.g. upgraded from v9 -> v10 without disk I/O
 /// during SQLite migration) have been reconciled into `deployment_targets` and

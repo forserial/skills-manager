@@ -1207,6 +1207,15 @@ pub fn run() {
             commands::evaluation::get_skill_evaluations,
             commands::evaluation::get_evaluation_summaries,
             commands::evaluation::list_agent_runners,
+            // Curation: packs, tag facets, portable notes & Hermes usage (Stage 2 Track 4, sm-9ts.2)
+            commands::curation::list_skill_packs,
+            commands::curation::get_hermes_usage_signals,
+            commands::curation::get_curation_notes,
+            commands::curation::set_curation_note,
+            commands::curation::clear_curation_note,
+            commands::curation::prune_unused_pack_curation_notes,
+            commands::curation::preview_tag_facet_migration,
+            commands::curation::apply_tag_facet_migration,
             // Unified targets, inbox & two-way target sync (Stage 2 Track 3, sm-w5y.4/5/6)
             commands::target_sync::classify_deployment_sync,
             commands::target_sync::classify_target_deployments,

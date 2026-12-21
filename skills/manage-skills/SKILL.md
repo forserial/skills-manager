@@ -362,8 +362,10 @@ device's content) or `untracked` (a local skill: no upstream, no baseline).
 Treat `baseline_suspect` like `baseline_unknown`.
 
 ```bash
-"$SM" --json skills status <skill>     # baseline {revision, origin, recorded_at, file_count};
-                                       # local_changes {state, baseline_revision, files: [{path, state}]}
+"$SM" --json skills status <skill>              # compact: deployed or installed+enabled agents + agents_omitted_count;
+                                                # baseline {revision, origin, recorded_at, file_count};
+                                                # local_changes {state, baseline_revision, files: [{path, state}]}
+"$SM" --json skills status <skill> --all-agents # full agent table (agents_omitted_count: 0)
 "$SM" --json skills list --modified    # only edited skills; rows gain local_change_count,
                                        # baseline_known and local_state
 "$SM" --json skills diff <skill> --local   # the library copy against its baseline, file by file
@@ -470,6 +472,7 @@ change the skill's own source.
 "$SM" --json skills watch add <skill> --git-url owner/repo --subpath skills/x --note "lifted the retry loop"
 "$SM" --json skills watch add <skill> --git-url https://github.com/o/r/tree/main/skills/x --revision <sha>
 "$SM" --json skills watch list <skill> --check      # `moved` per entry; --check resolves the remotes first
+"$SM" --json skills watch list --all [--moved]     # all watched skills across the library (read-only)
 "$SM" --json skills watch seen <skill> <watch-id>   # "I have looked": moved clears
 "$SM" --json skills watch remove <skill> <watch-id>
 "$SM" --json skills fork <skill> --as <new-name>    # a local copy watching the original's git source
@@ -584,7 +587,8 @@ Remove deletes the central-library copy, all synced targets across agents, and t
 "$SM" skills undeploy <skill> --agent codex
 "$SM" skills deploy <skill-a> <skill-b> --agent codex --dry-run
 "$SM" skills deploy <skill> --agent claude_code --agent codex
-"$SM" --json skills status <skill>
+"$SM" --json skills status <skill>              # compact: deployed or installed+enabled agents + agents_omitted_count
+"$SM" --json skills status <skill> --all-agents # full agent table (agents_omitted_count: 0)
 
 # Unified targets: shared:user_agents (~/.agents/skills), Hermes profiles, WSL targets, projects
 "$SM" skills deploy <skill>... --target shared:user_agents [--dry-run]
@@ -779,19 +783,51 @@ when there are any, with a list that adopts one at a time and the same warning.
 "$SM" skills tag delete obsolete --yes
 "$SM" skills tag list <skill>   # tags on one skill
 "$SM" skills tag list           # all distinct tags
+"$SM" --json skills tag migrate-facets --dry-run                    # preview facet:value migration + redundant source-pack drops
+"$SM" --json skills tag migrate-facets [--drop-profile-tags]        # apply atomically under RepoLock
 ```
 
-Useful organization queries:
+Useful organization & curation queries (all read-only, zero-footprint):
 
 ```bash
 "$SM" --json skills list --untagged
 "$SM" --json skills list --no-preset
+"$SM" --json skills list --dormant              # 0 active deployments across all target kinds AND 0 presets
+"$SM" --json skills list --pack <pack-key>      # canonical pack_key or unique pack label
+"$SM" --json skills list --grade <A|B|C|D|F|ungraded|stale>
+"$SM" --json skills list --watched              # has watched upstream(s)
+"$SM" --json skills list --watched-moved        # watched upstream moved
+"$SM" --json skills list --facet <domain|workflow|origin|custom|unfaceted|facet:value>
+"$SM" --json skills list --sort <name|updated|grade|hermes-used|dormant>
 "$SM" --json skills list --tag frontend
 "$SM" --json skills list --preset "Web Dev"
 "$SM" --json skills list --scope all          # all | global | instance | project
 "$SM" --json skills list --uncheckpointed     # local/import skills unseeded or with uncheckpointed edits
 "$SM" --json skills list --deployed-to codex  # agent key, target id, hermes:profile:<name>, or project
 ```
+
+Each `skills list` and `skills status` JSON entry includes `pack_key`, `pack_label`, `pack_kind`, `dormant`, `in_any_preset`, `curation_note`, `evaluation` / `evaluation_summary`, `watch`, and read-only `hermes_usage`. `skills status` defaults to compact agent output (`deployed || (installed && globally_enabled)`) with `agents_omitted_count`; pass `--all-agents` for all agents.
+
+## Packs & Curation Notes
+
+Canonical **packs** group library skills by normalized source (`repo:<host>/<owner>/<repo>`, `site:<host[:port]>`, `path:<dir>`, `local:import`, `local:folder`, `unknown`). Portable **curation notes** live as flat residual files in `.skills-manager/` (`fork-curation-note.<skill_id>.json`, `fork-pack-note.<hash>.json`, `fork-preset-note.<preset_id>.json`), separate from local-diff change notes (`fork-notes.*`).
+
+```bash
+# Inspect, deploy, and clean up canonical packs
+"$SM" --json packs list [--dormant-only]
+"$SM" --json packs show <pack-key>
+"$SM" --json packs deploy <pack-key> --target <target-ref>... [--mode auto|symlink|junction|copy] [--category <rel-dir>] [--force-overwrite-diverged] [--dry-run]
+"$SM" --json packs remove-dormant <pack-key> [--dry-run]   # skips deployed, in-preset, and pinned skills; preserves fork-pack-note
+
+# Portable curation notes (1..=4000 chars)
+"$SM" --json notes list [--scope skill|pack|preset]
+"$SM" --json notes get <skill|pack|preset> <ref>
+"$SM" --json notes set <skill|pack|preset> <ref> "<text>" [--dry-run]
+"$SM" --json notes clear <skill|pack|preset> <ref> [--dry-run]
+"$SM" --json notes prune-packs [--dry-run]                 # remove pack notes whose pack has 0 live skills
+```
+
+Always pass `--dry-run` first for `packs deploy`, `packs remove-dormant`, `notes prune-packs`, and `skills tag migrate-facets` — the library inspection verbs (`skills list/status/show/identity`, `skills watch list` without `--check`, `targets list/effective-load`, `presets list/tree/drift/suggest-bindings`, `packs list/show`, `notes list/get`) and `--dry-run` previews open the selected library read-only with zero writes to it (non-library commands such as `repo status` use the standard app base initializer).
 
 Evaluate: `skills evaluate <skill> [--evaluator skill-judge] [--agent claude_code|codex] [--model <m>]` runs a paid agent review (about $1, a few minutes; ask first), and `skills evaluations <skill>` lists stored runs newest first with `stale: true` once the skill changed. When using `--agent codex`, Skills Manager runs `codex exec` with `--ephemeral --ignore-rules --ignore-user-config --disable apps` so user MCP servers, plugins, and hooks stay isolated; it forwards an OpenAI top-level `model` from `$CODEX_HOME/config.toml` when `--model` is omitted (and `[windows] sandbox` on Windows), and fails closed if `$CODEX_HOME/config.toml` sets a non-default custom `model_provider` (which cannot be loaded under `--ignore-user-config`).
 

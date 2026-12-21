@@ -142,6 +142,39 @@ fn is_windows_junction(path: &Path) -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_INJECT_DIR_ITER_ERR_PATH: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Probe the first path segment of `rel` directly via native filesystem
+/// `symlink_metadata` without following symlinks or pre-enumerating `project_path`
+/// via lossy `read_dir` string matching (`Item A`).
+///
+/// Preserves native OS case semantics (case-insensitive on macOS APFS/HFS+ and
+/// Windows, case-sensitive on POSIX case-sensitive mounts), avoids following a
+/// symlink at the top segment before non-waking resolution, and propagates any
+/// non-`NotFound` OS error so incomplete scans are never mistaken for absent dirs.
+fn probe_top_level_segment_no_follow(project_path: &Path, rel: &str) -> Result<bool, String> {
+    let Some(first) = rel
+        .trim_start_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .find(|s| !s.is_empty() && *s != ".")
+    else {
+        return Ok(true);
+    };
+    if first == ".." {
+        return Ok(true);
+    }
+    let probe_path = project_path.join(first);
+    match std::fs::symlink_metadata(&probe_path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to inspect {}: {err}", probe_path.display())),
+    }
+}
+
 /// Scan all configured agents' project-level skill directories and report scan
 /// completeness alongside any dangling symlinks or junctions.
 pub fn scan_project_workspace(
@@ -151,6 +184,19 @@ pub fn scan_project_workspace(
     let boot_id = process_boot_id().to_string();
     let observed_gen = next_scan_generation();
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    if matches!(
+        crate::core::skill_identity::resolve_path_non_waking(project_path, true, false),
+        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { .. }
+            | crate::core::skill_identity::NonWakingPathStatus::HopLimitOrLoop { .. }
+    ) {
+        return WorkspaceScanReport {
+            root_accessible: false,
+            process_boot_id: boot_id,
+            observed_gen,
+            observed_at_ms,
+            ..Default::default()
+        };
+    }
     if std::fs::read_dir(project_path).is_err() {
         return WorkspaceScanReport {
             root_accessible: false,
@@ -170,27 +216,39 @@ pub fn scan_project_workspace(
     };
 
     for config in agent_configs {
+        let disabled_rel = format!("{}-disabled", &config.relative_skills_dir);
         let skills_dir = project_path.join(&config.relative_skills_dir);
-        let disabled_dir = project_path.join(format!("{}-disabled", &config.relative_skills_dir));
+        let disabled_dir = project_path.join(&disabled_rel);
 
-        let enabled_err = read_skills_from_dir_detailed(
-            &skills_dir,
-            true,
-            &config.key,
-            &config.display_name,
-            &mut report.skills,
-            &mut report.dangling_links,
-            true,
-        );
-        let disabled_err = read_skills_from_dir_detailed(
-            &disabled_dir,
-            false,
-            &config.key,
-            &config.display_name,
-            &mut report.skills,
-            &mut report.dangling_links,
-            true,
-        );
+        let enabled_err = match probe_top_level_segment_no_follow(
+            project_path,
+            &config.relative_skills_dir,
+        ) {
+            Ok(true) => read_skills_from_dir_detailed(
+                &skills_dir,
+                true,
+                &config.key,
+                &config.display_name,
+                &mut report.skills,
+                &mut report.dangling_links,
+                true,
+            ),
+            Ok(false) => None,
+            Err(err) => Some(err),
+        };
+        let disabled_err = match probe_top_level_segment_no_follow(project_path, &disabled_rel) {
+            Ok(true) => read_skills_from_dir_detailed(
+                &disabled_dir,
+                false,
+                &config.key,
+                &config.display_name,
+                &mut report.skills,
+                &mut report.dangling_links,
+                true,
+            ),
+            Ok(false) => None,
+            Err(err) => Some(err),
+        };
         let error = enabled_err.or(disabled_err);
         report.dir_reports.push(DirScanReport {
             agent: config.key.clone(),
@@ -200,6 +258,46 @@ pub fn scan_project_workspace(
         });
     }
 
+    report
+        .skills
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    report
+}
+
+/// Scan one linked-workspace directory (enabled OR disabled) independently so
+/// callers can guard each root non-wakingly before probing (`CODEX-W10-W2-5`).
+pub fn scan_linked_workspace_single_root(
+    root: &Path,
+    enabled: bool,
+    agent_key: &str,
+    agent_display_name: &str,
+    recursive: bool,
+) -> WorkspaceScanReport {
+    let boot_id = process_boot_id().to_string();
+    let observed_gen = next_scan_generation();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    let mut report = WorkspaceScanReport {
+        root_accessible: true,
+        process_boot_id: boot_id,
+        observed_gen,
+        observed_at_ms,
+        ..Default::default()
+    };
+    let error = read_skills_from_dir_detailed(
+        root,
+        enabled,
+        agent_key,
+        agent_display_name,
+        &mut report.skills,
+        &mut report.dangling_links,
+        recursive,
+    );
+    report.dir_reports.push(DirScanReport {
+        agent: agent_key.to_string(),
+        relative_skills_dir: root.to_string_lossy().to_string(),
+        complete: error.is_none(),
+        error,
+    });
     report
         .skills
         .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -321,6 +419,15 @@ fn read_skills_from_dir_detailed(
     dangling_links: &mut Vec<DanglingSkillEntry>,
     recursive: bool,
 ) -> Option<String> {
+    match crate::core::skill_identity::resolve_path_non_waking(dir, true, false) {
+        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+            return Some(reason);
+        }
+        crate::core::skill_identity::NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return Some(format!("symlink loop or hop limit exceeded: {}", dir.display()));
+        }
+        _ => {}
+    }
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
@@ -375,6 +482,16 @@ fn read_skills_from_dir_recursive(
             return;
         }
     };
+
+    #[cfg(test)]
+    if TEST_INJECT_DIR_ITER_ERR_PATH.with(|slot| slot.borrow().as_deref() == Some(current)) {
+        if first_error.is_none() {
+            *first_error = Some(format!(
+                "simulated partial directory entry error in {}",
+                current.display()
+            ));
+        }
+    }
 
     for entry_res in entries {
         let entry = match entry_res {
@@ -750,5 +867,53 @@ mod tests {
 
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "codex-tool");
+    }
+
+    #[test]
+    fn post_r2_item_a_partial_dir_enumeration_marks_scan_incomplete_and_preserves_native_path_lookup() {
+        let tmp = tempdir().unwrap();
+        let project_root = tmp.path().join("proj");
+        // Create `.Claude/skills/demo` with capitalized top-level segment to verify
+        // direct native filesystem lookup without lossy `read_dir` case filtering.
+        let skill_dir = project_root.join(".Claude/skills/demo");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(skill_dir.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+
+        let configs = vec![AgentSkillConfig {
+            key: "claude_code".to_string(),
+            display_name: "Claude Code".to_string(),
+            relative_skills_dir: ".claude/skills".to_string(),
+        }];
+
+        // On case-insensitive volumes (Windows, default macOS APFS/HFS+), direct native
+        // lookup discovers `.Claude/skills/demo` via `.claude/skills`.
+        let native_is_case_insensitive =
+            fs::symlink_metadata(project_root.join(".claude")).is_ok();
+        let clean_report = super::scan_project_workspace(&project_root, &configs);
+        assert!(clean_report.root_accessible);
+        assert!(clean_report.is_complete());
+        if native_is_case_insensitive {
+            assert_eq!(clean_report.skills.len(), 1);
+            assert_eq!(clean_report.skills[0].name, "demo");
+        }
+
+        // Inject a partial directory entry iterator error on `.claude/skills` and verify
+        // `dir_reports` records the error and `report.is_complete()` becomes `false`.
+        let exact_dir = project_root.join(".claude/skills");
+        fs::create_dir_all(&exact_dir).unwrap();
+        super::TEST_INJECT_DIR_ITER_ERR_PATH
+            .with(|slot| *slot.borrow_mut() = Some(exact_dir.clone()));
+        let partial_report = super::scan_project_workspace(&project_root, &configs);
+        super::TEST_INJECT_DIR_ITER_ERR_PATH.with(|slot| *slot.borrow_mut() = None);
+
+        assert!(partial_report.root_accessible);
+        assert!(
+            !partial_report.is_complete(),
+            "partial directory enumeration must mark WorkspaceScanReport incomplete"
+        );
+        assert!(partial_report
+            .dir_reports
+            .iter()
+            .any(|d| !d.complete && d.error.is_some()));
     }
 }

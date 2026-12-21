@@ -221,6 +221,11 @@ fn validate_pack_key(pack_key: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Validate target key syntax for the given scope without touching disk (`AGY-W10-W2-6`).
+pub fn validate_target_key_syntax(scope: CurationNoteScope, target_key: &str) -> Result<String> {
+    normalize_target_key(scope, target_key)
+}
+
 fn normalize_target_key(scope: CurationNoteScope, target_key: &str) -> Result<String> {
     match scope {
         CurationNoteScope::Skill => validate_safe_id_token("skill id", target_key),
