@@ -269,6 +269,7 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
         super::fork_files::sweep_orphans_unlocked(store)?;
         if preset_files.is_some() {
             super::preset_composition::sweep_orphan_preset_includes_unlocked(store)?;
+            super::curation_notes::sweep_orphan_preset_notes_unlocked(store)?;
         }
     }
     Ok(())
@@ -447,7 +448,8 @@ pub(crate) fn write_preset_edit_unlocked(store: &SkillStore, edit: PresetEdit<'_
         }
         PresetEdit::Deleted(id) => {
             remove_records_of_preset(id)?;
-            super::preset_composition::on_preset_deleted_files_unlocked(id)
+            super::preset_composition::on_preset_deleted_files_unlocked(id)?;
+            super::curation_notes::on_preset_deleted_curation_note_unlocked(id)
         }
         // A skill added has its record from the write above, unless one is
         // there already.

@@ -2649,6 +2649,7 @@ pub(crate) fn flush_preset_includes_after_reindex_unlocked(
 ) -> Result<()> {
     for deleted_id in &plan.deleted_presets_to_scrub {
         on_preset_deleted_files_unlocked(deleted_id)?;
+        super::curation_notes::on_preset_deleted_curation_note_unlocked(deleted_id)?;
     }
     for (parent_id, edges) in &plan.parents_to_rewrite {
         write_preset_includes_entries_unlocked(parent_id, edges, true)?;

@@ -182,6 +182,17 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRema
                 carry_fork_files(local, theirs, &parsed.skill_id)?;
             }
         }
+        // Carry local pack notes and unremapped local preset notes even when the
+        // clone has no schema.json yet (the DB keeps local preset IDs verbatim).
+        let local_preset_identity: HashMap<String, (String, bool)> =
+            read_json_dir::<ScenarioMetaFile>(&local.join("scenarios"), Strict::Yes)?
+                .into_iter()
+                .map(|p| {
+                    let id = p.parsed().scenario_id.clone();
+                    (id.clone(), (id, true))
+                })
+                .collect();
+        super::curation_notes::carry_local_curation_notes(local, theirs, &local_preset_identity)?;
         return Ok(PendingCloneIdRemaps::default());
     }
     let skills = carry_skill_records(local, clone, theirs, &local_records)?;
@@ -202,6 +213,7 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRema
         .map(|(local_id, placed)| (local_id, (placed.id, placed.from_local)))
         .collect();
     super::preset_composition::carry_local_preset_includes(local, theirs, &preset_id_map)?;
+    super::curation_notes::carry_local_curation_notes(local, theirs, &preset_id_map)?;
     Ok(PendingCloneIdRemaps {
         schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
         skill_id_remaps,
@@ -375,7 +387,11 @@ fn carry_fork_files(local: &Path, theirs: &Path, skill_id: &str) -> Result<()> {
         let is_fork_file = name
             .strip_suffix(&suffix)
             .is_some_and(|stem| {
-                stem.starts_with("fork-") && !stem.contains('.') && stem != "fork-preset-includes"
+                stem.starts_with("fork-")
+                    && !stem.contains('.')
+                    && stem != "fork-preset-includes"
+                    && stem != super::curation_notes::PACK_NOTE_STEM
+                    && stem != super::curation_notes::PRESET_NOTE_STEM
             });
         if is_fork_file && entry.file_type()?.is_file() && !exists(&theirs.join(name))? {
             copy_new(&entry.path(), &theirs.join(name))?;

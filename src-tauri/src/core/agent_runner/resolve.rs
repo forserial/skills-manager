@@ -173,14 +173,65 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Install locations outside PATH: a GUI app often does not inherit the
-/// login shell's PATH (macOS in particular), so these are checked too.
+/// login shell's PATH (macOS in particular, or mise-managed shims on Windows),
+/// so these are checked too.
 fn known_dirs() -> Vec<PathBuf> {
+    #[cfg(not(test))]
+    let home = crate::core::target_registry::effective_home_dir().or_else(dirs::home_dir);
+    #[cfg(test)]
+    let home = dirs::home_dir();
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::data_local_dir);
+    let appdata = std::env::var_os("APPDATA")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    known_dirs_for(
+        home.as_deref(),
+        local_app_data.as_deref(),
+        appdata.as_deref(),
+        xdg_data_home.as_deref(),
+    )
+}
+
+fn known_dirs_for(
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    appdata: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         // Claude Code's native installer.
         dirs.push(home.join(".local").join("bin"));
         #[cfg(not(windows))]
         dirs.push(home.join(".claude").join("local"));
+    }
+    #[cfg(windows)]
+    {
+        // mise shims on Windows live in %LOCALAPPDATA%\mise\shims.
+        if let Some(local) = local_app_data {
+            dirs.push(local.join("mise").join("shims"));
+        } else if let Some(home) = home {
+            dirs.push(home.join("AppData").join("Local").join("mise").join("shims"));
+        }
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("share").join("mise").join("shims"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        if let Some(xdg) = xdg_data_home {
+            dirs.push(xdg.join("mise").join("shims"));
+        }
+        if let Some(home) = home {
+            dirs.push(home.join(".local").join("share").join("mise").join("shims"));
+        }
     }
     for var in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
         if let Some(prefix) = std::env::var_os(var).filter(|p| !p.is_empty()) {
@@ -195,12 +246,16 @@ fn known_dirs() -> Vec<PathBuf> {
         }
     }
     #[cfg(windows)]
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(appdata).join("npm"));
+    {
+        let _ = xdg_data_home;
+        if let Some(appdata) = appdata {
+            dirs.push(appdata.join("npm"));
+        }
     }
     #[cfg(not(windows))]
     {
-        if let Some(home) = dirs::home_dir() {
+        let _ = appdata;
+        if let Some(home) = home {
             dirs.push(home.join(".npm-global").join("bin"));
         }
         dirs.push(PathBuf::from("/usr/local/bin"));
@@ -534,5 +589,25 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\node_
         let opaque = tmp.path().join("opaque.bat");
         std::fs::write(&opaque, "@echo off\r\ncall something-else %*\r\n").unwrap();
         assert_eq!(launch_for(&opaque), Launch::BatchShim(opaque.clone()));
+    }
+
+    #[test]
+    fn known_dirs_includes_mise_shims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_app_data = tmp.path().join("LocalAppData");
+        let xdg = tmp.path().join("xdg");
+        let dirs = known_dirs_for(Some(&home), Some(&local_app_data), None, Some(&xdg));
+
+        #[cfg(windows)]
+        {
+            assert!(dirs.contains(&local_app_data.join("mise").join("shims")));
+            assert!(dirs.contains(&home.join(".local").join("share").join("mise").join("shims")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(dirs.contains(&xdg.join("mise").join("shims")));
+            assert!(dirs.contains(&home.join(".local").join("share").join("mise").join("shims")));
+        }
     }
 }

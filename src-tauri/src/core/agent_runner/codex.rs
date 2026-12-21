@@ -1,40 +1,25 @@
-//! The Codex adapter: `codex exec --json`. EXPERIMENTAL.
+//! The Codex adapter: `codex exec --json` (`sm-ye2`).
 //!
-//! Nothing here has been run against a real Codex install: Codex was not
-//! installed on the development machine and running it was out of bounds for
-//! sm-9dn.6. The command line and the event shapes come from the openai/codex
-//! documentation and source, read 2026-11-09:
-//!
-//! - <https://learn.chatgpt.com/docs/non-interactive-mode> (formerly
-//!   developers.openai.com/codex/noninteractive): `--json`, `--output-schema`,
-//!   `--sandbox`, `--skip-git-repo-check`, `-` for the prompt on stdin.
-//! - `codex-rs/exec/src/cli.rs` and `codex-rs/utils/cli/src/shared_options.rs`
-//!   on `main`: `-C/--cd`, `-m/--model`, `--add-dir` (writable dirs only).
-//! - `codex-rs/exec/src/exec_events.rs` on `main`: the JSONL event types.
-//! - `codex-rs/protocol/src/protocol.rs` on `main`:
-//!   `SandboxPolicy::has_full_disk_read_access` is `true` for every policy,
-//!   read-only included, and read-only has no network by default.
-//!
-//! What this adapter relies on:
-//!
-//! - Command: `codex exec --json --sandbox read-only --skip-git-repo-check
-//!   --output-schema <file> -C <run dir> [-m <model>] -`, prompt on stdin.
-//! - `--output-schema` takes a file. The strict schema is written into the
-//!   run directory (see [`SCHEMA_FILE_NAME`]).
-//! - Read-only allows reading the whole disk, so `extra_read_dirs` need no
-//!   flag. (`--add-dir` exists but grants *write* access; it is never used.)
-//! - Codex has no spend cap, so `budget_usd` is ignored. Cost is unknown.
-//! - Events are `{"type": ...}` lines: `thread.started`, `turn.started`,
-//!   `item.started` / `item.updated` / `item.completed` (with an `item` whose
-//!   own `type` is `agent_message`, `reasoning`, `command_execution`, ...),
-//!   `turn.completed` (with `usage`), `turn.failed` (with `error.message`),
-//!   and `error` (with `message`). Unknown ones are ignored.
-//! - The answer is the text of the last `agent_message`, parsed as JSON. The
-//!   token usage comes after it, on `turn.completed`, so the per-run parser
-//!   ([`AgentAdapter::line_parser`]) holds the answer until then.
+//! Verified live against `codex-cli 0.178.0` on Windows:
+//! - `--ephemeral` prevents evaluation runs from writing session history into
+//!   `$CODEX_HOME/sessions/`.
+//! - `--ignore-rules` prevents user/project execpolicy `.rules` files from
+//!   affecting read-only evaluation runs.
+//! - `--ignore-user-config --disable apps` disables user MCP servers, plugins,
+//!   and hooks from `$CODEX_HOME/config.toml` (live probe proved `-c mcp_servers={}`
+//!   merges rather than clearing existing user MCP entries in `0.178.0`).
+//!   On Windows, if `$CODEX_HOME/config.toml` configures `[windows] sandbox = "elevated"`
+//!   or `"unelevated"`, `build_command` forwards only that single sandbox mode so
+//!   Windows sandboxed reads work cleanly without loading any other user config.
+//! - Unauthenticated runs on `0.178.0` exit non-zero with empty stdout and emit
+//!   `Error: Not logged in. Run \`codex login\` or set CODEX_API_KEY.` on stderr;
+//!   `classify_stderr_failure` maps that to `FailureKind::Auth`.
+//! - Read-only sandbox allows reading files on disk (including `extra_read_dirs`);
+//!   `--add-dir` grants write access and is never used.
+//! - Codex has no spend cap, so `budget_usd` is ignored and cost is unknown.
 //! - Codex's structured output is strict (every property required, no extra
-//!   properties), so optional fields come back as `null`. Those nulls are
-//!   removed before the answer is reported (see [`strip_nulls`]).
+//!   properties), so optional fields come back as `null` and are removed via
+//!   [`strip_nulls`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -81,10 +66,10 @@ impl AgentAdapter for CodexAdapter {
         "codex"
     }
 
-    /// Never run against a real Codex install yet. Remove once a real
-    /// evaluation run through Codex has succeeded (sm-9dn.6).
+    /// Verified live against `codex-cli 0.178.0` with captured fixtures and
+    /// MCP/config isolation (`sm-ye2`).
     fn experimental(&self) -> bool {
-        true
+        false
     }
 
     fn build_command(&self, launch: &Launch, request: &RunRequest) -> Result<Command, String> {
@@ -96,8 +81,22 @@ impl AgentAdapter for CodexAdapter {
         if request.budget_usd.is_some() {
             log::info!("Codex has no spend cap; the run's budget is not enforced");
         }
+        let mut args = build_args(request, &cwd, &schema_path);
+        // On Windows, `--ignore-user-config` also drops `[windows] sandbox`.
+        // Forward ONLY that single sandbox mode if configured in the user's
+        // Codex config so read-only commands succeed inside the Windows
+        // sandbox while keeping all user MCP servers, plugins, and hooks off.
+        #[cfg(windows)]
+        if let Some(sandbox_mode) = configured_windows_sandbox_mode() {
+            let insert_at = args.len().saturating_sub(1);
+            args.insert(insert_at, "-c".into());
+            args.insert(
+                insert_at + 1,
+                format!("windows.sandbox=\"{sandbox_mode}\"").into(),
+            );
+        }
         let mut cmd = launch.command();
-        cmd.args(build_args(request, &cwd, &schema_path));
+        cmd.args(args);
         cmd.current_dir(&cwd);
         Ok(cmd)
     }
@@ -121,6 +120,20 @@ impl AgentAdapter for CodexAdapter {
         let mut run = CodexRun::default();
         Box::new(move |line| run.feed(line))
     }
+
+    fn classify_stderr_failure(&self, stderr: &str) -> Option<(FailureKind, String)> {
+        let trimmed = stderr.trim();
+        if trimmed.is_empty() || !looks_like_auth(trimmed) {
+            return None;
+        }
+        Some((
+            FailureKind::Auth,
+            format!(
+                "{AUTH_MESSAGE} (Codex said: {})",
+                truncate(trimmed, ERROR_MESSAGE_CHARS)
+            ),
+        ))
+    }
 }
 
 /// The arguments after the program (and after the entry script for a node
@@ -132,6 +145,11 @@ pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<O
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
+        "--ephemeral",
+        "--ignore-rules",
+        "--ignore-user-config",
+        "--disable",
+        "apps",
     ]
     .iter()
     .map(OsString::from)
@@ -152,6 +170,56 @@ pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<O
     // Read the whole prompt from stdin.
     args.push("-".into());
     args
+}
+
+/// Read ONLY the `[windows] sandbox` value (`"elevated"` or `"unelevated"`)
+/// from `$CODEX_HOME/config.toml` (or `~/.codex/config.toml`). Never returns
+/// any other setting, and stays `None` under unit tests so `build_command`
+/// tests are completely deterministic.
+#[cfg(windows)]
+fn configured_windows_sandbox_mode() -> Option<&'static str> {
+    if cfg!(test) {
+        return None;
+    }
+    let config_path = std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            crate::core::target_registry::effective_home_dir().map(|h| h.join(".codex"))
+        })?
+        .join("config.toml");
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    parse_windows_sandbox_mode(&raw)
+}
+
+fn parse_windows_sandbox_mode(toml_text: &str) -> Option<&'static str> {
+    let mut in_windows = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_windows = line == "[windows]";
+            continue;
+        }
+        if !in_windows {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "sandbox" {
+            continue;
+        }
+        let unquoted = value.trim().trim_matches(['"', '\'']);
+        return match unquoted {
+            "elevated" => Some("elevated"),
+            "unelevated" => Some("unelevated"),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -481,8 +549,9 @@ fn strip_code_fence(text: &str) -> &str {
     body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
 
-/// Whether an error message looks like rejected or missing credentials.
-/// A guess from the shape of HTTP errors; not seen from a real run.
+/// Whether an error message (from JSONL events or stderr) looks like rejected
+/// or missing credentials. Confirmed against `codex-cli 0.178.0` unauthenticated
+/// stderr (`Error: Not logged in. Run \`codex login\` or set CODEX_API_KEY.`).
 fn looks_like_auth(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -491,6 +560,7 @@ fn looks_like_auth(message: &str) -> bool {
         "unauthorized",
         "not logged in",
         "codex login",
+        "codex_api_key",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -530,10 +600,8 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! The fixtures `testdata/codex_*.jsonl` and every inline event line here
-    //! are SYNTHETIC: hand-written from the Codex docs and `exec_events.rs`,
-    //! not captured from a real run. Replace them with captured output once
-    //! Codex has been run for real.
+    //! `testdata/codex_success.jsonl` and `testdata/codex_auth_failure.stderr.txt`
+    //! are anonymized captures from live `codex-cli 0.178.0` runs (`sm-ye2`).
 
     use super::*;
     use crate::core::agent_runner::{run, ClaudeCodeAdapter, RunContext, RunOutput};
@@ -546,6 +614,7 @@ mod tests {
 
     const SUCCESS: &str = include_str!("testdata/codex_success.jsonl");
     const FAILURE: &str = include_str!("testdata/codex_failure.jsonl");
+    const AUTH_STDERR: &str = include_str!("testdata/codex_auth_failure.stderr.txt");
 
     /// A local copy of the v1 evaluation contract's shape. The real constant
     /// lives in `core/evaluation.rs` (sm-9dn.3).
@@ -646,6 +715,11 @@ mod tests {
             "--sandbox".into(),
             "read-only".into(),
             "--skip-git-repo-check".into(),
+            "--ephemeral".into(),
+            "--ignore-rules".into(),
+            "--ignore-user-config".into(),
+            "--disable".into(),
+            "apps".into(),
             "--output-schema".into(),
             schema_path.clone().into_os_string(),
             "-C".into(),
@@ -699,11 +773,26 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_experimental_and_claude_is_not() {
-        assert!(CodexAdapter.experimental());
+    fn codex_and_claude_are_both_graduated_non_experimental() {
+        assert!(!CodexAdapter.experimental());
         assert!(!ClaudeCodeAdapter.experimental());
         assert_eq!(CodexAdapter.key(), "codex");
         assert_eq!(CodexAdapter.binary_name(), "codex");
+    }
+
+    #[test]
+    fn parses_only_windows_sandbox_mode_from_config_toml() {
+        let cfg = "[features]\nsandbox = \"elevated\"\n[windows]\nsandbox = \"elevated\" # comment\n[mcp_servers.foo]\ncommand = \"bar\"\n";
+        assert_eq!(parse_windows_sandbox_mode(cfg), Some("elevated"));
+        assert_eq!(
+            parse_windows_sandbox_mode("[windows]\nsandbox = 'unelevated'\n"),
+            Some("unelevated")
+        );
+        assert_eq!(
+            parse_windows_sandbox_mode("[windows]\nsandbox = \"unknown\"\n"),
+            None
+        );
+        assert_eq!(parse_windows_sandbox_mode("model = \"gpt-5.5\"\n"), None);
     }
 
     // --- Strict schema ----------------------------------------------------
@@ -844,19 +933,16 @@ mod tests {
     #[test]
     fn success_fixture_parses_to_progress_then_finished_with_usage() {
         let events = feed_all(SUCCESS);
-        assert_eq!(
-            events[..2],
-            [
-                RunEvent::Progress {
-                    text: "Session started".into()
-                },
-                RunEvent::Progress {
-                    text: "Run bash -lc 'cat /skills/skill-judge/SKILL.md'".into()
-                },
-            ]
+        assert_eq!(events[0], RunEvent::Progress {
+            text: "Session started".into()
+        });
+        assert!(
+            matches!(&events[1], RunEvent::Progress { text } if text.starts_with("Run pwsh.exe")),
+            "{:?}",
+            events[1]
         );
-        // The prose message yields nothing; the JSON one is reported at once
-        // without usage, then again with the usage from turn.completed.
+        // The commentary message yields nothing; the JSON final_answer is
+        // reported at once without usage, then again with turn.completed usage.
         assert_eq!(events.len(), 4, "{events:?}");
         let RunEvent::Finished { usage, .. } = &events[2] else {
             panic!("expected Finished, got {:?}", events[2]);
@@ -865,25 +951,18 @@ mod tests {
         let RunEvent::Finished { output_json, usage } = &events[3] else {
             panic!("expected Finished, got {:?}", events[3]);
         };
+        assert_eq!(output_json["schema_version"], 1);
+        assert_eq!(output_json["verdict"], "Good");
+        assert_eq!(output_json["score"], json!({"value": 105, "max": 120}));
+        assert_eq!(output_json["grade"], "B");
+        assert!(output_json.get("dimensions").is_none());
         assert_eq!(
-            *output_json,
-            json!({
-                "schema_version": 1,
-                "verdict": "A correct but thin API cheat-sheet.",
-                "score": {"value": 57, "max": 120},
-                "grade": "F",
-                "findings": [{
-                    "severity": "critical",
-                    "title": "Description has no WHEN clause",
-                    "detail": "States WHAT only.",
-                    "location": "SKILL.md:3"
-                }],
-                "report_markdown": "# Skill Evaluation Report: gif-search\n"
-            })
+            output_json["findings"][0]["title"],
+            "Missing fallback for absent names"
         );
         let tokens = usage.usage.as_ref().unwrap();
-        assert_eq!(tokens["input_tokens"], 24763);
-        assert_eq!(tokens["output_tokens"], 1220);
+        assert_eq!(tokens["input_tokens"], 27883);
+        assert_eq!(tokens["output_tokens"], 309);
         assert_eq!(usage.total_cost_usd, None, "Codex reports no cost");
     }
 
@@ -1057,6 +1136,9 @@ mod tests {
         fn line_parser(&self) -> Box<dyn FnMut(&str) -> Option<RunEvent> + '_> {
             CODEX.line_parser()
         }
+        fn classify_stderr_failure(&self, stderr: &str) -> Option<(FailureKind, String)> {
+            CODEX.classify_stderr_failure(stderr)
+        }
     }
 
     fn run_fixture(fixture: &str, code: i32) -> (Result<RunOutput, AppError>, Vec<RunEvent>) {
@@ -1096,9 +1178,9 @@ mod tests {
     fn a_run_reports_the_answer_with_the_turn_usage() {
         let (result, events) = run_fixture(SUCCESS, 0);
         let output = result.unwrap();
-        assert_eq!(output.output_json["grade"], "F");
+        assert_eq!(output.output_json["grade"], "B");
         assert!(output.output_json.get("dimensions").is_none());
-        assert_eq!(output.usage.usage.as_ref().unwrap()["input_tokens"], 24763);
+        assert_eq!(output.usage.usage.as_ref().unwrap()["input_tokens"], 27883);
         assert!(matches!(events.last(), Some(RunEvent::Finished { .. })));
     }
 
@@ -1108,6 +1190,45 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Agent);
         assert!(err.message.contains("codex login"), "{}", err.message);
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Failed {
+                kind: FailureKind::Auth,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_run_with_captured_unauthenticated_stderr_classifies_as_auth_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("err.txt");
+        std::fs::write(&file, AUTH_STDERR).unwrap();
+        let (script, shell_path) = if cfg!(windows) {
+            (
+                format!("type \"{}\" 1>&2& exit /b 1", file.display()),
+                std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+            )
+        } else {
+            (format!("cat '{}' >&2; exit 1", file.display()), "/bin/sh".into())
+        };
+        let mut req = request(tmp.path());
+        req.extra_read_dirs.clear();
+        let mut events = Vec::new();
+        let err = run(
+            &ScriptedCodex { script },
+            &req,
+            &RunContext {
+                binary_override: Some(shell_path),
+                proxy_url: None,
+            },
+            &Arc::new(AtomicBool::new(false)),
+            &mut |e| events.push(e),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Agent);
+        assert!(err.message.contains("codex login"), "{}", err.message);
+        assert!(err.message.contains("Not logged in"), "{}", err.message);
         assert!(matches!(
             events.last(),
             Some(RunEvent::Failed {

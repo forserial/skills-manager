@@ -12,11 +12,12 @@ use crate::core::{
     audit_policy,
     central_repo,
     error::AppError,
-    git_fetcher,
+    file_manager, git_fetcher,
     install_cancel::InstallCancelRegistry,
     installer, path_guard,
     repo_lock::RepoLock,
     scanner, scenario_service,
+    skill_identity,
     skill_metadata::{self, is_valid_skill_dir},
     skill_placement::InsertedRow,
     skill_store::{
@@ -536,6 +537,26 @@ pub struct SourceSkillDocumentDto {
     pub revision: String,
 }
 
+/// One file in a skill's central copy, from the same enumeration as the
+/// content hash and the source diff (`4186e7f`).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SkillFileDto {
+    pub relative_path: String,
+    pub size: u64,
+    pub executable: bool,
+}
+
+/// Read-only preview content for one enumerated skill file (`4186e7f`).
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct SkillFileContentDto {
+    pub relative_path: String,
+    /// `"text"` | `"binary"` | `"too_large"`
+    pub content_kind: String,
+    /// Present only when `content_kind == "text"`.
+    pub text: Option<String>,
+    pub byte_len: u64,
+}
+
 /// Whole-directory diff between the central copy (`original`) and the source
 /// (`updated`), covering the same file scope that drives the update badge so
 /// the diff can never come back empty while the badge says "update available".
@@ -790,6 +811,139 @@ pub async fn get_source_skill_document(
 
         git_fetcher::cleanup_temp(&temp_dir);
         result
+    })
+    .await?
+}
+
+fn skill_central_dir(store: &SkillStore, skill_id: &str) -> Result<PathBuf, AppError> {
+    let skill = store
+        .get_skill_by_id(skill_id)
+        .map_err(AppError::db)?
+        .ok_or_else(|| AppError::not_found("Skill not found"))?;
+    Ok(PathBuf::from(skill.central_path))
+}
+
+fn list_skill_files_in(dir: &Path) -> Vec<SkillFileDto> {
+    crate::core::content_hash::list_content_files(dir)
+        .into_iter()
+        .map(|entry| SkillFileDto {
+            size: std::fs::symlink_metadata(&entry.path)
+                .map(|m| m.len())
+                .unwrap_or(0),
+            executable: entry.is_executable(),
+            relative_path: entry.relative_path,
+        })
+        .collect()
+}
+
+/// Reads only a file the content enumeration returned, looked up by exact
+/// `relative_path`. The requested string is never joined onto the directory,
+/// so `../`, absolute paths, NUL bytes, and symlinks out of the skill cannot
+/// be reached (`4186e7f`).
+fn read_skill_file_in(dir: &Path, relative_path: &str) -> Result<SkillFileContentDto, AppError> {
+    let entry = crate::core::content_hash::list_content_files(dir)
+        .into_iter()
+        .find(|entry| entry.relative_path == relative_path)
+        .ok_or_else(|| AppError::not_found(format!("File not found in skill: {relative_path}")))?;
+
+    let meta = std::fs::symlink_metadata(&entry.path)
+        .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to read non-regular file in skill: {relative_path}"
+        )));
+    }
+
+    // Judge size before reading so oversized binaries/archives are never loaded into memory.
+    let byte_len = meta.len();
+    let (kind, text) = if byte_len > MAX_DIFF_FILE_BYTES as u64 {
+        ("too_large", None)
+    } else {
+        let bytes = std::fs::read(&entry.path)
+            .map_err(|e| AppError::io(format!("Failed to read {relative_path}: {e}")))?;
+        classify_diff_bytes(Some(bytes))
+    };
+
+    Ok(SkillFileContentDto {
+        relative_path: entry.relative_path,
+        content_kind: kind.into(),
+        text,
+        byte_len,
+    })
+}
+
+fn reveal_skill_folder_with<F>(
+    store: &SkillStore,
+    skill_id: &str,
+    reveal_fn: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&Path) -> Result<(), AppError>,
+{
+    let path = skill_central_dir(store, skill_id)?;
+    let path_str = path.to_string_lossy();
+    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(&path_str) {
+        return Err(AppError::invalid_input(format!(
+            "Folder is on an offline or stopped WSL path ({reason}): {}",
+            path.display()
+        )));
+    }
+    if !path.is_dir() {
+        return Err(AppError::invalid_input(format!(
+            "Folder does not exist: {}",
+            path.display()
+        )));
+    }
+    reveal_fn(&path)
+}
+
+#[tauri::command]
+pub async fn list_skill_files(
+    skill_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<Vec<SkillFileDto>, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = skill_central_dir(&store, &skill_id)?;
+        Ok(list_skill_files_in(&dir))
+    })
+    .await?
+}
+
+#[tauri::command]
+pub async fn read_skill_file(
+    skill_id: String,
+    relative_path: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<SkillFileContentDto, AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = skill_central_dir(&store, &skill_id)?;
+        read_skill_file_in(&dir, &relative_path)
+    })
+    .await?
+}
+
+/// Shows the skill's central copy in the system file manager. The path comes
+/// strictly from the skill id in SQLite, never from the frontend (`4186e7f`).
+#[tauri::command]
+pub async fn reveal_skill_folder(
+    skill_id: String,
+    store: State<'_, Arc<SkillStore>>,
+) -> Result<(), AppError> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        reveal_skill_folder_with(&store, &skill_id, |path| {
+            // explorer.exe exits non-zero even when it succeeds, so platform
+            // exit handling is delegated to `file_manager::exit_is_failure`.
+            let status = file_manager::reveal_item(path).map_err(AppError::io)?;
+            if file_manager::exit_is_failure(status.success()) {
+                return Err(AppError::io(format!(
+                    "File manager exited with status: {status}"
+                )));
+            }
+            Ok(())
+        })
     })
     .await?
 }
@@ -1229,7 +1383,10 @@ fn log_attempt(
         (Ok(Some(draft)), None) => store.log_audit(draft.decided_at(decided.cloned())),
         (Ok(None), None) => audit_policy::end_hold_as_decided(store, skill_id, decided),
         (Err(e), _) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
-        (Err(e), _) => store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned())),
+        (Err(e), _) => {
+            log::warn!("skill update failed for {skill_id}: {}", e.message);
+            store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned()));
+        }
     }
 }
 
@@ -2344,7 +2501,15 @@ pub fn batch_update_skills_internal(
                             unchanged += 1;
                         }
                     }
-                    Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+                    Err(err) => {
+                        log::warn!(
+                            "batch update failed for {} ({}): {}",
+                            skill.name,
+                            skill.id,
+                            err.message
+                        );
+                        failed.push(format!("{}: {}", skill.name, err.message));
+                    }
                 }
             }
             // Nothing to refresh it from: as current as it can be.
@@ -2355,7 +2520,15 @@ pub fn batch_update_skills_internal(
                 }
                 Ok(result) if result.content_changed => refreshed += 1,
                 Ok(_) => unchanged += 1,
-                Err(err) => failed.push(format!("{}: {}", skill.name, err.message)),
+                Err(err) => {
+                    log::warn!(
+                        "batch reimport failed for {} ({}): {}",
+                        skill.name,
+                        skill.id,
+                        err.message
+                    );
+                    failed.push(format!("{}: {}", skill.name, err.message));
+                }
             },
             _ => failed.push(format!("{}: Source type cannot be refreshed", skill.name)),
         }
@@ -7918,5 +8091,167 @@ mod tests {
         assert!(active_both.enabled);
         assert!(active_both.target_enabled);
         assert!(active_both.effectively_enabled);
+    }
+
+    fn skill_files_fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let skill = tmp.path().join("skill");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# Demo\n").unwrap();
+        std::fs::write(skill.join("references/notes.md"), "notes").unwrap();
+        std::fs::write(skill.join("logo.bin"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(skill.join("bad-utf8.dat"), [0xffu8, 0xfe, 0xfd]).unwrap();
+        std::fs::write(skill.join("big.txt"), "a".repeat(MAX_DIFF_FILE_BYTES + 1)).unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "outside").unwrap();
+        (tmp, skill)
+    }
+
+    #[test]
+    fn list_skill_files_returns_content_scope_with_sizes_and_excludes_git() {
+        let (_tmp, skill) = skill_files_fixture();
+        std::fs::create_dir_all(skill.join(".git")).unwrap();
+        std::fs::write(skill.join(".git/HEAD"), "ref").unwrap();
+
+        let files = list_skill_files_in(&skill);
+        let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "SKILL.md",
+                "bad-utf8.dat",
+                "big.txt",
+                "logo.bin",
+                "references/notes.md"
+            ]
+        );
+        let notes = files
+            .iter()
+            .find(|f| f.relative_path == "references/notes.md")
+            .unwrap();
+        assert_eq!(notes.size, 5);
+        assert!(!notes.executable);
+    }
+
+    #[test]
+    fn read_skill_file_classifies_text_binary_invalid_utf8_and_too_large() {
+        let (_tmp, skill) = skill_files_fixture();
+
+        let text = read_skill_file_in(&skill, "references/notes.md").unwrap();
+        assert_eq!(text.content_kind, "text");
+        assert_eq!(text.text.as_deref(), Some("notes"));
+        assert_eq!(text.byte_len, 5);
+
+        let binary = read_skill_file_in(&skill, "logo.bin").unwrap();
+        assert_eq!(binary.content_kind, "binary");
+        assert!(binary.text.is_none());
+        assert_eq!(binary.byte_len, 4);
+
+        let invalid_utf8 = read_skill_file_in(&skill, "bad-utf8.dat").unwrap();
+        assert_eq!(invalid_utf8.content_kind, "binary");
+        assert!(invalid_utf8.text.is_none());
+        assert_eq!(invalid_utf8.byte_len, 3);
+
+        let big = read_skill_file_in(&skill, "big.txt").unwrap();
+        assert_eq!(big.content_kind, "too_large");
+        assert!(big.text.is_none());
+        assert_eq!(big.byte_len, (MAX_DIFF_FILE_BYTES + 1) as u64);
+    }
+
+    #[test]
+    fn read_skill_file_rejects_traversal_absolute_nul_and_unlisted_paths() {
+        let (tmp, skill) = skill_files_fixture();
+        let outside = tmp.path().join("secret.txt");
+        let absolute = outside.to_string_lossy().into_owned();
+        for path in [
+            "../secret.txt",
+            "references/../../secret.txt",
+            absolute.as_str(),
+            "./SKILL.md",
+            "SKILL.md\0.txt",
+            "references",
+            "missing.md",
+        ] {
+            assert!(
+                read_skill_file_in(&skill, path).is_err(),
+                "{path:?} must not be readable"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_skill_folder_validates_id_missing_dir_and_offline_wsl_without_spawning() {
+        struct OverrideGuard;
+        impl Drop for OverrideGuard {
+            fn drop(&mut self) {
+                central_repo::set_test_base_dir_override(None);
+            }
+        }
+        let _lock = central_repo::test_base_dir_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        central_repo::set_test_base_dir_override(Some(base.clone()));
+        let _override_guard = OverrideGuard;
+        std::fs::create_dir_all(central_repo::skills_dir()).unwrap();
+        let store = SkillStore::new(&base.join("test.db")).unwrap();
+
+        let existing_dir = central_repo::skills_dir().join("ok-skill");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        let missing_dir = central_repo::skills_dir().join("missing-dir");
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let insert = |id: &str, path: &Path| {
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: path.to_string_lossy().to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                    status: "ok".to_string(),
+                    update_status: "unknown".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        };
+        insert("ok-skill", &existing_dir);
+        insert("missing-skill", &missing_dir);
+
+        // Unknown ID -> NotFound
+        let err = reveal_skill_folder_with(&store, "no-such-skill", |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind, crate::core::error::ErrorKind::NotFound);
+
+        // Missing directory -> InvalidInput
+        let err = reveal_skill_folder_with(&store, "missing-skill", |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+
+        // Offline/stopped WSL path -> rejected without invoking OS file manager
+        {
+            let _offline = skill_identity::OfflineRootGuard::new(vec![existing_dir.clone()]);
+            let err = reveal_skill_folder_with(&store, "ok-skill", |_| {
+                panic!("reveal callback must not run on offline paths")
+            })
+            .unwrap_err();
+            assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+        }
+
+        // Valid directory invokes callback with exact resolved central path.
+        let mut revealed: Option<PathBuf> = None;
+        reveal_skill_folder_with(&store, "ok-skill", |p| {
+            revealed = Some(p.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(revealed.as_deref(), Some(existing_dir.as_path()));
     }
 }

@@ -42,18 +42,22 @@ pub enum ForkConcern {
     Pin,
     Watch,
     Notes,
+    /// Portable multi-line skill curation note (`B-14` / `F26`), kept strictly
+    /// separate from per-file local-diff `Notes`.
+    CurationNote,
     Override,
     /// The remote revision an automatic round was held at (sm-2eo.3).
     AutoHold,
 }
 
 impl ForkConcern {
-    pub const ALL: [ForkConcern; 7] = [
+    pub const ALL: [ForkConcern; 8] = [
         ForkConcern::Baseline,
         ForkConcern::Checkpoint,
         ForkConcern::Pin,
         ForkConcern::Watch,
         ForkConcern::Notes,
+        ForkConcern::CurationNote,
         ForkConcern::Override,
         ForkConcern::AutoHold,
     ];
@@ -66,6 +70,7 @@ impl ForkConcern {
             ForkConcern::Pin => "fork-pin",
             ForkConcern::Watch => "fork-watch",
             ForkConcern::Notes => "fork-notes",
+            ForkConcern::CurationNote => "fork-curation-note",
             ForkConcern::Override => "fork-override",
             ForkConcern::AutoHold => "fork-auto-hold",
         }
