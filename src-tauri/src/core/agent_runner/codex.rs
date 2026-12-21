@@ -1,40 +1,37 @@
-//! The Codex adapter: `codex exec --json`. EXPERIMENTAL.
+//! The Codex adapter: `codex exec --json` (`sm-ye2`).
 //!
-//! Nothing here has been run against a real Codex install: Codex was not
-//! installed on the development machine and running it was out of bounds for
-//! sm-9dn.6. The command line and the event shapes come from the openai/codex
-//! documentation and source, read 2026-11-09:
-//!
-//! - <https://learn.chatgpt.com/docs/non-interactive-mode> (formerly
-//!   developers.openai.com/codex/noninteractive): `--json`, `--output-schema`,
-//!   `--sandbox`, `--skip-git-repo-check`, `-` for the prompt on stdin.
-//! - `codex-rs/exec/src/cli.rs` and `codex-rs/utils/cli/src/shared_options.rs`
-//!   on `main`: `-C/--cd`, `-m/--model`, `--add-dir` (writable dirs only).
-//! - `codex-rs/exec/src/exec_events.rs` on `main`: the JSONL event types.
-//! - `codex-rs/protocol/src/protocol.rs` on `main`:
-//!   `SandboxPolicy::has_full_disk_read_access` is `true` for every policy,
-//!   read-only included, and read-only has no network by default.
-//!
-//! What this adapter relies on:
-//!
-//! - Command: `codex exec --json --sandbox read-only --skip-git-repo-check
-//!   --output-schema <file> -C <run dir> [-m <model>] -`, prompt on stdin.
-//! - `--output-schema` takes a file. The strict schema is written into the
-//!   run directory (see [`SCHEMA_FILE_NAME`]).
-//! - Read-only allows reading the whole disk, so `extra_read_dirs` need no
-//!   flag. (`--add-dir` exists but grants *write* access; it is never used.)
-//! - Codex has no spend cap, so `budget_usd` is ignored. Cost is unknown.
-//! - Events are `{"type": ...}` lines: `thread.started`, `turn.started`,
-//!   `item.started` / `item.updated` / `item.completed` (with an `item` whose
-//!   own `type` is `agent_message`, `reasoning`, `command_execution`, ...),
-//!   `turn.completed` (with `usage`), `turn.failed` (with `error.message`),
-//!   and `error` (with `message`). Unknown ones are ignored.
-//! - The answer is the text of the last `agent_message`, parsed as JSON. The
-//!   token usage comes after it, on `turn.completed`, so the per-run parser
-//!   ([`AgentAdapter::line_parser`]) holds the answer until then.
+//! Verified live against `codex-cli 0.178.0` on Windows:
+//! - `--ephemeral` prevents evaluation runs from writing session history into
+//!   `$CODEX_HOME/sessions/`.
+//! - `--ignore-rules` prevents user/project execpolicy `.rules` files from
+//!   affecting read-only evaluation runs.
+//! - `--ignore-user-config --disable apps` disables user MCP servers, plugins,
+//!   and hooks from `$CODEX_HOME/config.toml` (live probe proved `-c mcp_servers={}`
+//!   merges rather than clearing existing user MCP entries in `0.178.0`).
+//! - **Provider & model contract (`CODEX-W10-W1-9`):**
+//!   - Because `--ignore-user-config` drops `[model_providers.<id>]` tables from
+//!     `$CODEX_HOME/config.toml`, `build_command` inspects `$CODEX_HOME/config.toml`
+//!     before launching: if a non-default `model_provider` (anything other than
+//!     `"openai"`) is configured, the adapter fails closed with an actionable
+//!     error rather than silently switching providers.
+//!   - When `model_provider` is unset or `"openai"`, an explicit `request.model`
+//!     wins; otherwise any safe top-level `model` from `$CODEX_HOME/config.toml`
+//!     is forwarded via `-m` so the operator's configured OpenAI model is kept
+//!     despite `--ignore-user-config` (or Codex's built-in OpenAI default runs).
+//!   - On Windows, if `$CODEX_HOME/config.toml` configures `[windows] sandbox`
+//!     (or top-level `windows.sandbox`) as `"elevated"` or `"unelevated"`,
+//!     `build_command` forwards only that single sandbox mode so read-only
+//!     commands work inside the Windows sandbox without loading any other user
+//!     config.
+//! - Unauthenticated runs on `0.178.0` exit non-zero with empty stdout and emit
+//!   `Error: Not logged in. Run \`codex login\` or set CODEX_API_KEY.` on stderr;
+//!   `classify_stderr_failure` maps that to `FailureKind::Auth`.
+//! - Read-only sandbox allows reading files on disk (including `extra_read_dirs`);
+//!   `--add-dir` grants write access and is never used.
+//! - Codex has no spend cap, so `budget_usd` is ignored and cost is unknown.
 //! - Codex's structured output is strict (every property required, no extra
-//!   properties), so optional fields come back as `null`. Those nulls are
-//!   removed before the answer is reported (see [`strip_nulls`]).
+//!   properties), so optional fields come back as `null` and are removed via
+//!   [`strip_nulls`].
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -81,10 +78,10 @@ impl AgentAdapter for CodexAdapter {
         "codex"
     }
 
-    /// Never run against a real Codex install yet. Remove once a real
-    /// evaluation run through Codex has succeeded (sm-9dn.6).
+    /// Verified live against `codex-cli 0.178.0` with captured fixtures and
+    /// MCP/config isolation (`sm-ye2`).
     fn experimental(&self) -> bool {
-        true
+        false
     }
 
     fn build_command(&self, launch: &Launch, request: &RunRequest) -> Result<Command, String> {
@@ -92,12 +89,24 @@ impl AgentAdapter for CodexAdapter {
         // is also the run directory, so a relative path would point inside
         // itself. Pass it absolute.
         let cwd = absolute(&request.cwd);
-        let schema_path = write_schema_file(&cwd, &request.output_schema)?;
+        #[cfg(windows)]
+        let user_config = read_codex_user_config()?;
+        #[cfg(not(windows))]
+        let user_config = {
+            let mut cfg = read_codex_user_config()?;
+            cfg.windows_sandbox = None;
+            cfg
+        };
+        // Fail closed on unreadable/unsupported config or custom `model_provider`
+        // before touching disk or launching.
+        let schema_path = cwd.join(SCHEMA_FILE_NAME);
+        let args = build_args_with_codex_config(request, &cwd, &schema_path, &user_config)?;
+        write_schema_file(&cwd, &request.output_schema)?;
         if request.budget_usd.is_some() {
             log::info!("Codex has no spend cap; the run's budget is not enforced");
         }
         let mut cmd = launch.command();
-        cmd.args(build_args(request, &cwd, &schema_path));
+        cmd.args(args);
         cmd.current_dir(&cwd);
         Ok(cmd)
     }
@@ -121,17 +130,73 @@ impl AgentAdapter for CodexAdapter {
         let mut run = CodexRun::default();
         Box::new(move |line| run.feed(line))
     }
+
+    fn classify_stderr_failure(&self, stderr: &str) -> Option<(FailureKind, String)> {
+        let trimmed = stderr.trim();
+        if trimmed.is_empty() || !looks_like_auth(trimmed) {
+            return None;
+        }
+        Some((
+            FailureKind::Auth,
+            format!(
+                "{AUTH_MESSAGE} (Codex said: {})",
+                truncate(trimmed, ERROR_MESSAGE_CHARS)
+            ),
+        ))
+    }
+}
+
+/// Subset of `$CODEX_HOME/config.toml` inspected before launching Codex with
+/// `--ignore-user-config` (`CODEX-W10-W1-9`, `AGY-W10-W1-8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexUserConfig {
+    pub model_provider: Option<String>,
+    pub model: Option<String>,
+    pub windows_sandbox: Option<&'static str>,
 }
 
 /// The arguments after the program (and after the entry script for a node
-/// launch). The prompt is not among them: it goes on stdin (`-`).
+/// launch) using default user-config settings. The prompt goes on stdin (`-`).
 pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<OsString> {
+    build_args_with_codex_config(request, cwd, schema_path, &CodexUserConfig::default())
+        .expect("default CodexUserConfig is always valid")
+}
+
+/// Pure, cross-platform testable argument builder incorporating parsed
+/// `$CODEX_HOME/config.toml` metadata (`CODEX-W10-W1-9`, `AGY-W10-W1-8`).
+pub fn build_args_with_codex_config(
+    request: &RunRequest,
+    cwd: &Path,
+    schema_path: &Path,
+    user_config: &CodexUserConfig,
+) -> Result<Vec<OsString>, String> {
+    if let Some(provider) = user_config
+        .model_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if !provider.eq_ignore_ascii_case("openai") {
+            return Err(format!(
+                "Codex config sets custom model_provider = \"{provider}\", which cannot be loaded \
+                 while Skills Manager runs Codex with `--ignore-user-config` for MCP and plugin \
+                 isolation. Use Claude Code for evaluations, or set CODEX_HOME to an OpenAI-backed \
+                 Codex profile."
+            ));
+        }
+    }
+
     let mut args: Vec<OsString> = [
         "exec",
         "--json",
         "--sandbox",
         "read-only",
         "--skip-git-repo-check",
+        "--ephemeral",
+        "--ignore-rules",
+        "--ignore-user-config",
+        "--disable",
+        "apps",
     ]
     .iter()
     .map(OsString::from)
@@ -140,18 +205,229 @@ pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<O
     args.push(schema_path.as_os_str().to_owned());
     args.push("-C".into());
     args.push(cwd.as_os_str().to_owned());
-    if let Some(model) = request
+
+    let effective_model = request
         .model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-    {
+        .or_else(|| {
+            user_config
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| is_safe_model_id(m))
+        });
+    if let Some(model) = effective_model {
         args.push("-m".into());
         args.push(model.into());
     }
+
+    if let Some(sandbox_mode) = user_config.windows_sandbox {
+        args.push("-c".into());
+        args.push(format!("windows.sandbox=\"{sandbox_mode}\"").into());
+    }
+
     // Read the whole prompt from stdin.
     args.push("-".into());
-    args
+    Ok(args)
+}
+
+fn is_safe_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.is_ascii()
+        && !model.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+enum TestCodexHomeMode {
+    /// Ignore ambient `CODEX_HOME` and live `~/.codex` in unit tests unless a
+    /// test explicitly installs a [`TestCodexHomeGuard`].
+    #[default]
+    Isolated,
+    Path(PathBuf),
+    FromEnv,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CODEX_HOME_MODE: std::cell::RefCell<TestCodexHomeMode> =
+        const { std::cell::RefCell::new(TestCodexHomeMode::Isolated) };
+}
+
+fn resolve_codex_home_dir_from(
+    env_codex_home: Option<OsString>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_codex_home
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir.map(|h| h.join(".codex")))
+}
+
+fn resolve_codex_home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_CODEX_HOME_MODE.with(|slot| match &*slot.borrow() {
+            TestCodexHomeMode::Isolated => None,
+            TestCodexHomeMode::Path(dir) => Some(dir.clone()),
+            TestCodexHomeMode::FromEnv => {
+                resolve_codex_home_dir_from(std::env::var_os("CODEX_HOME"), None)
+            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        resolve_codex_home_dir_from(
+            std::env::var_os("CODEX_HOME"),
+            crate::core::target_registry::effective_home_dir(),
+        )
+    }
+}
+
+fn read_codex_user_config_from(codex_home: &Path) -> Result<CodexUserConfig, String> {
+    let config_path = codex_home.join("config.toml");
+    let raw = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CodexUserConfig::default());
+        }
+        Err(err) => {
+            return Err(format!(
+                "Could not read Codex config at {}: {err}. Fix or unset CODEX_HOME before \
+                 running isolated Codex evaluations.",
+                config_path.display()
+            ));
+        }
+    };
+    parse_codex_user_config(&raw).map_err(|err| {
+        format!(
+            "Invalid Codex config at {}: {err}",
+            config_path.display()
+        )
+    })
+}
+
+fn read_codex_user_config() -> Result<CodexUserConfig, String> {
+    let Some(home) = resolve_codex_home_dir() else {
+        return Ok(CodexUserConfig::default());
+    };
+    read_codex_user_config_from(&home)
+}
+
+fn parse_sandbox_allowlist(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "elevated" => Some("elevated"),
+        "unelevated" => Some("unelevated"),
+        _ => None,
+    }
+}
+
+/// Convert a byte offset inside `text` to 1-based `(line, column)` without
+/// copying or exposing any characters from `text`.
+fn byte_offset_to_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(text.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in text.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+/// Spec-compliant TOML extractor for top-level `model_provider`, top-level
+/// `model`, and `[windows].sandbox` / `windows.sandbox` (`CODEX-W10-W1-9`).
+///
+/// Fails closed on syntax errors or non-string values for those keys so
+/// multiline or malformed provider settings can never silently fall back to
+/// the built-in OpenAI provider under `--ignore-user-config`.
+///
+/// Diagnostic safety: NEVER formats `toml::de::Error` with `Display`, which
+/// renders the offending source line and can leak secrets from `config.toml`
+/// into evaluation/audit diagnostics. Reports only 1-based line/column and key
+/// names.
+pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, String> {
+    let table: toml::Table = toml::from_str(toml_text).map_err(|err| {
+        let location = match err.span() {
+            Some(span) => {
+                let (line, col) = byte_offset_to_line_col(toml_text, span.start);
+                format!(" at line {line}, column {col}")
+            }
+            None => String::new(),
+        };
+        format!(
+            "Invalid TOML syntax in Codex config.toml{location}. Fix or unset CODEX_HOME before \
+             running isolated Codex evaluations."
+        )
+    })?;
+
+    let mut cfg = CodexUserConfig::default();
+
+    if let Some(value) = table.get("model_provider") {
+        let Some(raw) = value.as_str() else {
+            return Err(
+                "Codex config.toml sets a non-string `model_provider` value (expected string); \
+                 refusing to launch Codex under `--ignore-user-config`."
+                    .to_string(),
+            );
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            cfg.model_provider = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(value) = table.get("model") {
+        let Some(raw) = value.as_str() else {
+            return Err(
+                "Codex config.toml sets a non-string `model` value (expected string); refusing \
+                 to launch Codex under `--ignore-user-config`."
+                    .to_string(),
+            );
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if !is_safe_model_id(trimmed) {
+                return Err(
+                    "Codex config.toml sets an invalid `model` value; refusing to launch Codex \
+                     under `--ignore-user-config`."
+                        .to_string(),
+                );
+            }
+            cfg.model = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(windows_val) = table.get("windows") {
+        let Some(windows_table) = windows_val.as_table() else {
+            return Err(
+                "Codex config.toml sets a non-table `windows` value (expected table); refusing to \
+                 launch Codex under `--ignore-user-config`."
+                    .to_string(),
+            );
+        };
+        if let Some(sandbox_val) = windows_table.get("sandbox") {
+            let Some(raw) = sandbox_val.as_str() else {
+                return Err(
+                    "Codex config.toml sets a non-string `windows.sandbox` value (expected \
+                     string); refusing to launch Codex under `--ignore-user-config`."
+                        .to_string(),
+                );
+            };
+            cfg.windows_sandbox = parse_sandbox_allowlist(raw);
+        }
+    }
+
+    Ok(cfg)
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -481,8 +757,9 @@ fn strip_code_fence(text: &str) -> &str {
     body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
 
-/// Whether an error message looks like rejected or missing credentials.
-/// A guess from the shape of HTTP errors; not seen from a real run.
+/// Whether an error message (from JSONL events or stderr) looks like rejected
+/// or missing credentials. Confirmed against `codex-cli 0.178.0` unauthenticated
+/// stderr (`Error: Not logged in. Run \`codex login\` or set CODEX_API_KEY.`).
 fn looks_like_auth(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -491,6 +768,7 @@ fn looks_like_auth(message: &str) -> bool {
         "unauthorized",
         "not logged in",
         "codex login",
+        "codex_api_key",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -530,10 +808,8 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! The fixtures `testdata/codex_*.jsonl` and every inline event line here
-    //! are SYNTHETIC: hand-written from the Codex docs and `exec_events.rs`,
-    //! not captured from a real run. Replace them with captured output once
-    //! Codex has been run for real.
+    //! `testdata/codex_success.jsonl` and `testdata/codex_auth_failure.stderr.txt`
+    //! are anonymized captures from live `codex-cli 0.178.0` runs (`sm-ye2`).
 
     use super::*;
     use crate::core::agent_runner::{run, ClaudeCodeAdapter, RunContext, RunOutput};
@@ -546,6 +822,7 @@ mod tests {
 
     const SUCCESS: &str = include_str!("testdata/codex_success.jsonl");
     const FAILURE: &str = include_str!("testdata/codex_failure.jsonl");
+    const AUTH_STDERR: &str = include_str!("testdata/codex_auth_failure.stderr.txt");
 
     /// A local copy of the v1 evaluation contract's shape. The real constant
     /// lives in `core/evaluation.rs` (sm-9dn.3).
@@ -646,6 +923,11 @@ mod tests {
             "--sandbox".into(),
             "read-only".into(),
             "--skip-git-repo-check".into(),
+            "--ephemeral".into(),
+            "--ignore-rules".into(),
+            "--ignore-user-config".into(),
+            "--disable".into(),
+            "apps".into(),
             "--output-schema".into(),
             schema_path.clone().into_os_string(),
             "-C".into(),
@@ -699,11 +981,271 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_experimental_and_claude_is_not() {
-        assert!(CodexAdapter.experimental());
+    fn codex_and_claude_are_both_graduated_non_experimental() {
+        assert!(!CodexAdapter.experimental());
         assert!(!ClaudeCodeAdapter.experimental());
         assert_eq!(CodexAdapter.key(), "codex");
         assert_eq!(CodexAdapter.binary_name(), "codex");
+    }
+
+    struct TestCodexHomeGuard(TestCodexHomeMode);
+
+    impl TestCodexHomeGuard {
+        fn path(dir: PathBuf) -> Self {
+            let prev = TEST_CODEX_HOME_MODE.with(|slot| slot.replace(TestCodexHomeMode::Path(dir)));
+            Self(prev)
+        }
+
+        fn honor_env() -> Self {
+            let prev = TEST_CODEX_HOME_MODE.with(|slot| slot.replace(TestCodexHomeMode::FromEnv));
+            Self(prev)
+        }
+    }
+
+    impl Drop for TestCodexHomeGuard {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            TEST_CODEX_HOME_MODE.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
+    #[test]
+    fn parses_codex_toml_sections_dotted_keys_multiline_strings_and_provider_guard() {
+        let cfg_text = r#"
+# Top-level OpenAI model and ignored multiline string containing fake headers
+model_provider = "openai"
+model = "gpt-5.4" # inline comment
+banner = """
+[windows]
+sandbox = "unelevated"
+model_provider = "evil"
+"""
+
+[ windows ]
+sandbox = "elevated" # comment
+
+[windows.nested]
+sandbox = "unelevated"
+
+[mcp_servers.foo]
+command = "bar"
+"#;
+        let parsed = parse_codex_user_config(cfg_text).unwrap();
+        assert_eq!(parsed.model_provider.as_deref(), Some("openai"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(parsed.windows_sandbox, Some("elevated"));
+
+        // Dotted top-level `windows.sandbox` works too.
+        let dotted = parse_codex_user_config("windows.sandbox = 'unelevated'\n").unwrap();
+        assert_eq!(dotted.windows_sandbox, Some("unelevated"));
+        assert_eq!(dotted.model_provider, None);
+        assert_eq!(dotted.model, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = tmp.path().join(SCHEMA_FILE_NAME);
+
+        // 1. Default/OpenAI provider forwards configured model + windows.sandbox before `-`.
+        let mut req_no_model = request(tmp.path());
+        req_no_model.model = None;
+        let args =
+            build_args_with_codex_config(&req_no_model, tmp.path(), &schema, &parsed).unwrap();
+        let expected_tail: Vec<OsString> = vec![
+            "-m".into(),
+            "gpt-5.4".into(),
+            "-c".into(),
+            "windows.sandbox=\"elevated\"".into(),
+            "-".into(),
+        ];
+        assert_eq!(&args[args.len() - 5..], expected_tail.as_slice());
+        assert!(args.iter().any(|a| a == "--ignore-user-config"));
+        assert!(args.iter().any(|a| a == "--disable"));
+        assert!(args.iter().any(|a| a == "--ephemeral"));
+        assert!(args.iter().any(|a| a == "--ignore-rules"));
+
+        // 2. Explicit request.model overrides config.toml's model.
+        let mut req_explicit = request(tmp.path());
+        req_explicit.model = Some("gpt-5.5".into());
+        let args_override =
+            build_args_with_codex_config(&req_explicit, tmp.path(), &schema, &parsed).unwrap();
+        let m_idx = args_override.iter().position(|a| a == "-m").unwrap();
+        assert_eq!(args_override[m_idx + 1], "gpt-5.5");
+
+        // 3. Non-default custom model_provider (including multiline TOML strings) fails closed.
+        for provider_toml in [
+            "model_provider = \"azure\"\nmodel = \"gpt-5.4\"\n",
+            "model_provider = \"\"\"\nazure\n\"\"\"\n",
+            "model_provider = '''\nazure\n'''\n",
+        ] {
+            let custom_provider = parse_codex_user_config(provider_toml).unwrap();
+            let err = build_args_with_codex_config(
+                &req_no_model,
+                tmp.path(),
+                &schema,
+                &custom_provider,
+            )
+            .unwrap_err();
+            assert!(err.contains("azure"), "{err}");
+            assert!(err.contains("--ignore-user-config"), "{err}");
+        }
+
+        // 4. Malformed TOML and non-string keys fail closed instead of falling back.
+        assert!(parse_codex_user_config("model_provider = \"unterminated").is_err());
+        assert!(parse_codex_user_config("model_provider = 123\n").is_err());
+        assert!(parse_codex_user_config("model = 42\n").is_err());
+        assert!(parse_codex_user_config("windows.sandbox = true\n").is_err());
+        assert!(parse_codex_user_config("windows = \"not-a-table\"\n").is_err());
+    }
+
+    #[test]
+    fn build_command_with_custom_codex_home_fails_closed_on_custom_provider_and_bad_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let _guard = TestCodexHomeGuard::path(codex_home.clone());
+
+        // 1. Missing config.toml succeeds with default config.
+        let ok_cmd = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap();
+        assert_eq!(ok_cmd.get_program(), "codex");
+        std::fs::remove_file(run_dir.join(SCHEMA_FILE_NAME)).unwrap();
+
+        // 2. Multiline triple-quoted custom provider fails closed before writing schema.
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"\"\"\ncustom\n\"\"\"\nmodel = \"my-proxy-model\"\n",
+        )
+        .unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("custom"), "{err}");
+        assert!(
+            !run_dir.join(SCHEMA_FILE_NAME).exists(),
+            "must fail before writing schema"
+        );
+
+        // 3. Malformed TOML fails closed before writing schema.
+        std::fs::write(codex_home.join("config.toml"), "model_provider = [unterminated\n")
+            .unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+
+        // 4. Directory at config.toml fails closed before writing schema.
+        std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+        std::fs::create_dir_all(codex_home.join("config.toml")).unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn toml_parse_and_type_errors_redact_raw_config_source_lines_and_secrets() {
+        let secret_syntax_toml = "model = \"gpt-5.4\"\napi_key = \"sk-SecretCanaryToken999\n";
+        let syntax_err = parse_codex_user_config(secret_syntax_toml).unwrap_err();
+        assert!(syntax_err.contains("line 2"), "{syntax_err}");
+        assert!(syntax_err.contains("column "), "{syntax_err}");
+        assert!(
+            !syntax_err.contains("sk-SecretCanaryToken999"),
+            "TOML syntax error must never leak raw secret values: {syntax_err}"
+        );
+        assert!(
+            !syntax_err.contains("api_key"),
+            "TOML syntax error must never echo raw source lines: {syntax_err}"
+        );
+
+        let bad_type_toml = "model_provider = 987654321\n";
+        let type_err = parse_codex_user_config(bad_type_toml).unwrap_err();
+        assert!(type_err.contains("model_provider"), "{type_err}");
+        assert!(type_err.contains("expected string"), "{type_err}");
+        assert!(
+            !type_err.contains("987654321"),
+            "type error must never echo raw config values: {type_err}"
+        );
+
+        let bad_model_toml = "model = \"bad secret token value\"\n";
+        let model_err = parse_codex_user_config(bad_model_toml).unwrap_err();
+        assert!(model_err.contains("`model`"), "{model_err}");
+        assert!(!model_err.contains("bad secret token value"), "{model_err}");
+
+        // Verify end-to-end through `CodexAdapter::build_command` as well.
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(codex_home.join("config.toml"), secret_syntax_toml).unwrap();
+        let _guard = TestCodexHomeGuard::path(codex_home);
+
+        let cmd_err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(cmd_err.contains("line 2"), "{cmd_err}");
+        assert!(!cmd_err.contains("sk-SecretCanaryToken999"), "{cmd_err}");
+        assert!(!cmd_err.contains("api_key"), "{cmd_err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn ambient_codex_home_env_is_isolated_in_tests_and_honored_when_opted_in() {
+        let _lock = crate::core::central_repo::test_base_dir_lock();
+        struct EnvGuard(Option<OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(val) => std::env::set_var("CODEX_HOME", val),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+            }
+        }
+        let _env_guard = EnvGuard(std::env::var_os("CODEX_HOME"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ambient_home = tmp.path().join("ambient-codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&ambient_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            ambient_home.join("config.toml"),
+            "model_provider = \"ambient-custom\"\n",
+        )
+        .unwrap();
+        std::env::set_var("CODEX_HOME", &ambient_home);
+
+        // Default test mode ignores ambient process CODEX_HOME so external shells
+        // never poison unit tests.
+        let cmd = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap();
+        assert_eq!(cmd.get_program(), "codex");
+        std::fs::remove_file(run_dir.join(SCHEMA_FILE_NAME)).unwrap();
+
+        // Explicit opt-in verifies env lookup + fail-closed custom provider.
+        let _opt_in = TestCodexHomeGuard::honor_env();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("ambient-custom"), "{err}");
+        assert_eq!(
+            resolve_codex_home_dir_from(
+                Some(OsString::from(&ambient_home)),
+                Some(PathBuf::from("/fallback-home")),
+            ),
+            Some(ambient_home)
+        );
+        assert_eq!(
+            resolve_codex_home_dir_from(None, Some(PathBuf::from("/fallback-home"))),
+            Some(PathBuf::from("/fallback-home/.codex"))
+        );
     }
 
     // --- Strict schema ----------------------------------------------------
@@ -844,19 +1386,16 @@ mod tests {
     #[test]
     fn success_fixture_parses_to_progress_then_finished_with_usage() {
         let events = feed_all(SUCCESS);
-        assert_eq!(
-            events[..2],
-            [
-                RunEvent::Progress {
-                    text: "Session started".into()
-                },
-                RunEvent::Progress {
-                    text: "Run bash -lc 'cat /skills/skill-judge/SKILL.md'".into()
-                },
-            ]
+        assert_eq!(events[0], RunEvent::Progress {
+            text: "Session started".into()
+        });
+        assert!(
+            matches!(&events[1], RunEvent::Progress { text } if text.starts_with("Run pwsh.exe")),
+            "{:?}",
+            events[1]
         );
-        // The prose message yields nothing; the JSON one is reported at once
-        // without usage, then again with the usage from turn.completed.
+        // The commentary message yields nothing; the JSON final_answer is
+        // reported at once without usage, then again with turn.completed usage.
         assert_eq!(events.len(), 4, "{events:?}");
         let RunEvent::Finished { usage, .. } = &events[2] else {
             panic!("expected Finished, got {:?}", events[2]);
@@ -865,25 +1404,18 @@ mod tests {
         let RunEvent::Finished { output_json, usage } = &events[3] else {
             panic!("expected Finished, got {:?}", events[3]);
         };
+        assert_eq!(output_json["schema_version"], 1);
+        assert_eq!(output_json["verdict"], "Good");
+        assert_eq!(output_json["score"], json!({"value": 105, "max": 120}));
+        assert_eq!(output_json["grade"], "B");
+        assert!(output_json.get("dimensions").is_none());
         assert_eq!(
-            *output_json,
-            json!({
-                "schema_version": 1,
-                "verdict": "A correct but thin API cheat-sheet.",
-                "score": {"value": 57, "max": 120},
-                "grade": "F",
-                "findings": [{
-                    "severity": "critical",
-                    "title": "Description has no WHEN clause",
-                    "detail": "States WHAT only.",
-                    "location": "SKILL.md:3"
-                }],
-                "report_markdown": "# Skill Evaluation Report: gif-search\n"
-            })
+            output_json["findings"][0]["title"],
+            "Missing fallback for absent names"
         );
         let tokens = usage.usage.as_ref().unwrap();
-        assert_eq!(tokens["input_tokens"], 24763);
-        assert_eq!(tokens["output_tokens"], 1220);
+        assert_eq!(tokens["input_tokens"], 27883);
+        assert_eq!(tokens["output_tokens"], 309);
         assert_eq!(usage.total_cost_usd, None, "Codex reports no cost");
     }
 
@@ -1057,6 +1589,9 @@ mod tests {
         fn line_parser(&self) -> Box<dyn FnMut(&str) -> Option<RunEvent> + '_> {
             CODEX.line_parser()
         }
+        fn classify_stderr_failure(&self, stderr: &str) -> Option<(FailureKind, String)> {
+            CODEX.classify_stderr_failure(stderr)
+        }
     }
 
     fn run_fixture(fixture: &str, code: i32) -> (Result<RunOutput, AppError>, Vec<RunEvent>) {
@@ -1096,9 +1631,9 @@ mod tests {
     fn a_run_reports_the_answer_with_the_turn_usage() {
         let (result, events) = run_fixture(SUCCESS, 0);
         let output = result.unwrap();
-        assert_eq!(output.output_json["grade"], "F");
+        assert_eq!(output.output_json["grade"], "B");
         assert!(output.output_json.get("dimensions").is_none());
-        assert_eq!(output.usage.usage.as_ref().unwrap()["input_tokens"], 24763);
+        assert_eq!(output.usage.usage.as_ref().unwrap()["input_tokens"], 27883);
         assert!(matches!(events.last(), Some(RunEvent::Finished { .. })));
     }
 
@@ -1108,6 +1643,45 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Agent);
         assert!(err.message.contains("codex login"), "{}", err.message);
+        assert!(matches!(
+            events.last(),
+            Some(RunEvent::Failed {
+                kind: FailureKind::Auth,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_run_with_captured_unauthenticated_stderr_classifies_as_auth_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("err.txt");
+        std::fs::write(&file, AUTH_STDERR).unwrap();
+        let (script, shell_path) = if cfg!(windows) {
+            (
+                format!("type \"{}\" 1>&2& exit /b 1", file.display()),
+                std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+            )
+        } else {
+            (format!("cat '{}' >&2; exit 1", file.display()), "/bin/sh".into())
+        };
+        let mut req = request(tmp.path());
+        req.extra_read_dirs.clear();
+        let mut events = Vec::new();
+        let err = run(
+            &ScriptedCodex { script },
+            &req,
+            &RunContext {
+                binary_override: Some(shell_path),
+                proxy_url: None,
+            },
+            &Arc::new(AtomicBool::new(false)),
+            &mut |e| events.push(e),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Agent);
+        assert!(err.message.contains("codex login"), "{}", err.message);
+        assert!(err.message.contains("Not logged in"), "{}", err.message);
         assert!(matches!(
             events.last(),
             Some(RunEvent::Failed {

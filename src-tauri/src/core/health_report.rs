@@ -1543,16 +1543,29 @@ fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Ass
     if let Some(state) = source_state_of(skill) {
         return assessed(state, None);
     }
-    if let Some(hold) = auto_round_state::current_hold(skill) {
-        return assessed(held_state(Some(hold.outcome)), Some(remembered_hold(&hold)));
+    let current_hold = auto_round_state::current_hold(skill);
+    // sm-3b2 (`AGY-W10-W1-2`, `CODEX-W10-W1-11`): when a subsequent check or
+    // update failed strictly AFTER the hold was recorded (`update_status ==
+    // "error"` with `last_check_error` and `last_checked_at > hold.held_at`),
+    // skip BOTH the remembered `fork-auto-hold` AND the matching SQLite
+    // `audit_hold` slot so `/health` surfaces the active failure.
+    let newer_error_supersedes_hold = current_hold
+        .as_ref()
+        .is_some_and(|hold| has_newer_error_than_hold(skill, hold));
+    if let Some(hold) = current_hold {
+        if !newer_error_supersedes_hold {
+            return assessed(held_state(Some(hold.outcome)), Some(remembered_hold(&hold)));
+        }
     }
-    if let Some(outcome) = audit_hold {
-        let logged = HoldDetail {
-            automatic: false,
-            remote_revision: None,
-            held_at: None,
-        };
-        return assessed(held_state(outcome), Some(logged));
+    if !newer_error_supersedes_hold {
+        if let Some(outcome) = audit_hold {
+            let logged = HoldDetail {
+                automatic: false,
+                remote_revision: None,
+                held_at: None,
+            };
+            return assessed(held_state(outcome), Some(logged));
+        }
     }
     let checkable = matches!(
         skill.source_type.as_str(),
@@ -1566,6 +1579,16 @@ fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Ass
         _ => SkillState::Unknown,
     };
     assessed(state, None)
+}
+
+/// Whether `skill` recorded an active check/update failure strictly after
+/// `hold` was recorded (`sm-3b2`).
+fn has_newer_error_than_hold(skill: &SkillRecord, hold: &AutoHold) -> bool {
+    skill.update_status == "error"
+        && skill_error(skill).is_some()
+        && skill
+            .last_checked_at
+            .is_some_and(|checked_at| checked_at > hold.held_at)
 }
 
 /// The status a check records for a local or imported skill whose source
@@ -3315,6 +3338,167 @@ mod local_edits_tests {
         assert_eq!(
             drift_exit_code, 3,
             "failed drift query must exit with code 3"
+        );
+    }
+
+    #[test]
+    fn sm_3b2_newer_update_error_supersedes_older_auto_hold_in_health_report() {
+        let lib = test_lib();
+        let store = &lib.store;
+
+        let dir = central_repo::skills_dir().join("held-then-errored");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), "---\nname: held-then-errored\n---\n").unwrap();
+
+        let hold_time = 1_700_000_000_000i64;
+        let newer_error_time = hold_time + 60_000;
+        let record = SkillRecord {
+            id: "held-then-errored".to_string(),
+            name: "held-then-errored".to_string(),
+            description: None,
+            source_type: "git".to_string(),
+            source_ref: Some("https://github.com/acme/repo.git".to_string()),
+            source_ref_resolved: Some("https://github.com/acme/repo.git".to_string()),
+            source_subpath: None,
+            source_branch: None,
+            source_revision: Some("rev-old".to_string()),
+            remote_revision: Some("rev-new".to_string()),
+            central_path: dir.to_string_lossy().to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: hold_time,
+            updated_at: hold_time,
+            status: "ok".to_string(),
+            update_status: "error".to_string(),
+            last_checked_at: Some(newer_error_time),
+            last_check_error: Some("Failed to install: Access is denied (os error 5)".to_string()),
+        };
+        store.insert_skill(&record).unwrap();
+
+        // Record a real bound auto-hold via `auto_round_state`, then stamp its
+        // `held_at` earlier than `last_checked_at` to reproduce sm-3b2.
+        {
+            let _attempt = auto_round_state::AutomaticAttempt::begin(&record.id);
+            let pending = [crate::commands::skills::PendingRemoval {
+                location: "library".to_string(),
+                path: "gone.md".to_string(),
+            }];
+            auto_round_state::remember_hold_unlocked(&record, "rev-new", &pending);
+        }
+        let mut hold = auto_round_state::auto_hold(&record.id)
+            .expect("auto_round_state should have recorded a bound hold");
+        hold.held_at = hold_time;
+        crate::core::fork_files::write(
+            crate::core::fork_files::ForkConcern::AutoHold,
+            &record.id,
+            &hold,
+        )
+        .unwrap();
+        assert!(
+            auto_round_state::current_hold(&record).is_some(),
+            "hold fixture must genuinely bind to record"
+        );
+
+        // Also populate the matching SQLite `audit_active_hold:<id>` slot just
+        // like production `audit_policy` does (`AGY-W10-W1-2`, `CODEX-W10-W1-11`).
+        store
+            .set_setting(
+                &format!("audit_active_hold:{}", record.id),
+                r#"{"hold":"episode-1","held_as":"held_removals"}"#,
+            )
+            .unwrap();
+        assert!(
+            audit_policy::active_holds(store)
+                .unwrap()
+                .contains_key(&record.id),
+            "fixture must carry both fork-auto-hold and SQLite audit_hold"
+        );
+
+        // 1. Newer error (`last_checked_at > held_at`) must supersede BOTH holds
+        //    and surface as Failed with its error message and needs_owner = true.
+        let report = build(store).unwrap();
+        assert!(report.needs_owner);
+        assert_eq!(
+            report.updates.counts.get(&SkillState::Failed).copied().unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            report
+                .updates
+                .counts
+                .get(&SkillState::HeldRemovals)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        let group = report
+            .updates
+            .groups
+            .iter()
+            .find(|g| g.skills.iter().any(|s| s.id == record.id))
+            .expect("skill should appear in owner groups");
+        assert_eq!(group.cause, SkillState::Failed);
+        assert_eq!(
+            group.error.as_deref(),
+            Some("Failed to install: Access is denied (os error 5)")
+        );
+
+        // 2. Equal timestamps (`last_checked_at == held_at`): hold still wins.
+        hold.held_at = newer_error_time;
+        crate::core::fork_files::write(
+            crate::core::fork_files::ForkConcern::AutoHold,
+            &record.id,
+            &hold,
+        )
+        .unwrap();
+        let equal_report = build(store).unwrap();
+        assert!(equal_report.needs_owner);
+        assert_eq!(
+            equal_report
+                .updates
+                .counts
+                .get(&SkillState::HeldRemovals)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            equal_report
+                .updates
+                .counts
+                .get(&SkillState::Failed)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        // 3. Hold strictly newer than `last_checked_at`: hold still wins.
+        hold.held_at = newer_error_time + 60_000;
+        crate::core::fork_files::write(
+            crate::core::fork_files::ForkConcern::AutoHold,
+            &record.id,
+            &hold,
+        )
+        .unwrap();
+        let held_report = build(store).unwrap();
+        assert!(held_report.needs_owner);
+        assert_eq!(
+            held_report
+                .updates
+                .counts
+                .get(&SkillState::HeldRemovals)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            held_report
+                .updates
+                .counts
+                .get(&SkillState::Failed)
+                .copied()
+                .unwrap_or(0),
+            0
         );
     }
 }

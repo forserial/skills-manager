@@ -183,16 +183,60 @@ pub(super) enum TagEdit {
     Renamed { from: String, to: String },
     /// A tag deleted from every skill.
     Deleted { tag: String },
+    /// One approved skill's tag renamed surgically without touching unapproved
+    /// skills or overwriting extra arriving tags (`CODEX-W10-W1-3`).
+    SkillRenamed {
+        skill_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_key: Option<String>,
+        from: String,
+        to: String,
+    },
+    /// One approved skill's tag deleted surgically without touching unapproved
+    /// skills or overwriting extra arriving tags (`CODEX-W10-W1-3`).
+    SkillDeleted {
+        skill_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_key: Option<String>,
+        tag: String,
+    },
 }
 
 impl TagEdit {
-    /// Whether this edit sets skill `skill_id`'s tags whole.
-    fn sets_tags_of(&self, skill_id: &str) -> bool {
-        matches!(self, TagEdit::Set { skill_id: id, .. } if id == skill_id)
+    /// Whether this edit targets `skill_id` specifically (either whole-set or
+    /// per-skill surgical rename/delete).
+    fn targets_skill_id(&self, skill_id: &str) -> bool {
+        matches!(
+            self,
+            TagEdit::Set { skill_id: id, .. }
+                | TagEdit::SkillRenamed { skill_id: id, .. }
+                | TagEdit::SkillDeleted { skill_id: id, .. }
+                if id == skill_id
+        )
     }
 
-    /// The tags `tags`, of skill `skill_id`, with this edit made to them.
-    pub(super) fn apply(&self, skill_id: &str, tags: &mut Vec<String>) {
+    /// Whether a per-skill edit matches a record by `skill_id` or normalized
+    /// `path_key` (supporting first-connect clone ID remapping on the same path).
+    fn matches_skill_record(
+        target_id: &str,
+        target_path_key: Option<&str>,
+        record_skill_id: &str,
+        record_path_key: Option<&str>,
+    ) -> bool {
+        target_id == record_skill_id
+            || target_path_key
+                .zip(record_path_key)
+                .is_some_and(|(a, b)| !a.is_empty() && a == b)
+    }
+
+    /// The tags `tags`, of skill `skill_id` (optionally with normalized
+    /// `record_path_key`), with this edit made to them.
+    pub(super) fn apply(
+        &self,
+        skill_id: &str,
+        record_path_key: Option<&str>,
+        tags: &mut Vec<String>,
+    ) {
         match self {
             TagEdit::Set { skill_id: id, tags: set } if id == skill_id => *tags = set.clone(),
             TagEdit::Set { .. } => {}
@@ -203,6 +247,28 @@ impl TagEdit {
                 }
             }
             TagEdit::Deleted { tag } => tags.retain(|kept| kept != tag),
+            TagEdit::SkillRenamed {
+                skill_id: id,
+                path_key,
+                from,
+                to,
+            } => {
+                if Self::matches_skill_record(id, path_key.as_deref(), skill_id, record_path_key)
+                    && tags.contains(from)
+                {
+                    tags.retain(|tag| tag != from);
+                    tags.push(to.clone());
+                }
+            }
+            TagEdit::SkillDeleted {
+                skill_id: id,
+                path_key,
+                tag,
+            } => {
+                if Self::matches_skill_record(id, path_key.as_deref(), skill_id, record_path_key) {
+                    tags.retain(|kept| kept != tag);
+                }
+            }
         }
     }
 }
@@ -272,7 +338,9 @@ impl DeferredEdits {
         self.skill_sources.retain(|id, _| unread.contains(id));
         self.fetched_updates.retain(|id, _| unread.contains(id));
         self.tag_edits.retain(|kept| match &kept.edit {
-            TagEdit::Set { skill_id, .. } => unread.contains(skill_id),
+            TagEdit::Set { skill_id, .. }
+            | TagEdit::SkillRenamed { skill_id, .. }
+            | TagEdit::SkillDeleted { skill_id, .. } => unread.contains(skill_id),
             TagEdit::Renamed { .. } | TagEdit::Deleted { .. } => !unread.is_empty(),
         });
         if unread.is_empty() {
@@ -291,11 +359,51 @@ impl DeferredEdits {
     }
 
     /// Whether an edit of skill `skill_id` alone is kept: its source, an
-    /// update of it, or its tags set.
+    /// update of it, or its tags set/migrated.
     pub(super) fn edits_skill(&self, skill_id: &str) -> bool {
         self.skill_sources.contains_key(skill_id)
             || self.fetched_updates.contains_key(skill_id)
-            || self.tag_edits.iter().any(|kept| kept.edit.sets_tags_of(skill_id))
+            || self
+                .tag_edits
+                .iter()
+                .any(|kept| kept.edit.targets_skill_id(skill_id))
+    }
+
+    /// Whether skill `skill_id` still has a per-skill deferred edit whose
+    /// record was NOT read during this reindex (accounting for `path_key`-matched
+    /// per-skill tag deltas already laid over a first-connect ID-remapped record,
+    /// `CODEX-W10-W1-3`).
+    pub(super) fn has_unread_skill_edit(
+        &self,
+        skill_id: &str,
+        read_ids: &HashSet<String>,
+        read_path_keys: &HashSet<String>,
+    ) -> bool {
+        if read_ids.contains(skill_id) {
+            return false;
+        }
+        if self.skill_sources.contains_key(skill_id) || self.fetched_updates.contains_key(skill_id) {
+            return true;
+        }
+        self.tag_edits.iter().any(|kept| match &kept.edit {
+            TagEdit::Set { skill_id: id, .. } => id == skill_id,
+            TagEdit::SkillRenamed {
+                skill_id: id,
+                path_key,
+                ..
+            }
+            | TagEdit::SkillDeleted {
+                skill_id: id,
+                path_key,
+                ..
+            } => {
+                id == skill_id
+                    && !path_key
+                        .as_deref()
+                        .is_some_and(|pk| !pk.is_empty() && read_path_keys.contains(pk))
+            }
+            TagEdit::Renamed { .. } | TagEdit::Deleted { .. } => false,
+        })
     }
 
     /// Whether agent toggles of skill `skill_id`'s membership of preset
@@ -334,11 +442,11 @@ impl DeferredEdits {
     }
 
     /// Note `edit` of the tags. Setting a skill's tags makes each earlier
-    /// setting of them moot; the same rename or deletion just made, of each
-    /// skill it changed, is kept once.
+    /// per-skill tag edit of it moot; the same edit just made is kept once.
     pub(super) fn note_tag_edit(&mut self, edit: TagEdit) {
         if let TagEdit::Set { skill_id, .. } = &edit {
-            self.tag_edits.retain(|kept| !kept.edit.sets_tags_of(skill_id));
+            self.tag_edits
+                .retain(|kept| !kept.edit.targets_skill_id(skill_id));
         }
         if self.tag_edits.last().map(|kept| &kept.edit) != Some(&edit) {
             self.push_tag_edit(edit);
@@ -378,7 +486,8 @@ impl DeferredEdits {
     pub(super) fn note_skill_deleted(&mut self, skill_id: &str) {
         self.skill_sources.remove(skill_id);
         self.fetched_updates.remove(skill_id);
-        self.tag_edits.retain(|kept| !kept.edit.sets_tags_of(skill_id));
+        self.tag_edits
+            .retain(|kept| !kept.edit.targets_skill_id(skill_id));
         self.deleted_skills.insert(skill_id.to_string());
     }
 
@@ -470,8 +579,9 @@ impl DeferredEdits {
             return;
         }
         let mut tags = record.tags.clone();
+        let record_path_key = (!record.path_key.is_empty()).then_some(record.path_key.as_str());
         for kept in self.tag_edits.iter().filter(|kept| kept.seq > tags_held) {
-            kept.edit.apply(id, &mut tags);
+            kept.edit.apply(id, record_path_key, &mut tags);
         }
         record.tags = super::sorted_tags(&tags);
     }

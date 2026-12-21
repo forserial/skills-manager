@@ -269,6 +269,7 @@ pub(crate) fn write_all_from_db_unlocked(store: &SkillStore) -> Result<()> {
         super::fork_files::sweep_orphans_unlocked(store)?;
         if preset_files.is_some() {
             super::preset_composition::sweep_orphan_preset_includes_unlocked(store)?;
+            super::curation_notes::sweep_orphan_preset_notes_unlocked(store)?;
         }
     }
     Ok(())
@@ -447,7 +448,8 @@ pub(crate) fn write_preset_edit_unlocked(store: &SkillStore, edit: PresetEdit<'_
         }
         PresetEdit::Deleted(id) => {
             remove_records_of_preset(id)?;
-            super::preset_composition::on_preset_deleted_files_unlocked(id)
+            super::preset_composition::on_preset_deleted_files_unlocked(id)?;
+            super::curation_notes::on_preset_deleted_curation_note_unlocked(id)
         }
         // A skill added has its record from the write above, unless one is
         // there already.
@@ -821,6 +823,11 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
     let skills_root = central_repo::skills_dir();
 
     let metadata_ids: HashSet<String> = skills.iter().map(|m| m.skill_id.clone()).collect();
+    let metadata_path_keys: HashSet<String> = skills
+        .iter()
+        .map(|m| m.path_key.clone())
+        .filter(|pk| !pk.is_empty())
+        .collect();
 
     // sm-69q.22: everything is read and hashed before the first write, and
     // the writes are one transaction, so a failure leaves the database as it
@@ -844,10 +851,11 @@ fn reindex_from_metadata_once(store: &SkillStore) -> Result<()> {
     // sm-2eo.7 R13: a skill whose source the owner chose, or an update moved
     // on, or whose tags they set, while its record was away keeps its row,
     // and that edit, until the record is read, wherever its folder is
-    // meanwhile (R14, R15).
+    // meanwhile (R14, R15). Per-skill tag deltas matched by `path_key` onto a
+    // first-connect ID-remapped record are already read and settled cleanly.
     let edits_awaiting_records: HashSet<String> = existing_by_id
         .keys()
-        .filter(|id| edits.edits_skill(id) && !metadata_ids.contains(*id))
+        .filter(|id| edits.has_unread_skill_edit(id, &metadata_ids, &metadata_path_keys))
         .cloned()
         .collect();
     // The rows kept without their records read, or, below, their folders
@@ -1288,7 +1296,8 @@ fn write_tags_edit(store: &SkillStore, skill_id: &str, edit: &TagEdit) -> Result
 /// it back if that changed them.
 fn write_tags_edited(path: &Path, meta: SkillMetaFile, edit: &TagEdit) -> Result<()> {
     let mut tags = meta.tags.clone();
-    edit.apply(&meta.skill_id, &mut tags);
+    let record_path_key = (!meta.path_key.is_empty()).then_some(meta.path_key.as_str());
+    edit.apply(&meta.skill_id, record_path_key, &mut tags);
     let tags = sorted_tags(&tags);
     if tags == meta.tags {
         return Ok(());
@@ -1353,6 +1362,114 @@ pub(crate) fn write_tag_change_unlocked(
     for (path, meta) in records {
         write_tags_edited(&path, meta, &edit)?;
     }
+    Ok(())
+}
+
+/// Whether portable tag metadata writes are currently deferred (reindex deferred
+/// or deferred edits active).
+pub(crate) fn is_tag_publish_deferred() -> bool {
+    super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept()
+}
+
+/// Opaque read-only snapshot of queued `DeferredEdits` for laying outstanding
+/// edits onto existing portable skill records before advancing checkpoints
+/// (`CODEX-W10-W1-3`).
+pub(crate) struct DeferredEditsSnapshot(DeferredEdits);
+
+impl DeferredEditsSnapshot {
+    /// Read the current `DeferredEdits` file (failing closed if corrupt or from
+    /// an unsupported schema version).
+    pub(crate) fn read() -> Result<Self> {
+        Ok(Self(DeferredEdits::read()?))
+    }
+
+    /// Fold all outstanding applicable `DeferredEdits` onto `meta` starting
+    /// after `meta`'s existing tag checkpoint, matching [`lay_edits`] verbatim.
+    pub(crate) fn lay_on_skill_meta(&self, meta: &SkillMetaFile) -> SkillMetaFile {
+        let tags_held = self.0.tags_held_by(&meta.skill_id, &meta.tags);
+        let mut laid = meta.clone();
+        self.0.lay_on_skill(&mut laid, tags_held);
+        laid
+    }
+}
+
+/// Build a fresh `SkillMetaFile` from SQLite state for a skill with no existing
+/// portable metadata file on disk (`CODEX-W10-W1-3`, `AGY-W10-W1-7`).
+pub(crate) fn build_new_skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
+    skill_meta(skill, tags, None)
+}
+
+/// Ensure `.skills-manager/schema.json` exists. Caller holds `RepoLock`.
+pub(crate) fn ensure_schema_file_unlocked() -> Result<()> {
+    write_schema()
+}
+
+/// Normalized portable `path_key` for `skill`, if its central path sits inside
+/// the library skills directory (used to preserve per-skill deferred tag deltas
+/// across first-connect ID remapping on the same folder, `CODEX-W10-W1-3`).
+pub(crate) fn skill_path_key_for_skill(skill: &SkillRecord) -> Option<String> {
+    relative_skill_path(&skill.central_path)
+        .ok()
+        .map(|rel| path_key(&rel))
+}
+
+/// One per-skill surgical tag delta queued in `DeferredEdits` during a deferred
+/// tag facet migration (`CODEX-W10-W1-3`).
+pub(crate) enum DeferredSkillTagDelta {
+    Renamed {
+        skill_id: String,
+        path_key: Option<String>,
+        from: String,
+        to: String,
+    },
+    Deleted {
+        skill_id: String,
+        path_key: Option<String>,
+        tag: String,
+    },
+}
+
+/// Record a batch of per-skill surgical tag deltas into `DeferredEdits` in one
+/// save (never broadening destructive drops or renames to unapproved skills that
+/// arrive later, `CODEX-W10-W1-3`), and optionally record watermarks for local
+/// portable files already updated in place.
+pub(crate) fn note_deferred_skill_tag_deltas_unlocked(
+    deltas: &[DeferredSkillTagDelta],
+    held_records: &[(String, Vec<String>)],
+) -> Result<()> {
+    if deltas.is_empty() && held_records.is_empty() {
+        return Ok(());
+    }
+    DeferredEdits::keep(|edits| {
+        for delta in deltas {
+            let tag_edit = match delta {
+                DeferredSkillTagDelta::Renamed {
+                    skill_id,
+                    path_key,
+                    from,
+                    to,
+                } => TagEdit::SkillRenamed {
+                    skill_id: skill_id.clone(),
+                    path_key: path_key.clone(),
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                DeferredSkillTagDelta::Deleted {
+                    skill_id,
+                    path_key,
+                    tag,
+                } => TagEdit::SkillDeleted {
+                    skill_id: skill_id.clone(),
+                    path_key: path_key.clone(),
+                    tag: tag.clone(),
+                },
+            };
+            edits.note_tag_edit(tag_edit);
+        }
+        for (skill_id, applied_tags) in held_records {
+            edits.note_tags_held(skill_id.clone(), applied_tags.clone());
+        }
+    })?;
     Ok(())
 }
 

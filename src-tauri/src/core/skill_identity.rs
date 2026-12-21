@@ -1737,6 +1737,47 @@ pub fn format_physical_entry_id(id: PhysicalEntryId) -> String {
     }
 }
 
+/// Compute the OS-level [`PhysicalEntryId`] directly from an already-opened
+/// [`std::fs::File`] handle without re-querying any filesystem pathname
+/// (`CODEX-W10-W1-6`, `CODEX-W10-W1-1`).
+pub(crate) fn physical_entry_id_from_file(file: &std::fs::File) -> Option<PhysicalEntryId> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+
+        let handle = file.as_raw_handle() as _;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is borrowed from a live `std::fs::File` and `info`
+        // is a properly aligned stack buffer valid for the duration of the call.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let volume = u64::from(info.dwVolumeSerialNumber);
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        if volume == 0 && index == 0 {
+            return None;
+        }
+        Some((volume, index))
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
 /// Compute the OS-level [`PhysicalEntryId`] for an already-validated path
 /// without following a leaf symlink or Windows junction.
 pub(crate) fn physical_entry_id_no_follow(path: &Path) -> Option<PhysicalEntryId> {

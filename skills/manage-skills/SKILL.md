@@ -793,7 +793,7 @@ Useful organization queries:
 "$SM" --json skills list --deployed-to codex  # agent key, target id, hermes:profile:<name>, or project
 ```
 
-Evaluate: `skills evaluate <skill> [--evaluator skill-judge] [--agent claude_code] [--model <m>]` runs a paid agent review (about $1, a few minutes; ask first), and `skills evaluations <skill>` lists stored runs newest first with `stale: true` once the skill changed.
+Evaluate: `skills evaluate <skill> [--evaluator skill-judge] [--agent claude_code|codex] [--model <m>]` runs a paid agent review (about $1, a few minutes; ask first), and `skills evaluations <skill>` lists stored runs newest first with `stale: true` once the skill changed. When using `--agent codex`, Skills Manager runs `codex exec` with `--ephemeral --ignore-rules --ignore-user-config --disable apps` so user MCP servers, plugins, and hooks stay isolated; it forwards an OpenAI top-level `model` from `$CODEX_HOME/config.toml` when `--model` is omitted (and `[windows] sandbox` on Windows), and fails closed if `$CODEX_HOME/config.toml` sets a non-default custom `model_provider` (which cannot be loaded under `--ignore-user-config`).
 
 Each run records the upstream revision it judged: `source_revision` (the commit its files came from), `baseline_revision` (the skill's baseline then) and `upstream_revision` (where upstream is now; it differs from `source_revision` once the skill has moved on). `subject` is `library` for the library copy and `incoming` for an update evaluated before applying it.
 

@@ -3,8 +3,8 @@
 use super::codex::CodexAdapter;
 use super::{AgentAdapter, ClaudeCodeAdapter};
 
-/// Every adapter, in the order a picker should list them. Codex is
-/// experimental (never run against a real install; see sm-ye2).
+/// Every adapter, in the order a picker should list them. Both Claude Code and
+/// Codex are verified against real installs (`sm-ye2`).
 pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
     vec![Box::new(ClaudeCodeAdapter), Box::new(CodexAdapter)]
 }
@@ -64,9 +64,9 @@ mod tests {
     }
 
     #[test]
-    fn codex_is_registered_and_marked_experimental() {
+    fn codex_is_registered_and_graduated() {
         let codex = adapter_for("codex").expect("codex adapter registered");
-        assert!(codex.experimental());
+        assert!(!codex.experimental());
         assert!(!adapter_for("claude_code").unwrap().experimental());
     }
 

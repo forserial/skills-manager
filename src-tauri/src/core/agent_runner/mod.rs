@@ -209,6 +209,13 @@ pub trait AgentAdapter: Send + Sync {
     fn line_parser(&self) -> Box<dyn FnMut(&str) -> Option<RunEvent> + '_> {
         Box::new(move |line| self.parse_line(line))
     }
+
+    /// Classify a non-zero exit that produced no stdout verdict from its
+    /// captured stderr (for example Codex CLI's `Not logged in` stderr error
+    /// when invoked without credentials).
+    fn classify_stderr_failure(&self, _stderr: &str) -> Option<(FailureKind, String)> {
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -405,14 +412,19 @@ fn run_inner(
                 ),
             )
         }),
-        _ if !exit.success => Err(failure(
-            FailureKind::LaunchFailed,
-            format!(
-                "{name} exited with {} before producing a result.{}",
-                exit_code(&exit),
-                stderr_suffix(&exit)
-            ),
-        )),
+        _ if !exit.success => {
+            if let Some((kind, message)) = adapter.classify_stderr_failure(&exit.stderr) {
+                return Err(failure(kind, message));
+            }
+            Err(failure(
+                FailureKind::LaunchFailed,
+                format!(
+                    "{name} exited with {} before producing a result.{}",
+                    exit_code(&exit),
+                    stderr_suffix(&exit)
+                ),
+            ))
+        }
         _ => Err(failure(
             FailureKind::InvalidOutput,
             format!("{name} exited without producing a result."),
