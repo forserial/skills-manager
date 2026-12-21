@@ -276,4 +276,74 @@ describe("FacetedTagFilterBar", () => {
       mocks.invoke.mock.calls.filter(([cmd]) => cmd === "preview_tag_facet_migration"),
     ).toHaveLength(2);
   });
+
+  it("traps Tab/Shift+Tab focus inside the Organize Tags modal, marks background inert, and restores focus on Escape (CODEX-W10-W3-7)", async () => {
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "preview_tag_facet_migration") return basePlan;
+      return null;
+    });
+
+    const node = mount(
+      <FacetedTagFilterBar
+        tags={["rust"]}
+        skills={[{ tags: ["rust"] }]}
+        selected={new Set()}
+        onToggle={vi.fn()}
+        onClear={vi.fn()}
+        hasUntagged={false}
+      />,
+    );
+
+    const trigger = node.querySelector<HTMLButtonElement>('[data-testid="organize-tags-btn"]')!;
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    await act(async () => {
+      trigger.click();
+    });
+
+    const modal = document.body.querySelector<HTMLElement>(
+      '[data-testid="tag-facet-migration-modal"]',
+    )!;
+    expect(modal).not.toBeNull();
+    // Initial focus moved into modal and background root is marked inert + aria-hidden.
+    expect(modal.contains(document.activeElement)).toBe(true);
+    expect(node.getAttribute("aria-hidden")).toBe("true");
+    expect(node.hasAttribute("inert")).toBe(true);
+
+    const focusables = Array.from(
+      modal.querySelectorAll<HTMLElement>("button:not([disabled]), input:not([disabled])"),
+    );
+    expect(focusables.length).toBeGreaterThanOrEqual(2);
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+
+    // Shift+Tab from first focusable wraps to last inside modal.
+    first.focus();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(last);
+
+    // Tab from last focusable wraps to first inside modal.
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", shiftKey: false, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.activeElement).toBe(first);
+
+    // Escape closes modal, clears background inert/aria-hidden, and restores focus to trigger.
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.body.querySelector('[data-testid="tag-facet-migration-modal"]')).toBeNull();
+    expect(node.getAttribute("aria-hidden")).toBeNull();
+    expect(node.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
 });

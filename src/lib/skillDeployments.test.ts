@@ -41,6 +41,11 @@ function makeSkill(overrides: Partial<ManagedSkill> = {}): ManagedSkill {
     targets: [],
     preset_ids: [],
     tags: [],
+    pack_key: "local:lib",
+    pack_label: "lib",
+    pack_kind: "local_folder",
+    curation_note: null,
+    in_any_preset: false,
     ...overrides,
   };
 }
@@ -477,5 +482,43 @@ describe("skillDeployments helpers", () => {
       instance: 0,
       project: 0,
     });
+  });
+
+  it("enforces required Wave 10 DTO fields on ManagedSkill at compile time (CODEX-W10-W3-9)", () => {
+    const valid: ManagedSkill = makeSkill({
+      pack_key: "repo:github.com/acme/tools",
+      pack_label: "acme/tools",
+      pack_kind: "repo",
+      curation_note: null,
+      in_any_preset: false,
+    });
+    expect(valid.curation_note).toBeNull();
+    expect(valid.in_any_preset).toBe(false);
+
+    // @ts-expect-error in_any_preset and pack metadata are required on ManagedSkill
+    const missingRequired: ManagedSkill = {
+      id: "missing",
+      name: "missing",
+      description: null,
+      source_type: "local",
+      source_ref: null,
+      source_ref_resolved: null,
+      source_subpath: null,
+      source_branch: null,
+      source_revision: null,
+      remote_revision: null,
+      update_status: "local_only",
+      last_checked_at: null,
+      last_check_error: null,
+      central_path: "/lib/missing",
+      enabled: true,
+      created_at: 0,
+      updated_at: 0,
+      status: "ok",
+      targets: [],
+      preset_ids: [],
+      tags: [],
+    };
+    expect(missingRequired.id).toBe("missing");
   });
 });

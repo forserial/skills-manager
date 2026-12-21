@@ -714,6 +714,9 @@
     "batchUpdateFailed": "{{count}} skills failed to refresh",
     "batchUpdateFailedDetail": "{{count}} skill(s) failed to refresh: {{details}}",
     "skillUpdateFailed": "Failed to update {{name}}: {{reason}}",
+    "skillCheckFailed": "Failed to check {{name}}: {{reason}}",
+    "relinkFailed": "Failed to relink {{name}}: {{reason}}",
+    "detachFailed": "Failed to detach {{name}}: {{reason}}",
     "hermesUsageBadge": "Hermes · {{count}}",
     "hermesUsageTooltip": "Hermes: {{uses}} uses · {{views}} views across {{profiles}} profile(s)",
     "curationFilters": {
@@ -2565,6 +2568,9 @@
     "placeholder": "Why you keep this, caveats, or how it fits your setup…",
     "charCount": "{{count}} / {{max}}",
     "tooLong": "Note exceeds the {{max}}-character limit.",
+    "loading": "Loading note…",
+    "loadFailed": "Failed to load note.",
+    "retryLoad": "Retry",
     "saveFailed": "Failed to save curation note.",
     "clearFailed": "Failed to clear curation note."
   },

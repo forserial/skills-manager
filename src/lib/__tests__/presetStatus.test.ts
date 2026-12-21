@@ -47,6 +47,11 @@ function makeSkill(id: string, presetIds: string[]): ManagedSkill {
     targets: [],
     preset_ids: presetIds,
     tags: [],
+    pack_key: "local:fixture",
+    pack_label: "fixture",
+    pack_kind: "local_folder",
+    curation_note: null,
+    in_any_preset: presetIds.length > 0,
   };
 }
 

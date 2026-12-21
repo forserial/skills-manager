@@ -99,12 +99,62 @@ describe("SkillTagEditor", () => {
     ]);
     expect(onChanged).toHaveBeenCalledWith(["domain:rust", "workflow:needs-review"]);
 
-    // Remove existing tag.
+    // Remove existing tag while parent `tags` prop has not refreshed yet:
+    // keeps the just-acknowledged `workflow:needs-review` tag instead of clobbering it.
     const removeBtn = container.querySelector<HTMLButtonElement>(
       'button[aria-label="Remove tag domain:rust"]',
     )!;
     await act(async () => removeBtn.click());
-    expect(setSkillTagsMock).toHaveBeenCalledWith("s1", []);
+    expect(setSkillTagsMock).toHaveBeenCalledWith("s1", ["workflow:needs-review"]);
+  });
+
+  it("accumulates sequential add mutations against acknowledged tags before parent refreshes (CODEX-W10-W3-1)", async () => {
+    setSkillTagsMock.mockResolvedValue(undefined);
+    const onChanged = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <SkillTagEditor
+          skillId="s1"
+          tags={["domain:a"]}
+          allTags={["domain:a", "domain:b", "domain:c"]}
+          onChanged={onChanged}
+        />,
+      ),
+    );
+
+    // First mutation: add domain:b while parent prop remains ["domain:a"].
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const input = container.querySelector("input")!;
+    const addConfirm = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input, "domain:b"));
+    await act(async () => addConfirm.click());
+    expect(setSkillTagsMock).toHaveBeenNthCalledWith(1, "s1", ["domain:a", "domain:b"]);
+
+    // Second mutation BEFORE parent rerenders with updated tags prop: add domain:c.
+    const input2 = container.querySelector("input")!;
+    const addConfirm2 = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input2, "domain:c"));
+    await act(async () => addConfirm2.click());
+    expect(setSkillTagsMock).toHaveBeenNthCalledWith(2, "s1", [
+      "domain:a",
+      "domain:b",
+      "domain:c",
+    ]);
+    expect(
+      container.querySelector('[data-testid="skill-tag-chip-domain:b"]'),
+    ).not.toBeNull();
+    expect(
+      container.querySelector('[data-testid="skill-tag-chip-domain:c"]'),
+    ).not.toBeNull();
   });
 
   it("guards in-flight tag saves when skillId switches before completion", async () => {

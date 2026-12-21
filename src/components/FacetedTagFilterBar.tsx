@@ -69,6 +69,21 @@ function partitionPlanActions(actions: readonly TagFacetMigrationAction[]) {
   return { renames, redundantDrops, profileDrops, keptCount };
 }
 
+const MODAL_FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function getModalFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute("disabled") && el.getAttribute("aria-hidden") !== "true",
+  );
+}
+
 export function FacetedTagFilterBar({
   tags,
   skills,
@@ -104,6 +119,12 @@ export function FacetedTagFilterBar({
   // when `dropProfileTags` toggles or the modal closes/reopens.
   const previewGenRef = useRef(0);
   const mountedRef = useRef(true);
+  const modalRootRef = useRef<HTMLDivElement>(null);
+  const modalCardRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const applyingRef = useRef(applying);
+  applyingRef.current = applying;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -156,15 +177,91 @@ export function FacetedTagFilterBar({
   }, [modalOpen, dropProfileTags, loadPreview]);
 
   useEffect(() => {
-    if (!modalOpen || applying) return;
+    if (!modalOpen) return;
+
+    const modalRoot = modalRootRef.current;
+    const modalCard = modalCardRef.current;
+    const restoreSiblings: Array<{
+      el: HTMLElement;
+      prevAriaHidden: string | null;
+      prevInertAttr: boolean;
+      prevInertProp: boolean;
+    }> = [];
+
+    if (typeof document !== "undefined" && modalRoot) {
+      for (const child of Array.from(document.body.children)) {
+        if (!(child instanceof HTMLElement)) continue;
+        if (child === modalRoot || child.contains(modalRoot)) continue;
+        const inertEl = child as HTMLElement & { inert?: boolean };
+        restoreSiblings.push({
+          el: child,
+          prevAriaHidden: child.getAttribute("aria-hidden"),
+          prevInertAttr: child.hasAttribute("inert"),
+          prevInertProp: Boolean(inertEl.inert),
+        });
+        child.setAttribute("aria-hidden", "true");
+        child.setAttribute("inert", "");
+        inertEl.inert = true;
+      }
+    }
+
+    if (modalCard) {
+      const focusables = getModalFocusableElements(modalCard);
+      (focusables[0] ?? modalCard).focus();
+    }
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setModalOpen(false);
+        if (!applyingRef.current) {
+          event.preventDefault();
+          setModalOpen(false);
+        }
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const card = modalCardRef.current;
+      if (!card) return;
+      const focusables = getModalFocusableElements(card);
+      if (focusables.length === 0) {
+        event.preventDefault();
+        card.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      const insideModal = Boolean(active && card.contains(active));
+
+      if (event.shiftKey) {
+        if (!insideModal || active === first || active === card) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!insideModal || active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [modalOpen, applying]);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      for (const entry of restoreSiblings) {
+        if (entry.prevAriaHidden === null) entry.el.removeAttribute("aria-hidden");
+        else entry.el.setAttribute("aria-hidden", entry.prevAriaHidden);
+
+        const inertEl = entry.el as HTMLElement & { inert?: boolean };
+        if (entry.prevInertAttr) entry.el.setAttribute("inert", "");
+        else entry.el.removeAttribute("inert");
+        inertEl.inert = entry.prevInertProp;
+      }
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected && !prev.hasAttribute("disabled")) {
+        prev.focus();
+      }
+    };
+  }, [modalOpen]);
 
   const planBuckets = useMemo(
     () => partitionPlanActions(previewPlan?.actions ?? []),
@@ -183,6 +280,11 @@ export function FacetedTagFilterBar({
     actionableCount > 0;
 
   const handleOpenModal = () => {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement;
+    } else {
+      previousFocusRef.current = null;
+    }
     setDropProfileTags(false);
     setModalOpen(true);
   };
@@ -235,6 +337,7 @@ export function FacetedTagFilterBar({
 
   const modalContent = modalOpen ? (
     <div
+      ref={modalRootRef}
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
@@ -245,7 +348,11 @@ export function FacetedTagFilterBar({
         className="absolute inset-0 bg-black/70 backdrop-blur-sm"
         onClick={handleCloseModal}
       />
-      <div className="relative flex max-h-[calc(85vh/var(--app-scale))] w-full max-w-xl flex-col rounded-xl border border-border bg-surface p-5 shadow-2xl">
+      <div
+        ref={modalCardRef}
+        tabIndex={-1}
+        className="relative flex max-h-[calc(85vh/var(--app-scale))] w-full max-w-xl flex-col rounded-xl border border-border bg-surface p-5 shadow-2xl focus:outline-none"
+      >
         <div className="mb-3 flex items-start justify-between gap-3">
           <div>
             <h2

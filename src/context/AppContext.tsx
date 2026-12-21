@@ -90,6 +90,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const lastUpdateNotificationRef = useRef<string | null>(null);
   const lastActivePresetIdRef = useRef<string | null>(null);
   const hermesUsageReqRef = useRef(0);
+  const skillsFetchSeqRef = useRef(0);
+  const skillsCommittedSeqRef = useRef(0);
+  const pendingSkillNotePatchesRef = useRef<
+    Map<string, { note: string | null; atSeq: number }>
+  >(new Map());
   const evaluation = useEvaluationRuns(managedSkills);
 
   const setTranslatedError = useCallback((key: string) => {
@@ -167,10 +172,39 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const commitManagedSkillsSnapshot = useCallback(
+    (reqSeq: number, fetchedSkills: ManagedSkill[]): ManagedSkill[] | null => {
+      if (reqSeq < skillsCommittedSeqRef.current) {
+        return null;
+      }
+      skillsCommittedSeqRef.current = reqSeq;
+
+      const patches = pendingSkillNotePatchesRef.current;
+      for (const [skillId, patch] of patches.entries()) {
+        if (patch.atSeq <= reqSeq) {
+          patches.delete(skillId);
+        }
+      }
+
+      const mergedSkills =
+        patches.size === 0
+          ? fetchedSkills
+          : fetchedSkills.map((skill) => {
+              const patch = patches.get(skill.id);
+              return patch ? { ...skill, curation_note: patch.note } : skill;
+            });
+
+      setManagedSkills(mergedSkills);
+      return mergedSkills;
+    },
+    [],
+  );
+
   const refreshManagedSkills = useCallback(async () => {
+    const reqSeq = ++skillsFetchSeqRef.current;
     try {
       const skills = await api.getManagedSkills();
-      setManagedSkills(skills);
+      commitManagedSkillsSnapshot(reqSeq, skills);
       setAppError(null);
     } catch (e) {
       console.error("Failed to load managed skills:", e);
@@ -178,7 +212,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
     // Managed skill changes affect project sync health badges
     refreshProjects();
-  }, [setTranslatedError, refreshProjects]);
+  }, [commitManagedSkillsSnapshot, setTranslatedError, refreshProjects]);
 
   const refreshAppData = useCallback(async () => {
     setLoading(true);
@@ -253,10 +287,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return onCurationNotesChanged((detail) => {
       if (detail.scope !== "skill") return;
       if (detail.targetKey && detail.note !== undefined) {
+        const atSeq = ++skillsFetchSeqRef.current;
+        const nextNote = detail.note ?? null;
+        pendingSkillNotePatchesRef.current.set(detail.targetKey, {
+          note: nextNote,
+          atSeq,
+        });
         setManagedSkills((prev) =>
           prev.map((skill) =>
             skill.id === detail.targetKey
-              ? { ...skill, curation_note: detail.note ?? null }
+              ? { ...skill, curation_note: nextNote }
               : skill,
           ),
         );
@@ -440,6 +480,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       (async () => {
         try {
           await api.checkAllSkillUpdates(false);
+          let reqSeq = ++skillsFetchSeqRef.current;
           let skills = await api.getManagedSkills();
 
           const autoUpdate = await api
@@ -455,6 +496,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               .map((s) => s.id);
             if (ids.length > 0) {
               const result = await api.batchUpdateSkills(ids);
+              reqSeq = ++skillsFetchSeqRef.current;
               skills = await api.getManagedSkills();
               if (result.refreshed > 0) {
                 toast.success(
@@ -489,8 +531,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }
           }
 
-          setManagedSkills(skills);
-          notifyUpdatableSkills(skills);
+          const committed = commitManagedSkillsSnapshot(reqSeq, skills);
+          if (committed) {
+            notifyUpdatableSkills(committed);
+          }
           api.setSettings("auto_update_last_run_at", new Date().toISOString())
             .catch(() => {});
         } catch (err) {
@@ -508,10 +552,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // tray "check for updates" action finishes.
   useEffect(() => {
     const unlistenPromise = listen("skills-auto-updated", async () => {
+      const reqSeq = ++skillsFetchSeqRef.current;
       try {
         const skills = await api.getManagedSkills();
-        setManagedSkills(skills);
-        notifyUpdatableSkills(skills);
+        const committed = commitManagedSkillsSnapshot(reqSeq, skills);
+        if (committed) {
+          notifyUpdatableSkills(committed);
+        }
       } catch (error) {
         console.error("Failed to refresh after skills-auto-updated:", error);
       }
@@ -523,7 +570,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           console.error("Failed to unlisten skills-auto-updated:", error);
         });
     };
-  }, [notifyUpdatableSkills]);
+  }, [commitManagedSkillsSnapshot, notifyUpdatableSkills]);
 
   return (
     <AppContext.Provider

@@ -45,6 +45,7 @@ function makeSkill(id: string, overrides: Partial<ManagedSkill> = {}): ManagedSk
     pack_key: "repo:github.com/acme/tools",
     pack_label: "acme/tools",
     pack_kind: "repo",
+    curation_note: null,
     ...overrides,
   };
 }

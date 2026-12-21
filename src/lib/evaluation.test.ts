@@ -145,6 +145,11 @@ function skill(name: string, over: Partial<ManagedSkill> = {}): ManagedSkill {
     targets: [],
     preset_ids: [],
     tags: [],
+    pack_key: "local:skills",
+    pack_label: "skills",
+    pack_kind: "local_folder",
+    curation_note: null,
+    in_any_preset: false,
     ...over,
   };
 }

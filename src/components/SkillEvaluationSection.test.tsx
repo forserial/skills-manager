@@ -12,12 +12,22 @@ const {
   getSkillEvaluationsMock,
   refreshEvaluationSummariesMock,
   startEvaluationMock,
+  appMockState,
 } = vi.hoisted(() => ({
   listAgentRunnersMock: vi.fn(),
   getSettingsMock: vi.fn(),
   getSkillEvaluationsMock: vi.fn(),
   refreshEvaluationSummariesMock: vi.fn(),
   startEvaluationMock: vi.fn(),
+  appMockState: {
+    evaluationRuns: {} as Record<string, {
+      runId: string;
+      phase: "starting" | "running" | "finished" | "failed" | "cancelled";
+      agent?: string | null;
+      lines: string[];
+      error?: string;
+    }>,
+  },
 }));
 
 vi.mock("react-i18next", () => ({
@@ -42,7 +52,7 @@ vi.mock("../lib/tauri", () => ({
 
 vi.mock("../context/AppContext", () => ({
   useApp: () => ({
-    evaluationRuns: {},
+    evaluationRuns: appMockState.evaluationRuns,
     evaluationSummaries: {},
     refreshEvaluationSummaries: refreshEvaluationSummariesMock,
     startEvaluation: startEvaluationMock,
@@ -75,6 +85,11 @@ const skill: ManagedSkill = {
   targets: [],
   preset_ids: [],
   tags: [],
+  pack_key: "local:lib",
+  pack_label: "lib",
+  pack_kind: "local_folder",
+  curation_note: null,
+  in_any_preset: false,
 };
 
 let container: HTMLDivElement;
@@ -83,6 +98,7 @@ let root: Root;
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.clearAllMocks();
+  appMockState.evaluationRuns = {};
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -170,5 +186,77 @@ describe("SkillEvaluationSection (sm-ye2 & sm-566)", () => {
 
     const agentSelect = container.querySelectorAll("select")[0] as HTMLSelectElement;
     expect(agentSelect.value).toBe("codex");
+    // Once switched away from the failed runner, banner keeps original runner attribution
+    // and hides the switch-runner CTA instead of offering to switch back to the failed runner.
+    expect(
+      container.querySelector('[data-testid="evaluation-auth-recovery"]')?.textContent,
+    ).toContain("claude auth login");
+    expect(
+      container.querySelector('[data-testid="evaluation-auth-recovery"]')?.textContent,
+    ).not.toContain("codex login");
+    expect(
+      container.querySelector('[data-testid="evaluation-switch-runner-btn"]'),
+    ).toBeNull();
+  });
+
+  it("keeps live failed evaluationRuns auth attribution pinned to the originating runner after switching <select> (AGY-W10-W3-2, CODEX-W10-W3-6)", async () => {
+    const liveSkill: ManagedSkill = { ...skill, id: "eval-auth-live-skill" };
+    const runners: AgentRunnerInfo[] = [
+      {
+        key: "claude_code",
+        display_name: "Claude Code",
+        experimental: false,
+        binary: "/usr/local/bin/claude",
+        binary_error: null,
+      },
+      {
+        key: "codex",
+        display_name: "Codex CLI",
+        experimental: false,
+        binary: "/usr/local/bin/codex",
+        binary_error: null,
+      },
+    ];
+    appMockState.evaluationRuns = {
+      [liveSkill.id]: {
+        runId: "live-run-1",
+        phase: "failed",
+        agent: "claude_code",
+        lines: [],
+        error: "Claude Code is not signed in (authentication failed).",
+      },
+    };
+    listAgentRunnersMock.mockResolvedValue(runners);
+    getSettingsMock.mockResolvedValue(null);
+    getSkillEvaluationsMock.mockResolvedValue([]);
+
+    await act(async () => root.render(<SkillEvaluationSection skill={liveSkill} />));
+
+    const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-controls="skill-evaluation"]')!;
+    await act(async () => toggleBtn.click());
+    await flush();
+
+    const recoveryBefore = container.querySelector('[data-testid="evaluation-auth-recovery"]')!;
+    expect(recoveryBefore.textContent).toContain("claude auth login");
+    expect(
+      container.querySelector('[data-testid="evaluation-switch-runner-btn"]')?.textContent,
+    ).toContain("Codex CLI");
+
+    // Click 1-click Switch to Codex CLI: banner MUST stay attributed to Claude Code,
+    // never rewrite to `codex login`, and must hide the switch button.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="evaluation-switch-runner-btn"]')!
+        .click();
+    });
+
+    const agentSelect = container.querySelectorAll("select")[0] as HTMLSelectElement;
+    expect(agentSelect.value).toBe("codex");
+    const recoveryAfter = container.querySelector('[data-testid="evaluation-auth-recovery"]')!;
+    expect(recoveryAfter.textContent).toContain("claude auth login");
+    expect(recoveryAfter.textContent).not.toContain("codex login");
+    expect(
+      container.querySelector('[data-testid="evaluation-switch-runner-btn"]'),
+    ).toBeNull();
   });
 });

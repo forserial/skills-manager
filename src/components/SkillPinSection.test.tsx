@@ -41,6 +41,8 @@ const skill = (overrides: Partial<ManagedSkill> = {}): ManagedSkill => ({
   last_checked_at: null, last_check_error: null, central_path: "/fixture/browser",
   enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
   preset_ids: [], tags: [], pin: null,
+  pack_key: "repo:github.com/owner/repo", pack_label: "owner/repo", pack_kind: "repo",
+  curation_note: null, in_any_preset: false,
   ...overrides,
 });
 

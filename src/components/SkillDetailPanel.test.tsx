@@ -115,6 +115,11 @@ const skill: ManagedSkill = {
   targets: [],
   preset_ids: ["p1"],
   tags: [],
+  pack_key: "local:fixture",
+  pack_label: "fixture",
+  pack_kind: "local_folder",
+  curation_note: null,
+  in_any_preset: true,
 };
 
 const DRIFT_FIXTURES: TargetPresetDriftReport[] = [
@@ -523,5 +528,57 @@ describe("SkillDetailPanel preset provenance and retired agent toggles", () => {
     await act(async () => tabs.find((b) => b.textContent === "Diff")!.click());
     await flush();
     expect(getSkillSourceDiffMock).toHaveBeenCalledTimes(1);
+
+    // Keyboard roving tabindex, ArrowLeft/ArrowRight/Home/End navigation, and linked tabpanel (CODEX-W10-W3-8).
+    const activeDiffTab = tabs.find((b) => b.getAttribute("aria-selected") === "true")!;
+    expect(activeDiffTab.textContent).toBe("Diff");
+    expect(activeDiffTab.tabIndex).toBe(0);
+    expect(tabs.filter((b) => b !== activeDiffTab).every((b) => b.tabIndex === -1)).toBe(true);
+
+    const panel = document.body.querySelector<HTMLElement>('[role="tabpanel"]')!;
+    expect(panel).not.toBeNull();
+    expect(panel.id).toBe(activeDiffTab.getAttribute("aria-controls"));
+    expect(panel.getAttribute("aria-labelledby")).toBe(activeDiffTab.id);
+
+    // Home jumps to first tab ("Installed") and moves focus.
+    activeDiffTab.focus();
+    await act(async () => {
+      activeDiffTab.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    });
+    await flush();
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[0].tabIndex).toBe(0);
+    expect(document.body.querySelector('[role="tabpanel"]')?.getAttribute("aria-labelledby")).toBe(
+      tabs[0].id,
+    );
+
+    // ArrowRight moves to "Files" tab and updates tabpanel linkage.
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    await flush();
+    expect(document.activeElement).toBe(tabs[1]);
+    expect(tabs[1].textContent).toBe("Files");
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+    expect(document.body.querySelector('[role="tabpanel"]')?.id).toBe(
+      tabs[1].getAttribute("aria-controls"),
+    );
+
+    // ArrowLeft wraps back to "Installed".
+    await act(async () => {
+      tabs[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    });
+    await flush();
+    expect(document.activeElement).toBe(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+
+    // End jumps to last tab ("Diff").
+    await act(async () => {
+      tabs[0].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    });
+    await flush();
+    expect(document.activeElement).toBe(tabs[tabs.length - 1]);
+    expect(tabs[tabs.length - 1].getAttribute("aria-selected")).toBe("true");
   });
 });

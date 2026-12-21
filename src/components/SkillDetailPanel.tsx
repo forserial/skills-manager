@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ChevronDown,
@@ -19,7 +19,7 @@ import {
   type HermesUsageSummary,
 } from "../lib/curationApi";
 import { getErrorMessage } from "../lib/error";
-import { resolveRelativeSkillPath } from "../lib/relativeLink";
+import { getSegmentedTabId, getSegmentedTabPanelId } from "../lib/segmentedTabs";
 import {
   isSkillDeployed,
   isSkillDormant,
@@ -40,7 +40,10 @@ import {
 import { CurationNoteEditor } from "./CurationNoteEditor";
 import { DetailEmptyPaper, DetailPaper } from "./DetailPaper";
 import { DetailSheet } from "./DetailSheet";
-import { SegmentedTabs, type SegmentedTab } from "./SegmentedTabs";
+import {
+  SegmentedTabs,
+  type SegmentedTab,
+} from "./SegmentedTabs";
 import { SkillBorrowedFromSection } from "./SkillBorrowedFromSection";
 import { SkillEvaluationSection } from "./SkillEvaluationSection";
 import { SkillLocalChangesSection } from "./SkillLocalChangesSection";
@@ -52,7 +55,10 @@ import { SkillSourceStateNotice } from "./SkillSourceStateNotice";
 import { SkillTagEditor } from "./SkillTagEditor";
 import { SkillUpstreamCommits } from "./SkillUpstreamCommits";
 import { SyncDots } from "./SyncDots";
-import { SkillFilesBrowser } from "./skill-detail/SkillFilesBrowser";
+import {
+  SkillFilesBrowser,
+  type RequestedSkillFile,
+} from "./skill-detail/SkillFilesBrowser";
 import { SkillPresetBindingsSection } from "./skill-detail/SkillPresetBindingsSection";
 
 type ContentTabKey = "local" | "files" | "diff" | "source";
@@ -135,6 +141,7 @@ function SkillDetailPanelContent({
 }) {
   const { t } = useTranslation();
   const app = useOptionalApp();
+  const tabsIdPrefix = useId();
   const [doc, setDoc] = useState<SkillDocument | null>(null);
   const [sourceDoc, setSourceDoc] = useState<SourceSkillDocument | null>(null);
   const [sourceDocFailed, setSourceDocFailed] = useState(false);
@@ -143,7 +150,7 @@ function SkillDetailPanelContent({
   const [loading, setLoading] = useState(true);
   const [isMetadataExpanded, setIsMetadataExpanded] = useState(false);
   const [contentTab, setContentTab] = useState<ContentTabKey>("local");
-  const [requestedFilePath, setRequestedFilePath] = useState<string | null>(null);
+  const [requestedFile, setRequestedFile] = useState<RequestedSkillFile | null>(null);
   const [fetchedUsage, setFetchedUsage] = useState<HermesUsageSummary | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
@@ -151,6 +158,7 @@ function SkillDetailPanelContent({
   const localRequestIdRef = useRef(0);
   const sourceRequestIdRef = useRef(0);
   const diffRequestIdRef = useRef(0);
+  const fileJumpSeqRef = useRef(0);
   const sourceRequestedRef = useRef(false);
   const diffRequestedRef = useRef(false);
 
@@ -287,12 +295,18 @@ function SkillDetailPanelContent({
     }
   };
 
-  const handleLocalRelativeLink = useCallback((href: string): boolean => {
-    const resolved = resolveRelativeSkillPath("SKILL.md", href);
-    if (!resolved) return false;
-    setRequestedFilePath(resolved.path);
+  const handleLocalRelativeLink = useCallback((resolvedPath: string): boolean => {
+    setRequestedFile({
+      path: resolvedPath,
+      requestId: ++fileJumpSeqRef.current,
+    });
     setContentTab("files");
     return true;
+  }, []);
+
+  const handleSelectTab = useCallback((nextTab: ContentTabKey) => {
+    setRequestedFile(null);
+    setContentTab(nextTab);
   }, []);
 
   const sourceIcon = (type: string) => {
@@ -560,9 +574,10 @@ function SkillDetailPanelContent({
 
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <SegmentedTabs
+          idPrefix={tabsIdPrefix}
           tabs={tabs}
           value={contentTab}
-          onChange={setContentTab}
+          onChange={handleSelectTab}
           ariaLabel={t("skillDetail.tabs.aria", { defaultValue: "Skill document views" })}
         />
         {activeSourceDoc && contentTab === "source" && (
@@ -572,10 +587,15 @@ function SkillDetailPanelContent({
         )}
       </div>
 
+      <div
+        role="tabpanel"
+        id={getSegmentedTabPanelId(tabsIdPrefix, contentTab)}
+        aria-labelledby={getSegmentedTabId(tabsIdPrefix, contentTab)}
+      >
       {contentTab === "files" ? (
         <SkillFilesBrowser
           skillId={skill.id}
-          requestedPath={requestedFilePath}
+          requestedFile={requestedFile}
         />
       ) : contentTab === "diff" ? (
         sourceDiffLoading ? (
@@ -630,6 +650,7 @@ function SkillDetailPanelContent({
         <DetailPaper>
           <SkillMarkdown
             content={activeDoc.content}
+            currentFilePath="SKILL.md"
             onRelativeLinkClick={handleLocalRelativeLink}
           />
         </DetailPaper>
@@ -639,6 +660,7 @@ function SkillDetailPanelContent({
           text={t("common.documentMissing", { defaultValue: "Document missing." })}
         />
       )}
+      </div>
     </DetailSheet>
   );
 }

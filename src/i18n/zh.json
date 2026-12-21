@@ -714,6 +714,9 @@
     "batchUpdateFailed": "{{count}} 个 Skill 更新失败",
     "batchUpdateFailedDetail": "{{count}} 个 Skill 更新失败：{{details}}",
     "skillUpdateFailed": "更新 {{name}} 失败：{{reason}}",
+    "skillCheckFailed": "检查 {{name}} 失败：{{reason}}",
+    "relinkFailed": "重新关联 {{name}} 失败：{{reason}}",
+    "detachFailed": "断开 {{name}} 来源失败：{{reason}}",
     "hermesUsageBadge": "Hermes · {{count}}",
     "hermesUsageTooltip": "Hermes：使用 {{uses}} 次 · 查看 {{views}} 次（跨 {{profiles}} 个配置）",
     "curationFilters": {
@@ -1810,12 +1813,12 @@
   "deployments": {
     "sectionTitle": "部署位置",
     "activeCount": "{{count}} 个已生效",
-    "dormantBadge": "未部署",
+    "dormantBadge": "闲置",
     "inPresetBadge": "预设中",
     "filters": {
       "deployed": "已部署",
       "undeployedInPreset": "预设中",
-      "dormant": "未部署"
+      "dormant": "闲置"
     },
     "scope": {
       "global": "全局",
@@ -2559,6 +2562,9 @@
     "placeholder": "记录保留原因、注意事项或适用场景…",
     "charCount": "{{count}} / {{max}}",
     "tooLong": "备注不能超过 {{max}} 个字符。",
+    "loading": "正在加载备注…",
+    "loadFailed": "加载备注失败。",
+    "retryLoad": "重试",
     "saveFailed": "保存整理备注失败。",
     "clearFailed": "清除整理备注失败。"
   },

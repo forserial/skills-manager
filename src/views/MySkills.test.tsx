@@ -165,6 +165,11 @@ function skill(
     targets: [],
     preset_ids: enabled ? ["preset"] : [],
     tags,
+    pack_key: `repo:github.com/example/${repo}`,
+    pack_label: `example/${repo}`,
+    pack_kind: "repo",
+    curation_note: null,
+    in_any_preset: false,
   };
 }
 
@@ -313,6 +318,8 @@ describe.each(["grid", "list"] as const)("MySkills %s accessibility", (mode) => 
       last_checked_at: null, last_check_error: null, central_path: `/fixture/${id}`,
       enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
       preset_ids: ["preset"], tags: [],
+      pack_key: "repo:example.com/skills", pack_label: "skills", pack_kind: "repo",
+      curation_note: null, in_any_preset: true,
     }));
     fixture.markers = {};
     fixture.viewMode = mode;
@@ -1180,6 +1187,93 @@ describe("MySkills Wave 3 Lane B curation workbench & sm-566 error surfaces", ()
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
   }, 15_000);
 
+  it("keeps cleared pack curation notes empty instead of resurrecting stale packSummary.curation_note (AGY-W10-W3-1, CODEX-W10-W3-4)", async () => {
+    fixture.viewMode = "grid";
+    fixture.grouped = true;
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("p-clear", "repo-clear", []),
+        pack_key: "repo:github.com/acme/clearable",
+        pack_label: "acme/clearable",
+        pack_kind: "repo",
+        in_any_preset: false,
+        deployments: [],
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "list_skill_packs") {
+        return [
+          {
+            pack_key: "repo:github.com/acme/clearable",
+            pack_label: "acme/clearable",
+            pack_kind: "repo",
+            total_count: 1,
+            deployed_count: 0,
+            undeployed_count: 1,
+            in_preset_count: 0,
+            dormant_count: 1,
+            error_count: 0,
+            evaluated_count: 0,
+            watched_moved_count: 0,
+            hermes_used_count: 0,
+            curation_note: "Stale summary pack note",
+            skill_ids: ["p-clear"],
+          },
+        ];
+      }
+      if (cmd === "get_curation_notes") {
+        return [
+          {
+            schema_version: 1,
+            scope: "pack",
+            target_key: "repo:github.com/acme/clearable",
+            note: "Stale summary pack note",
+            updated_at: 10,
+          },
+        ];
+      }
+      if (cmd === "set_curation_note") return null;
+      return [];
+    });
+
+    const node = await render();
+    const header = node.querySelector<HTMLElement>(
+      '[data-testid="pack-group-header-repo:github.com/acme/clearable"]',
+    )!;
+    expect(header.textContent).toContain("Stale summary pack note");
+
+    // Clear via inline PackGroupHeader CurationNoteEditor -> must NOT fall back to summary note.
+    const clearBtn = [...header.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("curationNote.clearButton"),
+    )!;
+    await click(clearBtn);
+    expect(header.textContent).not.toContain("Stale summary pack note");
+
+    // Now test cross-view event clearing a re-populated note.
+    const { dispatchCurationNotesChanged } = await import("../lib/curationApi");
+    await act(async () => {
+      dispatchCurationNotesChanged({
+        scope: "pack",
+        targetKey: "repo:github.com/acme/clearable",
+        note: "Updated remotely",
+      });
+    });
+    expect(header.textContent).toContain("Updated remotely");
+
+    await act(async () => {
+      dispatchCurationNotesChanged({
+        scope: "pack",
+        targetKey: "repo:github.com/acme/clearable",
+        note: null,
+      });
+    });
+    expect(header.textContent).not.toContain("Updated remotely");
+    expect(header.textContent).not.toContain("Stale summary pack note");
+  }, 15_000);
+
   it("renders accessible error badges with last_check_error tooltip, Retry button, and informative batch-update failure toast (sm-566)", async () => {
     fixture.viewMode = "grid";
     fixture.viewedPresetId = null;
@@ -1241,5 +1335,52 @@ describe("MySkills Wave 3 Lane B curation workbench & sm-566 error surfaces", ()
     expect(toastArg).toContain("updatable-skill");
     expect(toastArg).not.toContain("user:secret");
     expect(toastArg).toContain("***@");
+  }, 15_000);
+
+  it("toasts action-specific skillCheckFailed on failed check retry and hides dead Retry button on uncheckable/source_gone skills (AGY-W10-W3-4)", async () => {
+    fixture.viewMode = "grid";
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("check-fail-git", "repo-a", []),
+        update_status: "error",
+        last_check_error: "network timeout",
+      },
+      {
+        ...skill("gone-with-err", "repo-a", []),
+        update_status: "source_gone",
+        last_check_error: "404 Not Found",
+      },
+      {
+        ...skill("local-no-ref-err", "repo-a", [], "local"),
+        source_ref: null,
+        update_status: "error",
+        last_check_error: "orphaned check error",
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "check_skill_update") throw new Error("timeout reaching origin");
+      return [];
+    });
+
+    const node = await render();
+
+    // Checkable git skill shows Retry button and toasts skillCheckFailed (not skillUpdateFailed).
+    const retryBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-error-retry-check-fail-git"]',
+    )!;
+    expect(retryBtn).not.toBeNull();
+    await click(retryBtn);
+    expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    expect(String(mocks.toastError.mock.calls[0][0])).toContain("mySkills.skillCheckFailed");
+    expect(String(mocks.toastError.mock.calls[0][0])).not.toContain("mySkills.skillUpdateFailed");
+
+    // source_gone and uncheckable local skill still display error badges but omit Retry-check buttons.
+    expect(node.querySelector('[data-testid="skill-error-badge-gone-with-err"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-retry-gone-with-err"]')).toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-badge-local-no-ref-err"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-retry-local-no-ref-err"]')).toBeNull();
   }, 15_000);
 });

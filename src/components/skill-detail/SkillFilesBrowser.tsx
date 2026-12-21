@@ -19,15 +19,19 @@ import {
   type SkillFileDto,
 } from "../../lib/curationApi";
 import { getErrorMessage } from "../../lib/error";
-import { resolveRelativeSkillPath } from "../../lib/relativeLink";
 import { cn } from "../../utils";
 import { DetailEmptyState } from "../DetailPaper";
 import { SkillMarkdown } from "../SkillMarkdown";
 
+export interface RequestedSkillFile {
+  path: string;
+  requestId: number;
+}
+
 export interface SkillFilesBrowserProps {
   skillId: string;
-  /** Optional relative path requested externally (e.g. clicking a relative link in Local tab). */
-  requestedPath?: string | null;
+  /** Optional one-shot relative path jump (e.g. clicking a relative link in Local tab). */
+  requestedFile?: RequestedSkillFile | null;
   className?: string;
 }
 
@@ -63,7 +67,7 @@ function pickDefaultFile(
 
 export function SkillFilesBrowser({
   skillId,
-  requestedPath = null,
+  requestedFile = null,
   className,
 }: SkillFilesBrowserProps) {
   const { t } = useTranslation();
@@ -71,6 +75,7 @@ export function SkillFilesBrowser({
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [contentReloadNonce, setContentReloadNonce] = useState(0);
 
   const [fileContent, setFileContent] = useState<SkillFileContentDto | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
@@ -84,10 +89,13 @@ export function SkillFilesBrowser({
   const fileReqSeqRef = useRef(0);
   const selectedPathRef = useRef<string | null>(null);
   const activeSkillIdRef = useRef(skillId);
+  const requestedFileRef = useRef<RequestedSkillFile | null>(requestedFile);
+  const appliedRequestIdRef = useRef<number | null>(null);
   const tRef = useRef(t);
 
   selectedPathRef.current = selectedPath;
   activeSkillIdRef.current = skillId;
+  requestedFileRef.current = requestedFile;
   tRef.current = t;
 
   const filePathSet = useMemo(
@@ -114,10 +122,24 @@ export function SkillFilesBrowser({
           return;
         }
         setFiles(enumerated);
-        const preferred = preserveSelection
-          ? selectedPathRef.current
-          : requestedPath ?? null;
-        setSelectedPath(pickDefaultFile(enumerated, preferred));
+        const pendingJump = requestedFileRef.current;
+        const jumpPath =
+          !preserveSelection &&
+          pendingJump &&
+          pendingJump.requestId !== appliedRequestIdRef.current
+            ? pendingJump.path
+            : null;
+        const preferred = preserveSelection ? selectedPathRef.current : jumpPath;
+        const nextSelected = pickDefaultFile(enumerated, preferred);
+        if (jumpPath && nextSelected === jumpPath && pendingJump) {
+          appliedRequestIdRef.current = pendingJump.requestId;
+        }
+        setSelectedPath(nextSelected);
+        if (preserveSelection && nextSelected !== null) {
+          // Force selected file re-read on explicit Refresh so external edits
+          // or transient read failures reload cleanly (`CODEX-W10-W3-5`).
+          setContentReloadNonce((n) => n + 1);
+        }
       } catch (err) {
         if (reqId !== listReqSeqRef.current || activeSkillIdRef.current !== reqSkillId) {
           return;
@@ -138,24 +160,29 @@ export function SkillFilesBrowser({
         }
       }
     },
-    [skillId, requestedPath],
+    [skillId],
   );
 
   // Reset and load enumeration whenever skillId changes.
   useEffect(() => {
+    appliedRequestIdRef.current = null;
     setRevealError(null);
     void loadFiles(false);
   }, [skillId, loadFiles]);
 
-  // Honor external path jumps (e.g., clicking a relative link in the Local tab).
+  // Apply each external requestedFile jump AT MOST ONCE so Refresh never hijacks
+  // subsequent manual file selections (`AGY-W10-W3-3`).
   useEffect(() => {
-    if (requestedPath && filePathSet.has(requestedPath)) {
-      setSelectedPath(requestedPath);
-      setViewMode("preview");
-    }
-  }, [requestedPath, filePathSet]);
+    if (!requestedFile) return;
+    if (appliedRequestIdRef.current === requestedFile.requestId) return;
+    if (!filePathSet.has(requestedFile.path)) return;
+    appliedRequestIdRef.current = requestedFile.requestId;
+    setSelectedPath(requestedFile.path);
+    setViewMode("preview");
+  }, [requestedFile, filePathSet]);
 
-  // Load selected file content with per-file generation guard against rapid clicks.
+  // Load selected file content with per-file generation guard against rapid clicks
+  // and explicit Refresh reloads (`contentReloadNonce`).
   useEffect(() => {
     const reqId = ++fileReqSeqRef.current;
     const reqSkillId = skillId;
@@ -198,7 +225,7 @@ export function SkillFilesBrowser({
           setFileLoading(false);
         }
       });
-  }, [skillId, selectedPath]);
+  }, [skillId, selectedPath, contentReloadNonce]);
 
   const handleRevealFolder = async () => {
     if (revealing) return;
@@ -222,17 +249,19 @@ export function SkillFilesBrowser({
     }
   };
 
+  const canResolveRelativeLink = useCallback(
+    (resolvedPath: string): boolean => filePathSet.has(resolvedPath),
+    [filePathSet],
+  );
+
   const handleRelativeLinkClick = useCallback(
-    (href: string): boolean => {
-      if (!selectedPath) return false;
-      const resolved = resolveRelativeSkillPath(selectedPath, href);
-      if (!resolved) return false;
-      if (!filePathSet.has(resolved.path)) return false;
-      setSelectedPath(resolved.path);
+    (resolvedPath: string): boolean => {
+      if (!filePathSet.has(resolvedPath)) return false;
+      setSelectedPath(resolvedPath);
       setViewMode("preview");
       return true;
     },
-    [selectedPath, filePathSet],
+    [filePathSet],
   );
 
   const selectedIsMarkdown = selectedPath ? isMarkdownPath(selectedPath) : false;
@@ -297,6 +326,7 @@ export function SkillFilesBrowser({
           )}
           <button
             type="button"
+            data-testid="skill-files-refresh-btn"
             onClick={() => void loadFiles(true)}
             disabled={listLoading}
             aria-label={t("skillFiles.refresh", { defaultValue: "Refresh files" })}
@@ -410,6 +440,8 @@ export function SkillFilesBrowser({
               selectedIsMarkdown && viewMode === "preview" ? (
                 <SkillMarkdown
                   content={activeContent.text ?? ""}
+                  currentFilePath={selectedPath ?? "SKILL.md"}
+                  canResolveRelativeLink={canResolveRelativeLink}
                   onRelativeLinkClick={handleRelativeLinkClick}
                 />
               ) : (

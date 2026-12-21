@@ -233,4 +233,140 @@ describe("SkillFilesBrowser", () => {
       container.querySelector('[data-testid="skill-files-reveal-error"]')?.textContent,
     ).toBe("Offline WSL path");
   });
+
+  it("reloads active file content on Refresh, recovers from transient read failures, and keeps manual selection after one-shot requestedFile (AGY-W10-W3-3, CODEX-W10-W3-5)", async () => {
+    const files: SkillFileDto[] = [
+      { relative_path: "SKILL.md", size: 40, executable: false },
+      { relative_path: "references/guide.md", size: 40, executable: false },
+    ];
+    let skillMdReadCount = 0;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_skill_files") return files;
+      if (cmd === "read_skill_file" && args?.relativePath === "references/guide.md") {
+        return {
+          relative_path: "references/guide.md",
+          content_kind: "text",
+          text: "# Guide V1",
+          byte_len: 10,
+        };
+      }
+      if (cmd === "read_skill_file" && args?.relativePath === "SKILL.md") {
+        skillMdReadCount += 1;
+        if (skillMdReadCount === 1) {
+          throw new Error("Transient file lock");
+        }
+        return {
+          relative_path: "SKILL.md",
+          content_kind: "text",
+          text: skillMdReadCount === 2 ? "# Skill V1" : "# Skill V2 Updated",
+          byte_len: 18,
+        };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillFilesBrowser
+          skillId="s-refresh"
+          requestedFile={{ path: "references/guide.md", requestId: 1 }}
+        />,
+      ),
+    );
+    await flush();
+
+    // One-shot requestedFile selects references/guide.md initially.
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("references/guide.md");
+
+    // User manually selects SKILL.md -> first read fails transiently.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-file-item-SKILL.md"]')!
+        .click();
+    });
+    await flush();
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("SKILL.md");
+    expect(container.textContent).toContain("Transient file lock");
+
+    // Clicking Refresh stays on SKILL.md (does NOT snap back to requestedFile) and retries read.
+    const refreshBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-files-refresh-btn"]',
+    )!;
+    await act(async () => refreshBtn.click());
+    await flush();
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("SKILL.md");
+    expect(container.textContent).toContain("Skill V1");
+
+    // Clicking Refresh again reloads externally edited SKILL.md content.
+    await act(async () => refreshBtn.click());
+    await flush();
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("SKILL.md");
+    expect(container.textContent).toContain("Skill V2 Updated");
+    expect(skillMdReadCount).toBe(3);
+  });
+
+  it("blocks protocol-relative, traversal, and missing markdown links inside preview while allowing enumerated links (CODEX-W10-W3-3)", async () => {
+    const files: SkillFileDto[] = [
+      { relative_path: "SKILL.md", size: 120, executable: false },
+      { relative_path: "references/guide.md", size: 40, executable: false },
+    ];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_skill_files") return files;
+      if (cmd === "read_skill_file" && args?.relativePath === "SKILL.md") {
+        return {
+          relative_path: "SKILL.md",
+          content_kind: "text",
+          text: "[Proto](//evil.example/a) [Esc](../../etc/passwd) [Missing](./nope.md) [Valid](./references/guide.md)",
+          byte_len: 120,
+        };
+      }
+      if (cmd === "read_skill_file" && args?.relativePath === "references/guide.md") {
+        return {
+          relative_path: "references/guide.md",
+          content_kind: "text",
+          text: "# Valid Guide",
+          byte_len: 13,
+        };
+      }
+      return null;
+    });
+
+    await act(async () => root.render(<SkillFilesBrowser skillId="s-links" />));
+    await flush();
+
+    const links = Array.from(container.querySelectorAll("a"));
+    expect(links).toHaveLength(4);
+    for (const link of links) {
+      expect(link.getAttribute("href")).toBeNull();
+    }
+
+    const readCallsBefore = invokeMock.mock.calls.filter(([c]) => c === "read_skill_file").length;
+    await act(async () => {
+      links[0].click();
+      links[1].click();
+      links[2].click();
+    });
+    await flush();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "read_skill_file").length).toBe(
+      readCallsBefore,
+    );
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("SKILL.md");
+
+    await act(async () => links[3].click());
+    await flush();
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("references/guide.md");
+  });
 });

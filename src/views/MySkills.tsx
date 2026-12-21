@@ -460,7 +460,7 @@ export function MySkills() {
   const [sortMode, setSortMode] = useState<SkillSortMode>("name");
   const [allTags, setAllTags] = useState<string[]>([]);
   const [packSummariesByKey, setPackSummariesByKey] = useState<Record<string, PackSummaryDto>>({});
-  const [packNotesByKey, setPackNotesByKey] = useState<Record<string, string>>({});
+  const [packNotesByKey, setPackNotesByKey] = useState<Record<string, string | null>>({});
   const packDataReqRef = useRef(0);
   const [packDeploySkillIds, setPackDeploySkillIds] = useState<string[] | null>(null);
   // Tag management from the filter bar (#233): right-click a tag pill to
@@ -608,7 +608,7 @@ export function MySkills() {
       }
       setPackSummariesByKey(summaryMap);
 
-      const noteMap: Record<string, string> = {};
+      const noteMap: Record<string, string | null> = {};
       if (Array.isArray(packNotes)) {
         for (const record of packNotes) {
           if (record.scope === "pack" && record.note.trim()) {
@@ -638,12 +638,20 @@ export function MySkills() {
     return onCurationNotesChanged((detail) => {
       if (detail.scope !== "pack") return;
       if (detail.targetKey && detail.note !== undefined) {
+        const key = detail.targetKey;
+        const nextNote = detail.note ? detail.note : null;
         packDataReqRef.current += 1;
-        setPackNotesByKey((prev) => {
-          const next = { ...prev };
-          if (detail.note) next[detail.targetKey!] = detail.note;
-          else delete next[detail.targetKey!];
-          return next;
+        setPackNotesByKey((prev) => ({
+          ...prev,
+          [key]: nextNote,
+        }));
+        setPackSummariesByKey((prev) => {
+          const existing = prev[key];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [key]: { ...existing, curation_note: nextNote },
+          };
         });
         return;
       }
@@ -1447,7 +1455,7 @@ export function MySkills() {
       await refreshManagedSkills();
     } catch (error: unknown) {
       const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
-      toast.error(t("mySkills.skillUpdateFailed", { name: skill.name, reason }));
+      toast.error(t("mySkills.skillCheckFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setCheckingSkillId(null);
@@ -1541,7 +1549,7 @@ export function MySkills() {
       await refreshManagedSkills();
     } catch (error: unknown) {
       const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
-      toast.error(t("mySkills.skillUpdateFailed", { name: skill.name, reason }));
+      toast.error(t("mySkills.relinkFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setUpdatingSkillId(null);
@@ -1556,7 +1564,7 @@ export function MySkills() {
       await refreshManagedSkills();
     } catch (error: unknown) {
       const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
-      toast.error(t("mySkills.skillUpdateFailed", { name: skill.name, reason }));
+      toast.error(t("mySkills.detachFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setUpdatingSkillId(null);
@@ -2531,8 +2539,12 @@ export function MySkills() {
                 packSummary?.pack_label ||
                 row.group.label ||
                 t("mySkills.sourcePicker.unknownSource");
-              const packNote =
-                packNotesByKey[row.group.key] ?? packSummary?.curation_note ?? null;
+              const packNote = Object.prototype.hasOwnProperty.call(
+                packNotesByKey,
+                row.group.key,
+              )
+                ? packNotesByKey[row.group.key]
+                : (packSummary?.curation_note ?? null);
 
               return (
                 <PackGroupHeader
@@ -2558,11 +2570,18 @@ export function MySkills() {
                     setBatchTargetDialogMode("deploy");
                   }}
                   onNoteSaved={(key, saved) => {
-                    setPackNotesByKey((prev) => {
-                      const next = { ...prev };
-                      if (saved) next[key] = saved;
-                      else delete next[key];
-                      return next;
+                    const nextNote = saved ? saved : null;
+                    setPackNotesByKey((prev) => ({
+                      ...prev,
+                      [key]: nextNote,
+                    }));
+                    setPackSummariesByKey((prev) => {
+                      const existing = prev[key];
+                      if (!existing) return prev;
+                      return {
+                        ...prev,
+                        [key]: { ...existing, curation_note: nextNote },
+                      };
                     });
                   }}
                   className={cn(viewMode === "grid" && "col-span-full")}
@@ -2583,6 +2602,13 @@ export function MySkills() {
             const badges = statusBadges(skill);
             const hasListError =
               skill.update_status === "error" || Boolean(skill.last_check_error?.trim());
+            const canRetryListCheck =
+              hasListError &&
+              skill.update_status !== "source_gone" &&
+              (skill.source_type === "git" ||
+                skill.source_type === "skillssh" ||
+                skill.source_type === "well-known" ||
+                Boolean(skill.source_ref?.trim()));
             const hasUpdate =
               skill.update_status === "update_available" && canRefresh(skill);
             // The header pill is hidden in multi-select, so the body badge has to
@@ -2779,7 +2805,7 @@ export function MySkills() {
                             {badge.label}
                           </span>
                         ))}
-                        {hasListError && !isMultiSelect && (
+                        {canRetryListCheck && !isMultiSelect && (
                           <button
                             type="button"
                             data-testid={`skill-error-retry-${skill.id}`}
@@ -3059,7 +3085,7 @@ export function MySkills() {
                       {badge.label}
                     </span>
                   ))}
-                  {hasListError && !isMultiSelect && (
+                  {canRetryListCheck && !isMultiSelect && (
                     <button
                       type="button"
                       data-testid={`skill-error-retry-${skill.id}`}

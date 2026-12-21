@@ -24,6 +24,11 @@ const skill = (id: string, source_ref: string | null, source_type = "git"): Mana
   targets: [],
   preset_ids: [],
   tags: [],
+  pack_key: "unknown",
+  pack_label: "Unknown",
+  pack_kind: "unknown",
+  curation_note: null,
+  in_any_preset: false,
 });
 
 describe("sourceCandidates", () => {

@@ -63,24 +63,51 @@ export function SkillTagEditor({
   const [inputValue, setInputValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [acknowledgedTags, setAcknowledgedTags] = useState<string[]>(tags);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const requestGenRef = useRef(0);
   const activeSkillIdRef = useRef(skillId);
+  const acknowledgedTagsRef = useRef<string[]>(tags);
+  const prevPropsTagsKeyRef = useRef(JSON.stringify(tags));
+  const pendingLocalSyncRef = useRef(false);
+
+  const propsTagsKey = JSON.stringify(tags);
 
   useEffect(() => {
     if (activeSkillIdRef.current !== skillId) {
       activeSkillIdRef.current = skillId;
       requestGenRef.current += 1;
+      pendingLocalSyncRef.current = false;
+      acknowledgedTagsRef.current = tags;
+      prevPropsTagsKeyRef.current = propsTagsKey;
+      setAcknowledgedTags(tags);
       setEditing(false);
       setInputValue("");
       setBusy(false);
       setError(null);
+      return;
     }
-  }, [skillId]);
+
+    // Reconcile incoming `props.tags` only when the parent actually delivered
+    // a new snapshot (or once it catches up to our latest acknowledged local
+    // edit), so sequential edits before parent refresh finishes build on the
+    // latest acknowledged tag list (`CODEX-W10-W3-1`).
+    if (propsTagsKey !== prevPropsTagsKeyRef.current) {
+      prevPropsTagsKeyRef.current = propsTagsKey;
+      const ackKey = JSON.stringify(acknowledgedTagsRef.current);
+      if (!pendingLocalSyncRef.current || propsTagsKey === ackKey) {
+        pendingLocalSyncRef.current = false;
+        acknowledgedTagsRef.current = tags;
+        setAcknowledgedTags(tags);
+      }
+    }
+  }, [skillId, tags, propsTagsKey]);
+
+  const displayedTags = acknowledgedTags;
 
   const suggestions = useMemo(() => {
-    const existing = new Set(tags);
+    const existing = new Set(displayedTags);
     const needle = inputValue.trim().toLowerCase();
     const seen = new Set<string>();
     const filtered: string[] = [];
@@ -93,7 +120,7 @@ export function SkillTagEditor({
       if (filtered.length >= 12) break;
     }
     return filtered;
-  }, [allTags, tags, inputValue]);
+  }, [allTags, displayedTags, inputValue]);
 
   const persistTags = async (nextTags: string[]) => {
     const reqSkillId = skillId;
@@ -110,6 +137,9 @@ export function SkillTagEditor({
       if (requestGenRef.current !== gen || activeSkillIdRef.current !== reqSkillId) {
         return;
       }
+      acknowledgedTagsRef.current = nextTags;
+      pendingLocalSyncRef.current = JSON.stringify(nextTags) !== prevPropsTagsKeyRef.current;
+      setAcknowledgedTags(nextTags);
       setInputValue("");
       onChanged?.(nextTags);
     } catch (err) {
@@ -145,17 +175,19 @@ export function SkillTagEditor({
       );
       return;
     }
-    if (tags.includes(raw)) {
+    const baseTags = acknowledgedTagsRef.current;
+    if (baseTags.includes(raw)) {
       setInputValue("");
       setError(null);
       return;
     }
-    await persistTags([...tags, raw]);
+    await persistTags([...baseTags, raw]);
   };
 
   const handleRemoveTag = async (tagToRemove: string) => {
     if (disabled || busy) return;
-    await persistTags(tags.filter((tag) => tag !== tagToRemove));
+    const baseTags = acknowledgedTagsRef.current;
+    await persistTags(baseTags.filter((tag) => tag !== tagToRemove));
   };
 
   const applyPrefixChip = (facet: KnownTagFacet) => {
@@ -170,7 +202,7 @@ export function SkillTagEditor({
   return (
     <div data-testid="skill-tag-editor" className={cn("space-y-2", className)}>
       <div className="flex flex-wrap items-center gap-1.5">
-        {tags.map((tag) => {
+        {displayedTags.map((tag) => {
           const parsed = parseTagFacet(tag);
           return (
             <span
@@ -221,7 +253,7 @@ export function SkillTagEditor({
             className="inline-flex items-center gap-1 rounded-full border border-dashed border-border-subtle px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-accent hover:text-primary disabled:opacity-50"
           >
             <Plus className="h-3 w-3" aria-hidden="true" />
-            {tags.length === 0
+            {displayedTags.length === 0
               ? t("skillTags.addFirst", { defaultValue: "Add tag" })
               : t("skillTags.addShort", { defaultValue: "Tag" })}
           </button>

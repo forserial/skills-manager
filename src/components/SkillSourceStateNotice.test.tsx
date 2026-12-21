@@ -31,6 +31,8 @@ const gitSkill: ManagedSkill = {
   update_status: "source_gone", last_checked_at: null, last_check_error: null,
   central_path: "/fixture/gone", enabled: true, created_at: 0, updated_at: 0, status: "ok",
   targets: [], preset_ids: [], tags: [],
+  pack_key: "repo:example.test/skills", pack_label: "skills", pack_kind: "repo",
+  curation_note: null, in_any_preset: false,
 };
 
 const fork = { git_url: "https://example.test/fork.git", subpath: "skills/gone", branch: "main" };

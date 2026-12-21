@@ -20,6 +20,8 @@ const skills = ["design", "testing"].map((id): ManagedSkill => ({
   last_checked_at: null, last_check_error: null, central_path: `/fixture/${id}`,
   enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
   preset_ids: [preset.id], tags: [],
+  pack_key: "local:fixture", pack_label: "fixture", pack_kind: "local_folder",
+  curation_note: null, in_any_preset: true,
 }));
 
 let container: HTMLDivElement;

@@ -67,6 +67,11 @@ const makeSkill = (id: string, name: string, presetIds: string[]): ManagedSkill 
   targets: [],
   preset_ids: presetIds,
   tags: [],
+  pack_key: "local:skills",
+  pack_label: "skills",
+  pack_kind: "local_folder",
+  curation_note: null,
+  in_any_preset: presetIds.length > 0,
 });
 
 function setInputValue(input: HTMLInputElement, value: string) {

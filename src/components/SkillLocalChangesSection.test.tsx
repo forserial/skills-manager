@@ -45,6 +45,8 @@ const skill: ManagedSkill = {
   remote_revision: null, update_status: "up_to_date", last_checked_at: null,
   last_check_error: null, central_path: "/fixture/demo", enabled: true, created_at: 0,
   updated_at: 0, status: "ok", targets: [], preset_ids: [], tags: [],
+  pack_key: "repo:github.com/owner/repo", pack_label: "owner/repo", pack_kind: "repo",
+  curation_note: null, in_any_preset: false,
 };
 
 const noted = (path: string, state: "modified" | "added" | "deleted", note: string | null = null) => ({

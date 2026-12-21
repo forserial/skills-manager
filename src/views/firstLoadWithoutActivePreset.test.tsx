@@ -30,6 +30,8 @@ const skill = (name: string, presetIds: string[]): ManagedSkill => ({
   central_path: `/library/${name}`, enabled: true,
   created_at: 0, updated_at: 0, status: "ok",
   targets: [], preset_ids: presetIds, tags: [],
+  pack_key: "local:library", pack_label: "library", pack_kind: "local_folder",
+  curation_note: null, in_any_preset: presetIds.length > 0,
 });
 
 let presets: Preset[];

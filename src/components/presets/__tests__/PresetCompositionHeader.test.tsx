@@ -432,4 +432,102 @@ describe("PresetCompositionHeader", () => {
       node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
     ).toContain("Updated core note");
   });
+
+  it("blocks blind note overwrite while preset notes are loading or failed, and recovers on Retry (CODEX-W10-W3-2)", async () => {
+    let resolveDelayed!: (records: unknown[]) => void;
+    let shouldFail = false;
+
+    mocks.invoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_preset_composition") return Promise.resolve(detail);
+      if (cmd === "get_curation_notes") {
+        if (shouldFail) {
+          return Promise.reject(new Error("notes store busy"));
+        }
+        return new Promise((resolve) => {
+          resolveDelayed = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const node = mount(
+      <PresetCompositionHeader
+        preset={presets[1]}
+        presets={presets}
+        membershipFilter="all"
+        presetScopeActive={false}
+        onSelectMembershipFilter={vi.fn()}
+        onCompositionLoaded={vi.fn()}
+        onSelectPreset={vi.fn()}
+        onOpenExtractCore={vi.fn()}
+        onCompositionMutated={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    // While loading: shows loading state and does NOT mount the Add/Edit note editor.
+    expect(node.querySelector('[data-testid="preset-curation-note-loading"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="curation-note-editor"]')).toBeNull();
+
+    // Once resolved: displays the existing note in CurationNoteEditor.
+    await act(async () => {
+      resolveDelayed([
+        {
+          schema_version: 1,
+          scope: "preset",
+          target_key: "cipher",
+          note: "Existing cipher note",
+          updated_at: 10,
+        },
+      ]);
+    });
+    expect(node.querySelector('[data-testid="preset-curation-note-loading"]')).toBeNull();
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).toContain("Existing cipher note");
+
+    // Switching presets when get_curation_notes fails renders Retry (NOT Add note).
+    shouldFail = true;
+    mount(
+      <PresetCompositionHeader
+        preset={presets[2]}
+        presets={presets}
+        membershipFilter="all"
+        presetScopeActive={false}
+        onSelectMembershipFilter={vi.fn()}
+        onCompositionLoaded={vi.fn()}
+        onSelectPreset={vi.fn()}
+        onOpenExtractCore={vi.fn()}
+        onCompositionMutated={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    expect(node.querySelector('[data-testid="preset-curation-note-error"]')?.textContent).toContain(
+      "notes store busy",
+    );
+    expect(node.querySelector('[data-testid="curation-note-editor"]')).toBeNull();
+
+    // Clicking Retry reloads notes and mounts the recovered existing note.
+    shouldFail = false;
+    await act(async () => {
+      node.querySelector<HTMLButtonElement>('[data-testid="preset-curation-note-retry"]')!.click();
+    });
+    expect(node.querySelector('[data-testid="preset-curation-note-loading"]')).not.toBeNull();
+    await act(async () => {
+      resolveDelayed([
+        {
+          schema_version: 1,
+          scope: "preset",
+          target_key: "core",
+          note: "Recovered core note",
+          updated_at: 20,
+        },
+      ]);
+    });
+    expect(node.querySelector('[data-testid="preset-curation-note-error"]')).toBeNull();
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).toContain("Recovered core note");
+  });
 });

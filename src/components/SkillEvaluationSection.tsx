@@ -126,6 +126,7 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
   const [configuredAgent, setConfiguredAgent] = useState<string | null>(null);
   const [configuredEvaluator, setConfiguredEvaluator] = useState<string | null>(null);
   const [agentChoice, setAgentChoice] = useState<string | null>(null);
+  const [lastSubmittedAgent, setLastSubmittedAgent] = useState<string | null>(null);
   const [evaluatorChoice, setEvaluatorChoice] = useState<string | null>(null);
   const [records, setRecords] = useState<EvaluationRecord[] | null>(null);
   const [historyFailed, setHistoryFailed] = useState(false);
@@ -195,15 +196,29 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
   const latestSucceeded = bySubject.library;
   const lastRunFailed = !active && latest && latest.status !== "succeeded" ? latest : null;
   const failedErrorText = !active && run?.error ? run.error : lastRunFailed?.error ?? null;
-  const failedAgentKey = !active && run?.error ? agent : lastRunFailed?.agent ?? agent;
+  // Bind auth-failure attribution strictly to the originating runner (never the
+  // mutable dropdown selection) so switching runners never flips the error banner
+  // to blame the newly selected runner (`AGY-W10-W3-2`, `CODEX-W10-W3-6`).
+  const failedAgentKey =
+    !active && run?.error
+      ? (run.agent ??
+          lastSubmittedAgent ??
+          (run.evaluationId
+            ? records?.find((record) => record.id === run.evaluationId)?.agent
+            : null) ??
+          lastRunFailed?.agent ??
+          (failedErrorText?.toLowerCase().includes("codex") ? "codex" : "claude_code"))
+      : (lastRunFailed?.agent ?? "claude_code");
   const showAuthRecovery = !active && isAuthFailureMessage(failedErrorText);
   const alternateRunner =
     runners?.find((runner) => runner.key !== failedAgentKey && Boolean(runner.binary)) ??
     runners?.find((runner) => runner.key !== failedAgentKey) ??
     null;
+  const alreadySwitchedAway = Boolean(agent && agent !== failedAgentKey);
 
   const handleEvaluate = (incoming = false) => {
     setExpanded(true);
+    setLastSubmittedAgent(agent || null);
     startEvaluation(skill.id, {
       agent: agent || null,
       evaluator: evaluator || null,
@@ -428,7 +443,7 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
                   </p>
                 </div>
               </div>
-              {alternateRunner && (
+              {alternateRunner && !alreadySwitchedAway && (
                 <div>
                   <button
                     type="button"
