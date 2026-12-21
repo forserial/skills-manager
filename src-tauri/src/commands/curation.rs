@@ -376,6 +376,8 @@ std::thread_local! {
     static TEST_REPLACE_FILE_AT_UNLINK_BOUNDARY: std::cell::RefCell<
         Option<Box<dyn FnOnce(&Path)>>,
     > = const { std::cell::RefCell::new(None) };
+    static TEST_POPULATE_SLOT_BEFORE_RESTORE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 const COPY_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
@@ -590,12 +592,16 @@ fn verify_file_matches_witness(path: &Path, witness: &VerifiedCopyFileWitness) -
     Ok(total_read == witness.len && digest == witness.sha256)
 }
 
-fn next_quarantine_sibling_path(parent: &Path) -> anyhow::Result<PathBuf> {
+/// Atomically move `full_path` into a newly allocated private sibling
+/// quarantine path using `sync_engine::rename_noreplace` (never replacing any
+/// existing sibling). Returns `Ok(None)` if `full_path` vanished concurrently.
+fn acquire_quarantine_sibling(full_path: &Path, parent: &Path) -> anyhow::Result<Option<PathBuf>> {
     for _ in 0..8 {
         let candidate = parent.join(format!(".sm-retire-{}", uuid::Uuid::new_v4().simple()));
-        match std::fs::symlink_metadata(&candidate) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
+        match sync_engine::rename_noreplace(full_path, &candidate) {
+            Ok(()) => return Ok(Some(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err.into()),
         }
     }
@@ -605,19 +611,38 @@ fn next_quarantine_sibling_path(parent: &Path) -> anyhow::Result<PathBuf> {
     );
 }
 
-fn restore_quarantined_entry_if_slot_absent(quarantine_path: &Path, original_path: &Path) {
-    if matches!(
-        std::fs::symlink_metadata(original_path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    ) {
-        let _ = std::fs::rename(quarantine_path, original_path);
+/// Atomically restore `quarantine_path` back to `original_path` without ever
+/// overwriting a newer occupant (`sync_engine::rename_noreplace`, matching
+/// `commands/inbox.rs:rollback_quarantined_entry`). When the slot is already
+/// occupied or restoration fails, preserves BOTH entries and names the exact
+/// quarantine recovery path.
+fn restore_quarantined_entry_noreplace(
+    quarantine_path: &Path,
+    original_path: &Path,
+) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let hook = TEST_POPULATE_SLOT_BEFORE_RESTORE.with(|slot| slot.borrow_mut().take());
+        if let Some(mutate) = hook {
+            mutate(original_path);
+        }
+    }
+
+    match sync_engine::rename_noreplace(quarantine_path, original_path) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(format!(
+            "original path '{}' could not be restored ({err}); quarantined entry preserved at '{}'",
+            original_path.display(),
+            quarantine_path.display()
+        )),
     }
 }
 
-/// Atomically take `full_path` into a private sibling quarantine name, re-verify
-/// the quarantined entry itself against `witness`, and unlink ONLY when verified.
-/// Any interleaving replacement swapped at `full_path` before `rename` fails the
-/// quarantine check and is restored without unlinking (`CODEX-W10-W2-2`).
+/// Atomically take `full_path` into a private sibling quarantine name via
+/// `sync_engine::rename_noreplace`, re-verify the quarantined entry itself
+/// against `witness`, and unlink ONLY when verified. Any interleaving
+/// replacement swapped at `full_path` before the take fails the quarantine
+/// check and is restored without replacing any newer occupant (`CODEX-W10-W2-2`).
 fn dispose_verified_file_via_quarantine(
     full_path: &Path,
     witness: &VerifiedCopyFileWitness,
@@ -648,12 +673,9 @@ fn dispose_verified_file_via_quarantine(
             full_path.display()
         )
     })?;
-    let quarantine_path = next_quarantine_sibling_path(parent)?;
-    match std::fs::rename(full_path, &quarantine_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
-    }
+    let Some(quarantine_path) = acquire_quarantine_sibling(full_path, parent)? else {
+        return Ok(());
+    };
 
     let verified = match std::fs::symlink_metadata(&quarantine_path) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
@@ -668,17 +690,20 @@ fn dispose_verified_file_via_quarantine(
             std::fs::remove_file(&quarantine_path)?;
             Ok(())
         }
-        Ok(false) => {
-            restore_quarantined_entry_if_slot_absent(&quarantine_path, full_path);
-            anyhow::bail!(
+        Ok(false) => match restore_quarantined_entry_noreplace(&quarantine_path, full_path) {
+            Ok(()) => anyhow::bail!(
                 "inactive copy file {} changed at removal boundary; preserving unverified replacement",
                 full_path.display()
-            );
-        }
-        Err(err) => {
-            restore_quarantined_entry_if_slot_absent(&quarantine_path, full_path);
-            Err(err)
-        }
+            ),
+            Err(restore_err) => anyhow::bail!(
+                "inactive copy file {} changed at removal boundary; {restore_err}",
+                full_path.display()
+            ),
+        },
+        Err(verify_err) => match restore_quarantined_entry_noreplace(&quarantine_path, full_path) {
+            Ok(()) => Err(verify_err),
+            Err(restore_err) => Err(verify_err.context(restore_err)),
+        },
     }
 }
 
@@ -2366,6 +2391,7 @@ mod tests {
         let env = test_env();
         let cases: &[(&str, &str)] = &[
             ("git", "https://git.example.com/tools.git"),
+            ("git", "https://git.example.org/team/tools/.git"),
             ("git", "https://github.com/team/tools.git.git"),
             ("git", "git@github.com:team/.git.git"),
             ("git", "https://github.com/acme/tools.git"),
@@ -2869,6 +2895,94 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.reason.contains("changed at removal boundary")));
+
+        // Sub-case (d): original slot is ALSO populated concurrently right
+        // before quarantine restoration runs on a witness mismatch -> atomic
+        // `sync_engine::rename_noreplace` refuses to overwrite the newer
+        // occupant, preserving BOTH the newer file at `SKILL.md` AND the
+        // quarantined replacement at `.sm-retire-*`, and surfacing the exact
+        // quarantine recovery path in `report.errors`!
+        seed_skill(&env.store, "s-race-occupied", pack_url, &[]);
+        let occupied_dest = inst_dir.join("s-race-occupied");
+        fs::create_dir_all(&occupied_dest).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-race-occupied/SKILL.md"),
+            occupied_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-race-occupied".to_string(),
+                skill_id: "s-race-occupied".to_string(),
+                target_id: "instance:codex:race".to_string(),
+                relative_path: "s-race-occupied".to_string(),
+                target_path: occupied_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        TEST_REPLACE_FILE_AT_UNLINK_BOUNDARY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|target_file: &Path| {
+                let replacement = target_file
+                    .parent()
+                    .unwrap()
+                    .join(".tmp-first-replacement");
+                fs::write(&replacement, "FIRST UNVERIFIED REPLACEMENT\n").unwrap();
+                fs::remove_file(target_file).unwrap();
+                fs::rename(&replacement, target_file).unwrap();
+            }));
+        });
+        TEST_POPULATE_SLOT_BEFORE_RESTORE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|target_file: &Path| {
+                fs::write(target_file, "NEWER OCCUPANT AT ORIGINAL SLOT\n").unwrap();
+            }));
+        });
+        let report_occupied =
+            remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(!report_occupied.ok);
+        assert!(report_occupied
+            .removed
+            .iter()
+            .any(|r| r.skill_id == "s-race-occupied"));
+        assert_eq!(
+            fs::read_to_string(occupied_dest.join("SKILL.md")).unwrap(),
+            "NEWER OCCUPANT AT ORIGINAL SLOT\n",
+            "atomic no-replace restore must NEVER overwrite a newer occupant at original slot"
+        );
+        let preserved_quarantine: Vec<PathBuf> = fs::read_dir(&occupied_dest)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(".sm-retire-"))
+            })
+            .collect();
+        assert_eq!(
+            preserved_quarantine.len(),
+            1,
+            "quarantined replacement must remain recoverable alongside newer occupant: {preserved_quarantine:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&preserved_quarantine[0]).unwrap(),
+            "FIRST UNVERIFIED REPLACEMENT\n",
+            "quarantined file must retain the first replacement bytes intact"
+        );
+        let quarantine_display = preserved_quarantine[0].display().to_string();
+        assert!(
+            report_occupied.errors.iter().any(|e| {
+                e.reason.contains("quarantined entry preserved at")
+                    && e.reason.contains(&quarantine_display)
+            }),
+            "error report must surface the exact quarantine recovery path {quarantine_display:?}: {:?}",
+            report_occupied.errors
+        );
     }
 
     #[test]

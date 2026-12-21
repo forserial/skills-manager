@@ -170,16 +170,14 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
 
     let mut path = strip_git_subpath(strip_slashes(raw_path));
     // Match shipped Wave 1 (`ef0c07e1`) and frontend `src/lib/skillSource.ts:66`:
-    // strip a trailing `.git` suffix case-insensitively at most once so
-    // `.../tools.git` (`repo:github.com/team/tools`) and `.../tools.git.git`
-    // (`repo:github.com/team/tools.git`) remain distinct canonical pack keys.
-    // Reject paths whose terminal repo segment was literally `.git` (e.g.
-    // `git@github.com:team/.git` -> empty segment after trailing `/`).
+    // strip a trailing `.git` suffix case-insensitively at most once, then trim
+    // slashes so `.../tools.git` (`repo:github.com/team/tools`),
+    // `.../tools.git.git` (`repo:github.com/team/tools.git`), and
+    // `https://git.example.org/team/tools/.git` (`repo:git.example.org/team/tools`)
+    // preserve exact shipped Wave 1 pack identities while bare `/.git` trims to
+    // empty and falls back to `unknown`.
     if path.to_ascii_lowercase().ends_with(".git") {
         path.truncate(path.len() - 4);
-        if path.ends_with('/') {
-            return None;
-        }
     }
     let path = strip_slashes(&path).to_ascii_lowercase();
     if path.is_empty() {
@@ -1273,7 +1271,19 @@ mod tests {
             "repo:github.com/team/tools.git"
         );
         assert_eq!(
-            derive_skill_pack(&make_rec("git", Some("git@github.com:team/.git"))).pack_key,
+            derive_skill_pack(&make_rec(
+                "git",
+                Some("https://git.example.org/team/tools/.git")
+            ))
+            .pack_key,
+            "repo:git.example.org/team/tools"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://git.example.org/.git"))).pack_key,
+            "unknown"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("git@github.com:.git"))).pack_key,
             "unknown"
         );
         assert_eq!(
@@ -1283,7 +1293,10 @@ mod tests {
 
         let cases: &[(&str, Option<&str>)] = &[
             ("git", Some("https://git.example.com/tools.git")),
+            ("git", Some("https://git.example.org/team/tools/.git")),
+            ("git", Some("https://git.example.org/.git")),
             ("git", Some("https://github.com/team/tools.git.git")),
+            ("git", Some("git@github.com:.git")),
             ("git", Some("git@github.com:team/.git")),
             ("git", Some("git@github.com:team/.git.git")),
             ("git", Some("https://github.com/acme/tools.git")),
