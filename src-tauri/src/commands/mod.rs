@@ -2,6 +2,7 @@ pub mod agent_workspace;
 pub mod baseline;
 pub mod browse;
 pub mod change_notes;
+pub mod curation;
 pub mod effective_load;
 pub mod evaluation;
 pub mod git_backup;

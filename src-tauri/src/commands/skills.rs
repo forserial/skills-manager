@@ -447,6 +447,16 @@ pub struct ManagedSkillDto {
     /// (sm-2eo.4).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suggested_sources: Vec<source_state::SourceSuggestion>,
+    /// Canonical derived source-pack key (Stage 2 Track 4, B-9).
+    pub pack_key: String,
+    /// Human-readable canonical source-pack label (Stage 2 Track 4, B-9).
+    pub pack_label: String,
+    /// Canonical source-pack kind (`repo` | `site` | `local_import` | `local_folder` | `unknown`).
+    pub pack_kind: String,
+    /// Portable skill curation note from `.skills-manager/fork-curation-note.<id>.json` (B-14).
+    pub curation_note: Option<String>,
+    /// True when the skill belongs to at least one valid preset (directly or via `preset_includes`, F19).
+    pub in_any_preset: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -641,6 +651,29 @@ impl Drop for CancelRegistrationGuard {
 
 static GET_MANAGED_SKILLS_FIRST_CALL: AtomicBool = AtomicBool::new(true);
 
+/// Best-effort loader for skill curation notes used by `ManagedSkillDto` list
+/// views so a single malformed note file logs a warning instead of white-screening
+/// `MySkills` (`sm-9ts.2`).
+fn load_skill_curation_notes_best_effort() -> std::collections::HashMap<String, String> {
+    match crate::core::curation_notes::list_curation_notes_with_diagnostics(Some(
+        crate::core::curation_notes::CurationNoteScope::Skill,
+    )) {
+        Ok((records, diagnostics)) => {
+            for diag in diagnostics {
+                log::warn!("get_managed_skills: {diag}");
+            }
+            records
+                .into_iter()
+                .map(|rec| (rec.target_key, rec.note))
+                .collect()
+        }
+        Err(err) => {
+            log::warn!("get_managed_skills: failed to load skill curation notes: {err:#}");
+            std::collections::HashMap::new()
+        }
+    }
+}
+
 pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkillDto>, AppError> {
     let start = Instant::now();
     crate::commands::projects::ensure_projects_reconciled_if_needed(store);
@@ -652,6 +685,9 @@ pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkil
             .map_err(AppError::db)?,
     );
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
+    let in_any_preset_ids =
+        crate::core::packs::compute_skills_in_any_preset(store).unwrap_or_default();
+    let curation_notes_map = load_skill_curation_notes_best_effort();
     let count = skills.len();
     let dtos: Vec<ManagedSkillDto> = skills
         .into_iter()
@@ -660,7 +696,17 @@ pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkil
                 .get(&skill.id)
                 .cloned()
                 .unwrap_or_default();
-            managed_skill_to_dto(store, skill, &all_targets, deployments, &tags_map)
+            let in_any_preset = in_any_preset_ids.contains(&skill.id);
+            let curation_note = curation_notes_map.get(&skill.id).cloned();
+            managed_skill_to_dto(
+                store,
+                skill,
+                &all_targets,
+                deployments,
+                &tags_map,
+                in_any_preset,
+                curation_note,
+            )
         })
         .collect();
     let elapsed_ms = start.elapsed().as_millis();
@@ -696,6 +742,9 @@ pub async fn get_skills_for_preset(
                 .map_err(AppError::db)?,
         );
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
+        let in_any_preset_ids =
+            crate::core::packs::compute_skills_in_any_preset(&store).unwrap_or_default();
+        let curation_notes_map = load_skill_curation_notes_best_effort();
 
         Ok(skills
             .into_iter()
@@ -704,7 +753,17 @@ pub async fn get_skills_for_preset(
                     .get(&skill.id)
                     .cloned()
                     .unwrap_or_default();
-                managed_skill_to_dto(&store, skill, &all_targets, deployments, &tags_map)
+                let in_any_preset = in_any_preset_ids.contains(&skill.id);
+                let curation_note = curation_notes_map.get(&skill.id).cloned();
+                managed_skill_to_dto(
+                    &store,
+                    skill,
+                    &all_targets,
+                    deployments,
+                    &tags_map,
+                    in_any_preset,
+                    curation_note,
+                )
             })
             .collect())
     })
@@ -3082,6 +3141,8 @@ fn managed_skill_to_dto(
     all_targets: &[SkillTargetRecord],
     deployments: Vec<SkillDeploymentDto>,
     tags_map: &std::collections::HashMap<String, Vec<String>>,
+    in_any_preset: bool,
+    curation_note: Option<String>,
 ) -> ManagedSkillDto {
     let targets = all_targets
         .iter()
@@ -3100,6 +3161,7 @@ fn managed_skill_to_dto(
     let preset_ids = store.get_scenarios_for_skill(&skill.id).unwrap_or_default();
     let tags = tags_map.get(&skill.id).cloned().unwrap_or_default();
     let suggested_sources = source_state::switch_suggestions(&skill);
+    let pack = crate::core::packs::derive_skill_pack(&skill);
 
     // Prefer description from SKILL.md so the list view reflects edits made
     // directly on disk (file watcher emits a change event; this read serves
@@ -3136,6 +3198,11 @@ fn managed_skill_to_dto(
         tags,
         pin,
         suggested_sources,
+        pack_key: pack.pack_key,
+        pack_label: pack.pack_label,
+        pack_kind: pack.pack_kind.as_str().to_string(),
+        curation_note,
+        in_any_preset,
     }
 }
 
@@ -3156,12 +3223,31 @@ pub fn managed_skill_by_id(
         .map(Into::into)
         .collect();
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
+    let in_any_preset = crate::core::packs::compute_skills_in_any_preset(store)
+        .map(|set| set.contains(&skill.id))
+        .unwrap_or(false);
+    let curation_note = match crate::core::curation_notes::get_curation_note(
+        crate::core::curation_notes::CurationNoteScope::Skill,
+        &skill.id,
+    ) {
+        Ok(Some(rec)) => Some(rec.note),
+        Ok(None) => None,
+        Err(err) => {
+            log::warn!(
+                "managed_skill_by_id: failed to load curation note for {}: {err:#}",
+                skill.id
+            );
+            None
+        }
+    };
     Ok(managed_skill_to_dto(
         store,
         skill,
         &all_targets,
         deployments,
         &tags_map,
+        in_any_preset,
+        curation_note,
     ))
 }
 

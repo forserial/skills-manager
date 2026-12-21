@@ -639,6 +639,19 @@ fn apply_tag_deltas(existing_tags: &[String], deltas: &[SkillTagDelta]) -> Vec<S
     updated
 }
 
+/// Plan and apply tag facet migration inside a single `RepoLock` critical
+/// section so plan and apply cannot race (`sm-9ts.2`).
+pub fn plan_and_apply_tag_facet_migration(
+    store: &SkillStore,
+    drop_profile_tags: bool,
+) -> Result<TagFacetMigrationReport> {
+    sync_metadata::with_repo_lock("migrate tag facets", || {
+        let plan = plan_tag_facet_migration(store, drop_profile_tags)?;
+        validate_action_targets(&plan.actions)?;
+        apply_tag_facet_migration_locked(store, plan.actions)
+    })
+}
+
 /// Apply (or dry-run) a tag facet migration plan.
 ///
 /// When `dry_run == true`, validates all target tags and returns the projected
@@ -654,6 +667,10 @@ pub fn apply_tag_facet_migration(
     actions: Option<Vec<TagFacetMigrationAction>>,
     dry_run: bool,
 ) -> Result<TagFacetMigrationReport> {
+    if !dry_run && actions.is_none() {
+        return plan_and_apply_tag_facet_migration(store, false);
+    }
+
     let actions = match actions {
         Some(custom) => custom,
         None => plan_tag_facet_migration(store, false)?.actions,
@@ -708,9 +725,17 @@ pub fn apply_tag_facet_migration(
     }
 
     sync_metadata::with_repo_lock("migrate tag facets", || {
-        curation_notes::preflight_metadata_root()?;
-        let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
-        curation_notes::preflight_real_dir(&skills_meta_dir)?;
+        apply_tag_facet_migration_locked(store, actions)
+    })
+}
+
+fn apply_tag_facet_migration_locked(
+    store: &SkillStore,
+    actions: Vec<TagFacetMigrationAction>,
+) -> Result<TagFacetMigrationReport> {
+    curation_notes::preflight_metadata_root()?;
+    let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
+    curation_notes::preflight_real_dir(&skills_meta_dir)?;
 
         let live_skills = store.get_all_skills_strict()?;
         let skills_by_id: HashMap<String, &SkillRecord> =
@@ -1100,7 +1125,6 @@ pub fn apply_tag_facet_migration(
             affected_skill_ids: affected_list,
             actions,
         })
-    })
 }
 
 #[cfg(test)]

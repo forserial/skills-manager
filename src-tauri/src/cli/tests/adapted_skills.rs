@@ -411,7 +411,9 @@ fn try_watch_add(store: &SkillStore, git_url: &str, revision: &str) -> Result<()
 /// `watch list mine --check`.
 fn check_watches(store: &SkillStore) {
     let list = WatchCommand::List {
-        reference: "mine".to_string(),
+        reference: Some("mine".to_string()),
+        all: false,
+        moved: false,
         check: true,
     };
     watch(store, list).unwrap();

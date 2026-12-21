@@ -50,6 +50,8 @@ mod sync_targets_cli;
 use sync_targets_cli::{run_sync_targets, SyncTargetsArgs};
 #[path = "../cli/preset_bindings.rs"]
 mod preset_bindings_cli;
+#[path = "../cli/curation.rs"]
+mod curation_cli;
 use app_lib::core::pinning;
 use app_lib::core::source_state; // sm-2eo.4
 use app_lib::core::update_outcome::UpdateOutcome;
@@ -84,6 +86,10 @@ enum Commands {
     Inbox(InboxArgs),
     /// Two-way copy sync & 3-way merge across copy-mode deployments (`sm-w5y.6`)
     Sync(SyncTargetsArgs),
+    /// Inspect, deploy, and clean up canonical skill packs (`B-9`, `sm-9ts.2`)
+    Packs(curation_cli::PacksArgs),
+    /// Read and manage portable curation notes across skills, packs, and presets (`B-14`, `sm-9ts.2`)
+    Notes(curation_cli::NotesArgs),
     /// Whether anything needs the owner: updates, backup, remotes and
     /// automatic rounds, from recorded state (sm-2eo.7)
     Health(HealthArgs),
@@ -185,6 +191,27 @@ enum SkillsCommand {
         /// Only `local`/`import` skills that are unseeded or have uncheckpointed edits
         #[arg(long)]
         uncheckpointed: bool,
+        /// Only truly dormant skills (`0` active deployments across all target kinds AND `0` presets)
+        #[arg(long)]
+        dormant: bool,
+        /// Filter to skills belonging to one canonical source pack (`pack_key` or unique label)
+        #[arg(long, value_name = "PACK_KEY")]
+        pack: Option<String>,
+        /// Filter by latest evaluation grade (`A`, `B`, `C`, `D`, `F`, `ungraded`, or `stale`)
+        #[arg(long, value_name = "GRADE")]
+        grade: Option<String>,
+        /// Only skills with at least one watched upstream (`fork-watch.<id>.json`)
+        #[arg(long)]
+        watched: bool,
+        /// Only skills with at least one watched upstream whose remote moved
+        #[arg(long)]
+        watched_moved: bool,
+        /// Filter by tag facet (`domain`, `workflow`, `origin`, `custom`, `unfaceted`, or `facet:value`)
+        #[arg(long, value_name = "FACET")]
+        facet: Option<String>,
+        /// Sort results (`name`, `updated`, `grade`, `hermes-used`, or `dormant`)
+        #[arg(long, value_enum)]
+        sort: Option<curation_cli::SkillListSortArg>,
     },
     Show {
         reference: String,
@@ -303,6 +330,9 @@ enum SkillsCommand {
     /// Show preset membership and actual per-agent deployment state.
     Status {
         reference: String,
+        /// Include all 57+ known agents instead of only deployed or installed-and-enabled agents.
+        #[arg(long)]
+        all_agents: bool,
     },
     Sync {
         /// Preset id or name (default = current active preset)
@@ -593,6 +623,15 @@ enum TagCommand {
     List {
         reference: Option<String>,
     },
+    /// Migrate flat tags to structured `facet:value` tags and drop redundant source-pack tags (`B-10`).
+    MigrateFacets {
+        /// Also drop legacy `profile-*` tags instead of migrating them to `origin:profile-*`.
+        #[arg(long)]
+        drop_profile_tags: bool,
+        /// Preview migration actions without writing to SQLite or `.skills-manager/`.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -622,8 +661,16 @@ enum WatchCommand {
         note: Option<String>,
     },
     /// List watched upstreams with `moved` per entry (as last checked).
+    /// Pass `<reference>` for one skill, or omit / pass `--all` for all watched skills.
     List {
-        reference: String,
+        #[arg(conflicts_with = "all")]
+        reference: Option<String>,
+        /// List watched upstreams across all watched skills in the library.
+        #[arg(long)]
+        all: bool,
+        /// Show only watched upstreams that have moved upstream.
+        #[arg(long)]
+        moved: bool,
         /// Resolve every upstream now before listing.
         #[arg(long)]
         check: bool,
@@ -1028,6 +1075,8 @@ struct SkillStatusReport {
     #[serde(flatten)]
     skill: SkillSummary,
     agents: Vec<SkillAgentStatus>,
+    /// Number of inactive/uninstalled agents omitted in compact default mode (`F25`).
+    agents_omitted_count: usize,
     /// Unified deployments across global agents, agent instances, project
     /// directories, and linked workspaces (F7).
     deployments: Vec<cmd::SkillDeploymentDto>,
@@ -1043,6 +1092,22 @@ struct SkillStatusReport {
     /// Live pointer drift observations (e.g. `foreign_replaced` link target / owner hint, A-5/F5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pointer_issues: Vec<inbox_cmd::PointerReconcileItemDto>,
+    /// Canonical source pack metadata (`B-9`).
+    pack_key: String,
+    pack_label: String,
+    pack_kind: String,
+    /// True Dormant (`0` active deployments across all target kinds AND `!in_any_preset`, `F19`).
+    dormant: bool,
+    /// True when the skill belongs to at least one valid preset (direct or inherited).
+    in_any_preset: bool,
+    /// Portable skill curation note (`B-14`).
+    curation_note: Option<String>,
+    /// Latest stored evaluation summary (`F24`).
+    evaluation_summary: Option<curation_cli::ListedEvaluationSummary>,
+    /// Watched upstream summary (`F24`).
+    watch: Option<curation_cli::ListedWatchSummary>,
+    /// Non-waking read-only Hermes usage metrics (`F19`).
+    hermes_usage: Option<app_lib::core::usage_signals::HermesUsageSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1496,6 +1561,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Targets(args) => run_targets(args, &store, cli.json),
         Commands::Inbox(args) => run_inbox(args, &store, cli.json),
         Commands::Sync(args) => run_sync_targets(args, &store, cli.json),
+        Commands::Packs(args) => curation_cli::run_packs(args, &store, cli.json),
+        Commands::Notes(args) => curation_cli::run_notes(args, &store, cli.json),
         Commands::Health(args) => run_health(args, &store, cli.json),
     }
 }
@@ -1515,11 +1582,31 @@ fn uses_read_only_cli_store(command: &Commands) -> bool {
                 | targets_cli::TargetsCommand::Reconcile { dry_run: true, .. }
                 | targets_cli::TargetsCommand::CleanBroken { dry_run: true, .. }
         }) | Commands::Skills(SkillsArgs {
-            command: SkillsCommand::Identity(_)
+            command: SkillsCommand::List { .. }
+                | SkillsCommand::Identity(_)
                 | SkillsCommand::Status { .. }
                 | SkillsCommand::Show { .. }
                 | SkillsCommand::Deploy { dry_run: true, .. }
                 | SkillsCommand::Undeploy { dry_run: true, .. }
+                | SkillsCommand::Watch(WatchArgs {
+                    command: WatchCommand::List { check: false, .. }
+                })
+                | SkillsCommand::Tag(TagArgs {
+                    command: TagCommand::List { .. }
+                        | TagCommand::Delete { dry_run: true, .. }
+                        | TagCommand::MigrateFacets { dry_run: true, .. }
+                })
+        }) | Commands::Packs(curation_cli::PacksArgs {
+            command: curation_cli::PacksCommand::List { .. }
+                | curation_cli::PacksCommand::Show { .. }
+                | curation_cli::PacksCommand::Deploy { dry_run: true, .. }
+                | curation_cli::PacksCommand::RemoveDormant { dry_run: true, .. }
+        }) | Commands::Notes(curation_cli::NotesArgs {
+            command: curation_cli::NotesCommand::List { .. }
+                | curation_cli::NotesCommand::Get { .. }
+                | curation_cli::NotesCommand::Set { dry_run: true, .. }
+                | curation_cli::NotesCommand::Clear { dry_run: true, .. }
+                | curation_cli::NotesCommand::PrunePacks { dry_run: true, .. }
         }) | Commands::Health(HealthArgs { check: false })
             | Commands::Inbox(InboxArgs {
                 command: inbox_cli::InboxCommand::Adopt { dry_run: true, .. }
@@ -1687,7 +1774,28 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             pinned,
             scope,
             uncheckpointed,
+            dormant,
+            pack,
+            grade,
+            watched,
+            watched_moved,
+            facet,
+            sort,
         } => {
+            let grade_filter = grade
+                .as_deref()
+                .map(curation_cli::validate_grade_filter)
+                .transpose()?;
+            let facet_filter = facet
+                .as_deref()
+                .map(curation_cli::validate_facet_filter)
+                .transpose()?;
+            let all_records = store.get_all_skills()?;
+            let pack_filter = pack
+                .as_deref()
+                .map(|raw| curation_cli::resolve_pack_filter_key(&all_records, raw))
+                .transpose()?;
+
             let summaries: Vec<SkillSummary> = list_skills_filtered_with_scope(
                 store,
                 query.as_deref(),
@@ -1702,10 +1810,20 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .into_iter()
             .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
-            print_json(
-                &list_with_local_changes(store, summaries, modified, uncheckpointed)?,
-                json,
-            )
+            let listed = list_with_local_changes(store, summaries, modified, uncheckpointed)?;
+            let enriched = enrich_filter_and_sort_listed_skills(
+                store,
+                listed,
+                &all_records,
+                dormant,
+                pack_filter.as_deref(),
+                grade_filter.as_deref(),
+                watched,
+                watched_moved,
+                facet_filter.as_ref(),
+                sort,
+            )?;
+            print_json(&enriched, json)
         }
         SkillsCommand::Show { reference } => print_json(&show_skill(store, &reference)?, json),
         SkillsCommand::Export {
@@ -1851,8 +1969,11 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
         SkillsCommand::Identity(args) => {
             identity_cli::run_skills_identity(args, store, json)?;
         }
-        SkillsCommand::Status { reference } => {
-            print_json(&skill_status(store, &reference)?, json);
+        SkillsCommand::Status {
+            reference,
+            all_agents,
+        } => {
+            print_json(&skill_status_with_options(store, &reference, all_agents)?, json);
         }
         SkillsCommand::Sync {
             preset,
@@ -2044,15 +2165,33 @@ fn run_watch(args: WatchArgs, store: &SkillStore, json: bool) -> anyhow::Result<
                 .map_err(map_app_err)?;
             print_json(&added, json);
         }
-        WatchCommand::List { reference, check } => {
-            let skill = resolve_skill(store, &reference)?;
-            let list = if check {
-                watched_upstreams::check(&skill.id, proxy_url.as_deref())
+        WatchCommand::List {
+            reference,
+            all,
+            moved,
+            check,
+        } => {
+            if let Some(reference) = reference.filter(|_| !all) {
+                let skill = resolve_skill(store, &reference)?;
+                let mut list = if check {
+                    watched_upstreams::check(&skill.id, proxy_url.as_deref())
+                } else {
+                    watched_upstreams::list(&skill.id)
+                }
+                .map_err(map_app_err)?;
+                if moved {
+                    list.retain(|w| w.moved);
+                }
+                print_json(&list, json);
             } else {
-                watched_upstreams::list(&skill.id)
+                let rows = curation_cli::collect_library_watched_skills(
+                    store,
+                    moved,
+                    check,
+                    proxy_url.as_deref(),
+                )?;
+                print_json(&rows, json);
             }
-            .map_err(map_app_err)?;
-            print_json(&list, json);
         }
         WatchCommand::Remove { reference, id } => {
             let skill = resolve_skill(store, &reference)?;
@@ -2087,7 +2226,6 @@ fn watched_check(skill_id: &str, proxy_url: Option<&str>) -> WatchedCheck {
 }
 
 fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
-    project_cmd::ensure_projects_reconciled_if_needed(store);
     let tags_map = store.get_tags_map()?;
     let targets = store.get_all_targets()?;
     let scenarios = store.get_all_scenarios()?;
@@ -2432,7 +2570,6 @@ fn list_skills_filtered_with_scope(
 ) -> anyhow::Result<Vec<SkillSummary>> {
     use app_lib::core::target_registry::TargetKind;
 
-    project_cmd::ensure_projects_reconciled_if_needed(store);
     let preset_id = preset_ref
         .map(|reference| resolve_scenario(store, reference).map(|preset| preset.id))
         .transpose()?;
@@ -2440,7 +2577,7 @@ fn list_skills_filtered_with_scope(
         .map(|agent| resolve_deployed_to_filter(store, agent))
         .transpose()?;
     let projections = if deployed_filter.is_some() || scope != SkillScopeArg::All {
-        Some(store.list_all_skill_deployment_projections()?)
+        Some(list_all_skill_deployment_projections_read_only(store)?)
     } else {
         None
     };
@@ -2817,6 +2954,195 @@ fn list_skill_deployments_read_only(
     Ok(projections)
 }
 
+/// Strictly read-only library-wide counterpart to `list_skill_deployments_read_only`.
+///
+/// Returns persisted unified deployment projections from SQLite and, when the
+/// one-time `projects_v10_reconciled` backfill has not yet been written (e.g.
+/// on a read-only v9-upgraded snapshot), synthesizes project/linked-workspace
+/// `SkillDeploymentProjection` rows purely in memory without writing to SQLite
+/// or waking stopped WSL roots.
+fn list_all_skill_deployment_projections_read_only(
+    store: &SkillStore,
+) -> anyhow::Result<Vec<app_lib::core::target_registry::SkillDeploymentProjection>> {
+    use app_lib::core::{project_scanner, skill_identity, target_registry};
+
+    let mut projections = store.list_all_skill_deployment_projections()?;
+    let reconciled = store
+        .get_setting("projects_v10_reconciled")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if reconciled {
+        return Ok(projections);
+    }
+
+    let projects = store.get_all_projects().unwrap_or_default();
+    if projects.is_empty() {
+        return Ok(projections);
+    }
+
+    let skills = store.get_all_skills()?;
+    if skills.is_empty() {
+        return Ok(projections);
+    }
+    let skill_matchers: Vec<(&app_lib::core::skill_store::SkillRecord, PathBuf, String)> = skills
+        .iter()
+        .map(|s| {
+            let dir = PathBuf::from(&s.central_path);
+            let slug = skill_identity::folder_slug_from_path(&s.central_path, &s.name);
+            (s, dir, slug)
+        })
+        .collect();
+
+    let mut grouped_configs: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for adapter in tool_adapters::all_tool_adapters(store) {
+        let rel_dir = adapter.project_relative_skills_dir().to_string();
+        if rel_dir.is_empty() {
+            continue;
+        }
+        if let Some((_, agents)) = grouped_configs
+            .iter_mut()
+            .find(|(dir, _)| *dir == rel_dir)
+        {
+            agents.push((adapter.key, adapter.display_name));
+        } else {
+            grouped_configs.push((rel_dir, vec![(adapter.key, adapter.display_name)]));
+        }
+    }
+    let configs: Vec<project_scanner::AgentSkillConfig> = grouped_configs
+        .into_iter()
+        .filter_map(|(relative_skills_dir, agents)| {
+            let (key, first_display_name) = agents.first()?.clone();
+            let display_name = if agents.len() == 1 {
+                first_display_name
+            } else {
+                agents
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            };
+            Some(project_scanner::AgentSkillConfig {
+                key,
+                display_name,
+                relative_skills_dir,
+            })
+        })
+        .collect();
+
+    for project in &projects {
+        if skill_identity::is_offline_or_stopped_wsl_path(&project.path).is_some() {
+            continue;
+        }
+        let project_path = Path::new(&project.path);
+        let (target_kind, scanned) = if project.workspace_type == "linked" {
+            let agent_key = project
+                .linked_agent_key
+                .as_deref()
+                .unwrap_or("linked_workspace");
+            let agent_name = project
+                .linked_agent_name
+                .as_deref()
+                .unwrap_or(agent_key);
+            (
+                target_registry::TargetKind::LinkedWorkspace,
+                project_scanner::scan_linked_workspace(
+                    project_path,
+                    project.disabled_path.as_deref().map(Path::new),
+                    agent_key,
+                    agent_name,
+                    false,
+                )
+                .skills,
+            )
+        } else {
+            (
+                target_registry::TargetKind::ProjectDir,
+                project_scanner::scan_project_workspace(project_path, &configs).skills,
+            )
+        };
+
+        for item in scanned {
+            let item_path = Path::new(&item.path);
+            let entry_kind = app_lib::core::sync_engine::entry_kind(item_path).ok();
+            let is_link = matches!(
+                entry_kind,
+                Some(
+                    app_lib::core::sync_engine::EntryKind::Symlink
+                        | app_lib::core::sync_engine::EntryKind::Junction
+                )
+            );
+            let rel_skills_dir = configs
+                .iter()
+                .find(|c| c.key == item.agent)
+                .map(|c| c.relative_skills_dir.as_str())
+                .unwrap_or(&item.agent);
+            let target_id = if target_kind == target_registry::TargetKind::LinkedWorkspace {
+                format!("linked:{}", project.id)
+            } else {
+                target_registry::project_dir_target_id(&project.id, rel_skills_dir)
+            };
+            let target_skills_dir = if target_kind == target_registry::TargetKind::LinkedWorkspace {
+                project.path.clone()
+            } else {
+                project_path
+                    .join(rel_skills_dir)
+                    .to_string_lossy()
+                    .to_string()
+            };
+            let rel_path = if item.relative_path.trim().is_empty() {
+                item.dir_name.clone()
+            } else {
+                item.relative_path.clone()
+            };
+
+            for (skill, skill_dir, skill_slug) in &skill_matchers {
+                let matches_skill = item.dir_name.eq_ignore_ascii_case(skill_slug)
+                    || item.name.eq_ignore_ascii_case(&skill.name)
+                    || (is_link
+                        && skill_identity::same_physical_dir_root_non_waking(item_path, skill_dir));
+                if !matches_skill {
+                    continue;
+                }
+                let already_present = projections.iter().any(|existing| {
+                    existing.skill_id == skill.id
+                        && existing.target_id == target_id
+                        && existing.relative_path.eq_ignore_ascii_case(&rel_path)
+                });
+                if already_present {
+                    continue;
+                }
+                projections.push(target_registry::SkillDeploymentProjection {
+                    id: format!("ro:{}:{target_id}:{rel_path}", skill.id),
+                    skill_id: skill.id.clone(),
+                    target_id: target_id.clone(),
+                    target_kind,
+                    agent_key: item.agent.clone(),
+                    instance_key: None,
+                    display_name: format!("{} ({})", project.name, item.agent_display_name),
+                    project_id: Some(project.id.clone()),
+                    project_name: Some(project.name.clone()),
+                    relative_path: rel_path.clone(),
+                    target_path: item.path.clone(),
+                    mode: if is_link {
+                        "symlink".to_string()
+                    } else {
+                        "copy".to_string()
+                    },
+                    enabled: item.enabled,
+                    target_enabled: true,
+                    target_skills_dir: target_skills_dir.clone(),
+                    status: "ok".to_string(),
+                    synced_at: None,
+                });
+            }
+        }
+    }
+
+    Ok(projections)
+}
+
 fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
     let skill = resolve_skill(store, reference)?;
     let summary = build_skill_summary_read_only(store, &skill)?;
@@ -2847,7 +3173,16 @@ fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail
     })
 }
 
+#[cfg(test)]
 fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStatusReport> {
+    skill_status_with_options(store, reference, false)
+}
+
+fn skill_status_with_options(
+    store: &SkillStore,
+    reference: &str,
+    all_agents: bool,
+) -> anyhow::Result<SkillStatusReport> {
     let skill = resolve_skill(store, reference)?;
     let summary = build_skill_summary_read_only(store, &skill)?;
     let targets = store.get_targets_for_skill(&skill.id)?;
@@ -2880,13 +3215,47 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
             target_path: Some(target.target_path.clone()),
         });
     }
+    let agents_omitted_count = if all_agents {
+        0
+    } else {
+        let total = agents.len();
+        agents.retain(|a| a.deployed || (a.installed && a.globally_enabled));
+        total.saturating_sub(agents.len())
+    };
     let deployments = list_skill_deployments_read_only(store, &skill)?;
     let identity_warnings = collect_skill_identity_warnings(store, &skill.id);
     let pointer_issues = collect_skill_pointer_issues(store, &skill.id);
 
+    let pack = app_lib::core::packs::derive_skill_pack(&skill);
+    let is_deployed = deployments
+        .iter()
+        .any(|d| d.effectively_enabled && d.status == "ok");
+    let in_any_preset = app_lib::core::packs::compute_skills_in_any_preset(store)?
+        .contains(&skill.id);
+    let dormant = app_lib::core::packs::is_skill_truly_dormant(is_deployed, in_any_preset);
+    let curation_note = match app_lib::core::curation_notes::get_curation_note(
+        app_lib::core::curation_notes::CurationNoteScope::Skill,
+        &skill.id,
+    ) {
+        Ok(Some(rec)) => Some(rec.note),
+        Ok(None) => None,
+        Err(err) => {
+            eprintln!("warning: curation note of {}: {err:#}", skill.id);
+            None
+        }
+    };
+    let evaluation_summary = curation_cli::load_listed_evaluations(store)
+        .ok()
+        .and_then(|mut map| map.remove(&skill.id));
+    let watch = curation_cli::build_watch_summary(&skill.id);
+    let hermes_usage =
+        app_lib::core::usage_signals::collect_hermes_usage_for_skills(store, std::slice::from_ref(&skill))
+            .remove(&skill.id);
+
     Ok(SkillStatusReport {
         skill: summary,
         agents,
+        agents_omitted_count,
         deployments,
         // Upstream baselines belong to git/skillssh skills; checkpoint baselines
         // belong to local/import skills. A leftover upstream baseline on a local
@@ -2896,13 +3265,22 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
         pin: pinning::active_for(&skill.id, &skill.source_type),
         identity_warnings,
         pointer_issues,
+        pack_key: pack.pack_key,
+        pack_label: pack.pack_label,
+        pack_kind: pack.pack_kind.as_str().to_string(),
+        dormant,
+        in_any_preset,
+        curation_note,
+        evaluation_summary,
+        watch,
+        hermes_usage,
     })
 }
 
 // ── local changes against the baseline (sm-69q.3) ──
 
 /// One row of `skills list`: the summary plus where it stands against its
-/// baseline.
+/// baseline and curation workbench metadata (`sm-9ts.2`).
 #[derive(Debug, Serialize)]
 struct ListedSkill {
     #[serde(flatten)]
@@ -2915,6 +3293,151 @@ struct ListedSkill {
     /// clean | changed | baseline_unknown | baseline_suspect | untracked;
     /// null when the library copy could not be read.
     local_state: Option<app_lib::core::baseline::LocalState>,
+    pack_key: String,
+    pack_label: String,
+    pack_kind: String,
+    dormant: bool,
+    in_any_preset: bool,
+    curation_note: Option<String>,
+    evaluation: Option<curation_cli::ListedEvaluationSummary>,
+    watch: Option<curation_cli::ListedWatchSummary>,
+    hermes_usage: Option<app_lib::core::usage_signals::HermesUsageSummary>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_filter_and_sort_listed_skills(
+    store: &SkillStore,
+    listed: Vec<ListedSkill>,
+    all_records: &[app_lib::core::skill_store::SkillRecord],
+    dormant_only: bool,
+    pack_filter: Option<&str>,
+    grade_filter: Option<&str>,
+    watched_only: bool,
+    watched_moved_only: bool,
+    facet_filter: Option<&curation_cli::FacetFilter>,
+    sort: Option<curation_cli::SkillListSortArg>,
+) -> anyhow::Result<Vec<ListedSkill>> {
+    use app_lib::core::packs;
+    use std::collections::HashMap;
+
+    let records_by_id: HashMap<&str, &app_lib::core::skill_store::SkillRecord> =
+        all_records.iter().map(|r| (r.id.as_str(), r)).collect();
+    let projections = list_all_skill_deployment_projections_read_only(store)?;
+    let mut deployments_by_skill: HashMap<String, Vec<app_lib::core::target_registry::SkillDeploymentProjection>> =
+        HashMap::new();
+    for proj in projections {
+        deployments_by_skill
+            .entry(proj.skill_id.clone())
+            .or_default()
+            .push(proj);
+    }
+    let in_any_preset_ids = packs::compute_skills_in_any_preset(store)?;
+    let mut eval_map = curation_cli::load_listed_evaluations(store)?;
+    let skill_notes = curation_cli::load_skill_curation_notes_map();
+    let mut usage_map =
+        app_lib::core::usage_signals::collect_hermes_usage_for_skills(store, all_records);
+
+    let mut out: Vec<ListedSkill> = listed
+        .into_iter()
+        .filter_map(|mut item| {
+            let record = records_by_id.get(item.skill.id.as_str()).copied();
+            let pack = record.map(packs::derive_skill_pack).unwrap_or(packs::PackIdentity {
+                pack_key: "unknown".to_string(),
+                pack_label: "Unknown".to_string(),
+                pack_kind: packs::PackKind::Unknown,
+                host: None,
+                owner_repo: None,
+            });
+            let deps = deployments_by_skill
+                .get(&item.skill.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let is_deployed = packs::is_skill_deployed(deps);
+            let in_any_preset = in_any_preset_ids.contains(&item.skill.id);
+            let dormant = packs::is_skill_truly_dormant(is_deployed, in_any_preset);
+
+            item.pack_key = pack.pack_key;
+            item.pack_label = pack.pack_label;
+            item.pack_kind = pack.pack_kind.as_str().to_string();
+            item.dormant = dormant;
+            item.in_any_preset = in_any_preset;
+            item.curation_note = skill_notes.get(&item.skill.id).cloned();
+            item.evaluation = eval_map.remove(&item.skill.id);
+            item.watch = curation_cli::build_watch_summary(&item.skill.id);
+            item.hermes_usage = usage_map.remove(&item.skill.id);
+
+            if dormant_only && !item.dormant {
+                return None;
+            }
+            if let Some(want_pack) = pack_filter {
+                if item.pack_key != want_pack {
+                    return None;
+                }
+            }
+            if let Some(want_grade) = grade_filter {
+                if !curation_cli::matches_grade_filter(item.evaluation.as_ref(), want_grade) {
+                    return None;
+                }
+            }
+            if watched_only && item.watch.is_none() {
+                return None;
+            }
+            if watched_moved_only && !item.watch.as_ref().is_some_and(|w| w.moved) {
+                return None;
+            }
+            if let Some(ff) = facet_filter {
+                if !ff.matches(&item.skill.tags) {
+                    return None;
+                }
+            }
+            Some(item)
+        })
+        .collect();
+
+    if let Some(sort_mode) = sort {
+        out.sort_by(|a, b| {
+            let tie_break = || {
+                a.skill
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.skill.name.to_ascii_lowercase())
+                    .then_with(|| a.skill.id.cmp(&b.skill.id))
+            };
+            match sort_mode {
+                curation_cli::SkillListSortArg::Name => tie_break(),
+                curation_cli::SkillListSortArg::Updated => {
+                    let a_upd = records_by_id
+                        .get(a.skill.id.as_str())
+                        .map(|r| r.updated_at)
+                        .unwrap_or(0);
+                    let b_upd = records_by_id
+                        .get(b.skill.id.as_str())
+                        .map(|r| r.updated_at)
+                        .unwrap_or(0);
+                    b_upd.cmp(&a_upd).then_with(tie_break)
+                }
+                curation_cli::SkillListSortArg::Grade => {
+                    let a_rank = curation_cli::grade_sort_rank(
+                        a.evaluation.as_ref().and_then(|e| e.grade.as_deref()),
+                    );
+                    let b_rank = curation_cli::grade_sort_rank(
+                        b.evaluation.as_ref().and_then(|e| e.grade.as_deref()),
+                    );
+                    a_rank.cmp(&b_rank).then_with(tie_break)
+                }
+                curation_cli::SkillListSortArg::HermesUsed => {
+                    let a_use = a.hermes_usage.as_ref().map(|u| (u.use_count, u.view_count)).unwrap_or((0, 0));
+                    let b_use = b.hermes_usage.as_ref().map(|u| (u.use_count, u.view_count)).unwrap_or((0, 0));
+                    b_use.cmp(&a_use).then_with(tie_break)
+                }
+                curation_cli::SkillListSortArg::Dormant => {
+                    b.dormant.cmp(&a.dormant).then_with(tie_break)
+                }
+            }
+        });
+    }
+
+    Ok(out)
 }
 
 fn list_with_local_changes(
@@ -2976,6 +3499,15 @@ fn join_local_changes_filtered(
                 local_change_count: found.and_then(|c| c.change_count()),
                 baseline_known: found.is_some_and(|c| c.baseline_known()),
                 local_state: found.map(|c| c.state),
+                pack_key: "unknown".to_string(),
+                pack_label: "Unknown".to_string(),
+                pack_kind: "unknown".to_string(),
+                dormant: false,
+                in_any_preset: false,
+                curation_note: None,
+                evaluation: None,
+                watch: None,
+                hermes_usage: None,
                 skill,
             })
         })
@@ -6205,6 +6737,24 @@ fn run_tag(args: TagArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> 
                 print_json(&store.get_all_tags()?, json);
             }
         }
+        TagCommand::MigrateFacets {
+            drop_profile_tags,
+            dry_run,
+        } => {
+            if dry_run {
+                let plan = app_lib::core::tag_facets::plan_tag_facet_migration(
+                    store,
+                    drop_profile_tags,
+                )?;
+                print_json(&plan, json);
+            } else {
+                let report = app_lib::core::tag_facets::plan_and_apply_tag_facet_migration(
+                    store,
+                    drop_profile_tags,
+                )?;
+                print_json(&report, json);
+            }
+        }
     }
     Ok(())
 }
@@ -8211,8 +8761,24 @@ mod tests {
         assert!(matches!(
             parse(&["watch", "list", "mine", "--check"]),
             SkillsCommand::Watch(WatchArgs {
-                command: WatchCommand::List { reference, check: true }
+                command: WatchCommand::List {
+                    reference: Some(reference),
+                    all: false,
+                    moved: false,
+                    check: true,
+                }
             }) if reference == "mine"
+        ));
+        assert!(matches!(
+            parse(&["watch", "list", "--all", "--moved"]),
+            SkillsCommand::Watch(WatchArgs {
+                command: WatchCommand::List {
+                    reference: None,
+                    all: true,
+                    moved: true,
+                    check: false,
+                }
+            })
         ));
         assert!(matches!(
             parse(&["watch", "remove", "mine", "ab12cd34"]),
