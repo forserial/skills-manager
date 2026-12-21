@@ -2322,6 +2322,9 @@
     "hermesViews": "Hermes: {{count}} views",
     "aside": {
       "tags": "Tags"
+    },
+    "files": {
+      "referencedFileMissing": "Referenced file \"{{path}}\" was not found in this skill directory."
     }
   },
   "presetBindings": {
@@ -2643,6 +2646,8 @@
     "revealFailed": "Failed to open folder.",
     "tooLargeTitle": "File is too large to preview inline",
     "binaryTitle": "Binary file cannot be previewed inline",
+    "unavailableTitle": "Referenced file not found",
+    "unavailableBody": "\"{{path}}\" is not present in this skill directory. Choose an existing file from the list.",
     "sizeLabel": "Size: {{size}}"
   },
   "skillTags": {

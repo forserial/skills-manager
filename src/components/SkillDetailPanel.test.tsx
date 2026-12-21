@@ -76,7 +76,6 @@ vi.mock("../context/AppContext", () => ({
     refreshManagedSkills,
   }),
 }));
-vi.mock("./SkillMarkdown", () => ({ SkillMarkdown: () => null }));
 vi.mock("./SkillEvaluationSection", () => ({
   SkillEvaluationSection: () => <div data-testid="evaluation-section" />,
 }));
@@ -580,5 +579,83 @@ describe("SkillDetailPanel preset provenance and retired agent toggles", () => {
     await flush();
     expect(document.activeElement).toBe(tabs[tabs.length - 1]);
     expect(tabs[tabs.length - 1].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("verifies Local-tab relative link existence before switching to Files and surfaces an inline missing-file notice without opening SKILL.md (CODEX-W10-W3-3)", async () => {
+    const localSkill: ManagedSkill = {
+      ...skill,
+      id: "local-link-verify",
+      name: "local-link-verify",
+    };
+    getSkillDocumentMock.mockResolvedValue({
+      skill_id: "local-link-verify",
+      filename: "SKILL.md",
+      content: "See [Broken Ref](references/missing.md) and [Valid Guide](references/guide.md).",
+      central_path: "/fixture/local-link-verify",
+    });
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_all_target_preset_drifts") return [];
+      if (cmd === "list_target_skill_exclusions") return [];
+      if (cmd === "list_skill_files") {
+        return [
+          { relative_path: "SKILL.md", size: 80, executable: false },
+          { relative_path: "references/guide.md", size: 42, executable: false },
+        ];
+      }
+      if (cmd === "read_skill_file") {
+        return {
+          relative_path: String(args?.relativePath ?? ""),
+          content_kind: "text",
+          text:
+            args?.relativePath === "references/guide.md"
+              ? "# Valid Reference Guide"
+              : "# Unrelated SKILL.md",
+          byte_len: 24,
+        };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(<SkillDetailPanel skill={localSkill} onClose={() => {}} />),
+    );
+    await flush();
+
+    // Opening Local tab MUST NOT eagerly call list_skill_files.
+    expect(invoke.mock.calls.filter(([c]) => c === "list_skill_files")).toHaveLength(0);
+
+    const links = Array.from(document.body.querySelectorAll<HTMLAnchorElement>("a"));
+    const brokenLink = links.find((a) => a.textContent === "Broken Ref")!;
+    const validLink = links.find((a) => a.textContent === "Valid Guide")!;
+    expect(brokenLink).toBeDefined();
+    expect(validLink).toBeDefined();
+
+    // Clicking missing relative link stays on Local, never opens Files/SKILL.md, and shows notice.
+    await act(async () => brokenLink.click());
+    await flush();
+
+    expect(document.body.querySelector('[data-testid="skill-files-browser"]')).toBeNull();
+    const notice = document.body.querySelector('[data-testid="local-missing-link-notice"]');
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain("references/missing.md");
+    expect(invoke.mock.calls.filter(([c]) => c === "read_skill_file")).toHaveLength(0);
+
+    // Once enumerated, the missing link is marked unavailable while the live valid link opens Files.
+    const liveLinks = Array.from(document.body.querySelectorAll<HTMLAnchorElement>("a"));
+    const liveBrokenLink = liveLinks.find((a) => a.textContent === "Broken Ref")!;
+    const liveValidLink = liveLinks.find((a) => a.textContent === "Valid Guide")!;
+    expect(liveBrokenLink.getAttribute("aria-disabled")).toBe("true");
+    expect(liveValidLink.getAttribute("data-skill-relative-path")).toBe("references/guide.md");
+
+    // Clicking valid relative link clears notice, switches to Files, and renders references/guide.md.
+    await act(async () => liveValidLink.click());
+    await flush();
+
+    expect(document.body.querySelector('[data-testid="local-missing-link-notice"]')).toBeNull();
+    expect(document.body.querySelector('[data-testid="skill-files-browser"]')).not.toBeNull();
+    expect(
+      document.body.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("references/guide.md");
+    expect(document.body.textContent).toContain("Valid Reference Guide");
   });
 });

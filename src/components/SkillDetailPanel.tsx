@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -10,11 +11,13 @@ import {
   Globe,
   HardDrive,
   Package,
+  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useOptionalApp } from "../context/AppContext";
 import {
   getHermesUsageSignals,
+  listSkillFiles,
   revealSkillFolder,
   type HermesUsageSummary,
 } from "../lib/curationApi";
@@ -151,6 +154,8 @@ function SkillDetailPanelContent({
   const [isMetadataExpanded, setIsMetadataExpanded] = useState(false);
   const [contentTab, setContentTab] = useState<ContentTabKey>("local");
   const [requestedFile, setRequestedFile] = useState<RequestedSkillFile | null>(null);
+  const [knownFilePaths, setKnownFilePaths] = useState<ReadonlySet<string> | null>(null);
+  const [missingLinkPath, setMissingLinkPath] = useState<string | null>(null);
   const [fetchedUsage, setFetchedUsage] = useState<HermesUsageSummary | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
@@ -159,8 +164,19 @@ function SkillDetailPanelContent({
   const sourceRequestIdRef = useRef(0);
   const diffRequestIdRef = useRef(0);
   const fileJumpSeqRef = useRef(0);
+  const localLinkClickSeqRef = useRef(0);
+  const knownFilePathsRef = useRef<ReadonlySet<string> | null>(null);
+  const fileListPromiseRef = useRef<Promise<ReadonlySet<string>> | null>(null);
+  const mountedRef = useRef(true);
   const sourceRequestedRef = useRef(false);
   const diffRequestedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const skillId = skill.id;
   const supportsSourceDiff =
@@ -295,16 +311,68 @@ function SkillDetailPanelContent({
     }
   };
 
-  const handleLocalRelativeLink = useCallback((resolvedPath: string): boolean => {
-    setRequestedFile({
-      path: resolvedPath,
-      requestId: ++fileJumpSeqRef.current,
-    });
-    setContentTab("files");
-    return true;
-  }, []);
+  // Lazily enumerate skill files on the first Local relative link click so initial
+  // Local open stays free of extra IPC while still verifying link targets before
+  // switching to the Files tab (`CODEX-W10-W3-3`).
+  const ensureKnownFilePaths = useCallback(async (): Promise<ReadonlySet<string>> => {
+    if (knownFilePathsRef.current) {
+      return knownFilePathsRef.current;
+    }
+    if (!fileListPromiseRef.current) {
+      const req = listSkillFiles(skillId)
+        .then((files) => {
+          const pathSet = new Set(files.map((file) => file.relative_path));
+          knownFilePathsRef.current = pathSet;
+          if (mountedRef.current) {
+            setKnownFilePaths(pathSet);
+          }
+          return pathSet;
+        })
+        .catch((err) => {
+          fileListPromiseRef.current = null;
+          throw err;
+        });
+      fileListPromiseRef.current = req;
+    }
+    return fileListPromiseRef.current;
+  }, [skillId]);
+
+  const canResolveLocalRelativeLink = useCallback(
+    (resolvedPath: string): boolean =>
+      knownFilePaths ? knownFilePaths.has(resolvedPath) : true,
+    [knownFilePaths],
+  );
+
+  const handleLocalRelativeLink = useCallback(
+    (resolvedPath: string): boolean => {
+      const clickSeq = ++localLinkClickSeqRef.current;
+      void (async () => {
+        try {
+          const pathSet = await ensureKnownFilePaths();
+          if (!mountedRef.current || localLinkClickSeqRef.current !== clickSeq) return;
+          if (pathSet.has(resolvedPath)) {
+            setMissingLinkPath(null);
+            setRequestedFile({
+              path: resolvedPath,
+              requestId: ++fileJumpSeqRef.current,
+            });
+            setContentTab("files");
+          } else {
+            setMissingLinkPath(resolvedPath);
+          }
+        } catch {
+          if (!mountedRef.current || localLinkClickSeqRef.current !== clickSeq) return;
+          setMissingLinkPath(resolvedPath);
+        }
+      })();
+      return true;
+    },
+    [ensureKnownFilePaths],
+  );
 
   const handleSelectTab = useCallback((nextTab: ContentTabKey) => {
+    localLinkClickSeqRef.current += 1;
+    setMissingLinkPath(null);
     setRequestedFile(null);
     setContentTab(nextTab);
   }, []);
@@ -465,9 +533,7 @@ function SkillDetailPanelContent({
           skillId={skill.id}
           tags={skill.tags}
           allTags={libraryAllTags}
-          onChanged={() => {
-            void app?.refreshManagedSkills();
-          }}
+          onChanged={() => app?.refreshManagedSkills()}
         />
       </div>
 
@@ -647,13 +713,42 @@ function SkillDetailPanelContent({
           text={t("common.loading", { defaultValue: "Loading…" })}
         />
       ) : activeDoc ? (
-        <DetailPaper>
-          <SkillMarkdown
-            content={activeDoc.content}
-            currentFilePath="SKILL.md"
-            onRelativeLinkClick={handleLocalRelativeLink}
-          />
-        </DetailPaper>
+        <>
+          {missingLinkPath && (
+            <div
+              role="alert"
+              data-testid="local-missing-link-notice"
+              className="mb-3 flex items-start justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-700 dark:text-amber-300"
+            >
+              <span className="inline-flex min-w-0 items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="break-words">
+                  {t("skillDetail.files.referencedFileMissing", {
+                    path: missingLinkPath,
+                    defaultValue:
+                      "Referenced file \"{{path}}\" was not found in this skill directory.",
+                  })}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setMissingLinkPath(null)}
+                aria-label={t("common.close")}
+                className="shrink-0 rounded-md p-0.5 text-amber-700 transition-colors hover:bg-amber-500/15 dark:text-amber-300"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          <DetailPaper>
+            <SkillMarkdown
+              content={activeDoc.content}
+              currentFilePath="SKILL.md"
+              canResolveRelativeLink={canResolveLocalRelativeLink}
+              onRelativeLinkClick={handleLocalRelativeLink}
+            />
+          </DetailPaper>
+        </>
       ) : (
         <DetailEmptyPaper
           icon={FileText}

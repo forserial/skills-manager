@@ -75,6 +75,7 @@ export function SkillFilesBrowser({
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [unavailableRequestedPath, setUnavailableRequestedPath] = useState<string | null>(null);
   const [contentReloadNonce, setContentReloadNonce] = useState(0);
 
   const [fileContent, setFileContent] = useState<SkillFileContentDto | null>(null);
@@ -88,12 +89,15 @@ export function SkillFilesBrowser({
   const listReqSeqRef = useRef(0);
   const fileReqSeqRef = useRef(0);
   const selectedPathRef = useRef<string | null>(null);
+  const unavailableRequestedPathRef = useRef<string | null>(null);
+  const hasEnumeratedRef = useRef(false);
   const activeSkillIdRef = useRef(skillId);
   const requestedFileRef = useRef<RequestedSkillFile | null>(requestedFile);
   const appliedRequestIdRef = useRef<number | null>(null);
   const tRef = useRef(t);
 
   selectedPathRef.current = selectedPath;
+  unavailableRequestedPathRef.current = unavailableRequestedPath;
   activeSkillIdRef.current = skillId;
   requestedFileRef.current = requestedFile;
   tRef.current = t;
@@ -110,8 +114,10 @@ export function SkillFilesBrowser({
       setListLoading(true);
       setListError(null);
       if (!preserveSelection) {
+        hasEnumeratedRef.current = false;
         setFiles([]);
         setSelectedPath(null);
+        setUnavailableRequestedPath(null);
         setFileContent(null);
         setFileError(null);
       }
@@ -121,19 +127,46 @@ export function SkillFilesBrowser({
         if (reqId !== listReqSeqRef.current || activeSkillIdRef.current !== reqSkillId) {
           return;
         }
+        hasEnumeratedRef.current = true;
         setFiles(enumerated);
+        const enumeratedPaths = new Set(enumerated.map((file) => file.relative_path));
         const pendingJump = requestedFileRef.current;
-        const jumpPath =
+        const hasUnappliedJump =
           !preserveSelection &&
-          pendingJump &&
-          pendingJump.requestId !== appliedRequestIdRef.current
-            ? pendingJump.path
-            : null;
-        const preferred = preserveSelection ? selectedPathRef.current : jumpPath;
-        const nextSelected = pickDefaultFile(enumerated, preferred);
-        if (jumpPath && nextSelected === jumpPath && pendingJump) {
+          pendingJump !== null &&
+          pendingJump.requestId !== appliedRequestIdRef.current;
+
+        if (hasUnappliedJump && pendingJump) {
           appliedRequestIdRef.current = pendingJump.requestId;
+          if (enumeratedPaths.has(pendingJump.path)) {
+            setUnavailableRequestedPath(null);
+            setSelectedPath(pendingJump.path);
+            setViewMode("preview");
+          } else {
+            // Never silently fall back to SKILL.md when an explicit requestedFile
+            // target does not exist (`CODEX-W10-W3-3`).
+            setSelectedPath(null);
+            setUnavailableRequestedPath(pendingJump.path);
+          }
+          return;
         }
+
+        const priorMissingPath = preserveSelection ? unavailableRequestedPathRef.current : null;
+        if (priorMissingPath && selectedPathRef.current === null) {
+          if (enumeratedPaths.has(priorMissingPath)) {
+            setUnavailableRequestedPath(null);
+            setSelectedPath(priorMissingPath);
+            setContentReloadNonce((n) => n + 1);
+          } else {
+            setSelectedPath(null);
+            setUnavailableRequestedPath(priorMissingPath);
+          }
+          return;
+        }
+
+        const preferred = preserveSelection ? selectedPathRef.current : null;
+        const nextSelected = pickDefaultFile(enumerated, preferred);
+        setUnavailableRequestedPath(null);
         setSelectedPath(nextSelected);
         if (preserveSelection && nextSelected !== null) {
           // Force selected file re-read on explicit Refresh so external edits
@@ -144,8 +177,10 @@ export function SkillFilesBrowser({
         if (reqId !== listReqSeqRef.current || activeSkillIdRef.current !== reqSkillId) {
           return;
         }
+        hasEnumeratedRef.current = false;
         setFiles([]);
         setSelectedPath(null);
+        setUnavailableRequestedPath(null);
         setListError(
           getErrorMessage(
             err,
@@ -171,14 +206,20 @@ export function SkillFilesBrowser({
   }, [skillId, loadFiles]);
 
   // Apply each external requestedFile jump AT MOST ONCE so Refresh never hijacks
-  // subsequent manual file selections (`AGY-W10-W3-3`).
+  // subsequent manual file selections (`AGY-W10-W3-3`), and show an explicit
+  // unavailable state instead of falling back to SKILL.md if missing (`CODEX-W10-W3-3`).
   useEffect(() => {
-    if (!requestedFile) return;
+    if (!requestedFile || !hasEnumeratedRef.current) return;
     if (appliedRequestIdRef.current === requestedFile.requestId) return;
-    if (!filePathSet.has(requestedFile.path)) return;
     appliedRequestIdRef.current = requestedFile.requestId;
-    setSelectedPath(requestedFile.path);
-    setViewMode("preview");
+    if (filePathSet.has(requestedFile.path)) {
+      setUnavailableRequestedPath(null);
+      setSelectedPath(requestedFile.path);
+      setViewMode("preview");
+    } else {
+      setSelectedPath(null);
+      setUnavailableRequestedPath(requestedFile.path);
+    }
   }, [requestedFile, filePathSet]);
 
   // Load selected file content with per-file generation guard against rapid clicks
@@ -257,6 +298,7 @@ export function SkillFilesBrowser({
   const handleRelativeLinkClick = useCallback(
     (resolvedPath: string): boolean => {
       if (!filePathSet.has(resolvedPath)) return false;
+      setUnavailableRequestedPath(null);
       setSelectedPath(resolvedPath);
       setViewMode("preview");
       return true;
@@ -374,10 +416,35 @@ export function SkillFilesBrowser({
           <p className="text-[13px] text-secondary">{listError}</p>
         </div>
       ) : files.length === 0 ? (
-        <DetailEmptyState
-          icon={FileText}
-          text={t("skillFiles.empty", { defaultValue: "No files found in this skill directory." })}
-        />
+        unavailableRequestedPath ? (
+          <div
+            role="alert"
+            data-testid="skill-file-unavailable"
+            className="flex flex-col items-center gap-2 px-4 py-10 text-center"
+          >
+            <AlertTriangle
+              className="h-5 w-5 text-amber-600 dark:text-amber-400"
+              aria-hidden="true"
+            />
+            <p className="text-[13px] font-medium text-primary">
+              {t("skillFiles.unavailableTitle", {
+                defaultValue: "Referenced file not found",
+              })}
+            </p>
+            <p className="max-w-md break-words text-[12px] text-muted">
+              {t("skillFiles.unavailableBody", {
+                path: unavailableRequestedPath,
+                defaultValue:
+                  "\"{{path}}\" is not present in this skill directory. Choose an existing file from the list.",
+              })}
+            </p>
+          </div>
+        ) : (
+          <DetailEmptyState
+            icon={FileText}
+            text={t("skillFiles.empty", { defaultValue: "No files found in this skill directory." })}
+          />
+        )
       ) : (
         <div className="grid min-h-[340px] grid-cols-1 md:grid-cols-[220px_minmax(0,1fr)]">
           {/* File list */}
@@ -394,6 +461,7 @@ export function SkillFilesBrowser({
                     <button
                       type="button"
                       onClick={() => {
+                        setUnavailableRequestedPath(null);
                         setSelectedPath(file.relative_path);
                         setViewMode("preview");
                       }}
@@ -435,6 +503,29 @@ export function SkillFilesBrowser({
                 className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-[12px] text-red-600 dark:text-red-400"
               >
                 {fileError}
+              </div>
+            ) : unavailableRequestedPath ? (
+              <div
+                role="alert"
+                data-testid="skill-file-unavailable"
+                className="flex flex-col items-center gap-2 py-10 text-center"
+              >
+                <AlertTriangle
+                  className="h-5 w-5 text-amber-600 dark:text-amber-400"
+                  aria-hidden="true"
+                />
+                <p className="text-[13px] font-medium text-primary">
+                  {t("skillFiles.unavailableTitle", {
+                    defaultValue: "Referenced file not found",
+                  })}
+                </p>
+                <p className="max-w-md break-words text-[12px] text-muted">
+                  {t("skillFiles.unavailableBody", {
+                    path: unavailableRequestedPath,
+                    defaultValue:
+                      "\"{{path}}\" is not present in this skill directory. Choose an existing file from the list.",
+                  })}
+                </p>
               </div>
             ) : !activeContent ? null : activeContent.content_kind === "text" ? (
               selectedIsMarkdown && viewMode === "preview" ? (

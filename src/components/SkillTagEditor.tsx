@@ -18,8 +18,40 @@ export interface SkillTagEditorProps {
   /** Optional custom persistence callback; defaults to `setSkillTags(skillId, nextTags)`. */
   onSaveTags?: (nextTags: string[]) => Promise<void> | void;
   /** Called after tags persist for the active `skillId`. */
-  onChanged?: (nextTags: string[]) => void;
+  onChanged?: (nextTags: string[]) => Promise<void> | void;
   className?: string;
+}
+
+const EMPTY_TAG_SEQ_MAP: ReadonlyMap<string, number> = new Map();
+
+function computeWorkingTags(
+  baseTags: readonly string[],
+  pendingAdded: ReadonlyMap<string, number>,
+  pendingRemoved: ReadonlyMap<string, number>,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+
+  for (const tag of baseTags) {
+    if (pendingRemoved.has(tag) || seen.has(tag)) continue;
+    seen.add(tag);
+    merged.push(tag);
+  }
+  for (const tag of pendingAdded.keys()) {
+    if (seen.has(tag)) continue;
+    seen.add(tag);
+    merged.push(tag);
+  }
+
+  return merged;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value != null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
 }
 
 const FACET_QUICK_PREFIXES: readonly KnownTagFacet[] = [
@@ -63,25 +95,26 @@ export function SkillTagEditor({
   const [inputValue, setInputValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [acknowledgedTags, setAcknowledgedTags] = useState<string[]>(tags);
+  const [, setDeltaVersion] = useState(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const requestGenRef = useRef(0);
+  const saveSeqRef = useRef(0);
   const activeSkillIdRef = useRef(skillId);
-  const acknowledgedTagsRef = useRef<string[]>(tags);
-  const prevPropsTagsKeyRef = useRef(JSON.stringify(tags));
-  const pendingLocalSyncRef = useRef(false);
+  const propsTagsRef = useRef<string[]>(tags);
+  const pendingAddedRef = useRef<Map<string, number>>(new Map());
+  const pendingRemovedRef = useRef<Map<string, number>>(new Map());
 
-  const propsTagsKey = JSON.stringify(tags);
+  propsTagsRef.current = tags;
 
   useEffect(() => {
     if (activeSkillIdRef.current !== skillId) {
       activeSkillIdRef.current = skillId;
       requestGenRef.current += 1;
-      pendingLocalSyncRef.current = false;
-      acknowledgedTagsRef.current = tags;
-      prevPropsTagsKeyRef.current = propsTagsKey;
-      setAcknowledgedTags(tags);
+      saveSeqRef.current += 1;
+      pendingAddedRef.current.clear();
+      pendingRemovedRef.current.clear();
+      setDeltaVersion((v) => v + 1);
       setEditing(false);
       setInputValue("");
       setBusy(false);
@@ -89,22 +122,35 @@ export function SkillTagEditor({
       return;
     }
 
-    // Reconcile incoming `props.tags` only when the parent actually delivered
-    // a new snapshot (or once it catches up to our latest acknowledged local
-    // edit), so sequential edits before parent refresh finishes build on the
-    // latest acknowledged tag list (`CODEX-W10-W3-1`).
-    if (propsTagsKey !== prevPropsTagsKeyRef.current) {
-      prevPropsTagsKeyRef.current = propsTagsKey;
-      const ackKey = JSON.stringify(acknowledgedTagsRef.current);
-      if (!pendingLocalSyncRef.current || propsTagsKey === ackKey) {
-        pendingLocalSyncRef.current = false;
-        acknowledgedTagsRef.current = tags;
-        setAcknowledgedTags(tags);
+    // Reconcile pending local deltas against incoming `props.tags` using
+    // order-independent set membership so sorted server readbacks and
+    // concurrent external tag additions are always preserved (`CODEX-W10-W3-1`).
+    const propsTagSet = new Set(tags);
+    let pruned = false;
+
+    for (const tag of Array.from(pendingAddedRef.current.keys())) {
+      if (propsTagSet.has(tag)) {
+        pendingAddedRef.current.delete(tag);
+        pruned = true;
       }
     }
-  }, [skillId, tags, propsTagsKey]);
+    for (const tag of Array.from(pendingRemovedRef.current.keys())) {
+      if (!propsTagSet.has(tag)) {
+        pendingRemovedRef.current.delete(tag);
+        pruned = true;
+      }
+    }
 
-  const displayedTags = acknowledgedTags;
+    if (pruned) {
+      setDeltaVersion((v) => v + 1);
+    }
+  }, [skillId, tags]);
+
+  const effectiveAdded =
+    activeSkillIdRef.current === skillId ? pendingAddedRef.current : EMPTY_TAG_SEQ_MAP;
+  const effectiveRemoved =
+    activeSkillIdRef.current === skillId ? pendingRemovedRef.current : EMPTY_TAG_SEQ_MAP;
+  const displayedTags = computeWorkingTags(tags, effectiveAdded, effectiveRemoved);
 
   const suggestions = useMemo(() => {
     const existing = new Set(displayedTags);
@@ -122,7 +168,10 @@ export function SkillTagEditor({
     return filtered;
   }, [allTags, displayedTags, inputValue]);
 
-  const persistTags = async (nextTags: string[]) => {
+  const persistTags = async (
+    nextTags: string[],
+    delta: { kind: "add" | "remove"; tag: string },
+  ) => {
     const reqSkillId = skillId;
     const gen = ++requestGenRef.current;
 
@@ -137,11 +186,43 @@ export function SkillTagEditor({
       if (requestGenRef.current !== gen || activeSkillIdRef.current !== reqSkillId) {
         return;
       }
-      acknowledgedTagsRef.current = nextTags;
-      pendingLocalSyncRef.current = JSON.stringify(nextTags) !== prevPropsTagsKeyRef.current;
-      setAcknowledgedTags(nextTags);
+
+      const saveSeq = ++saveSeqRef.current;
+      if (delta.kind === "add") {
+        pendingAddedRef.current.set(delta.tag, saveSeq);
+        pendingRemovedRef.current.delete(delta.tag);
+      } else {
+        pendingRemovedRef.current.set(delta.tag, saveSeq);
+        pendingAddedRef.current.delete(delta.tag);
+      }
+      setDeltaVersion((v) => v + 1);
       setInputValue("");
-      onChanged?.(nextTags);
+
+      const changedResult = onChanged?.(nextTags);
+      if (isPromiseLike(changedResult)) {
+        void Promise.resolve(changedResult).then(
+          () => {
+            if (activeSkillIdRef.current !== reqSkillId) return;
+            let pruned = false;
+            for (const [tag, entrySeq] of Array.from(pendingAddedRef.current.entries())) {
+              if (entrySeq <= saveSeq) {
+                pendingAddedRef.current.delete(tag);
+                pruned = true;
+              }
+            }
+            for (const [tag, entrySeq] of Array.from(pendingRemovedRef.current.entries())) {
+              if (entrySeq <= saveSeq) {
+                pendingRemovedRef.current.delete(tag);
+                pruned = true;
+              }
+            }
+            if (pruned) {
+              setDeltaVersion((v) => v + 1);
+            }
+          },
+          () => {},
+        );
+      }
     } catch (err) {
       if (requestGenRef.current !== gen || activeSkillIdRef.current !== reqSkillId) {
         return;
@@ -175,19 +256,30 @@ export function SkillTagEditor({
       );
       return;
     }
-    const baseTags = acknowledgedTagsRef.current;
+    const baseTags = computeWorkingTags(
+      propsTagsRef.current,
+      pendingAddedRef.current,
+      pendingRemovedRef.current,
+    );
     if (baseTags.includes(raw)) {
       setInputValue("");
       setError(null);
       return;
     }
-    await persistTags([...baseTags, raw]);
+    await persistTags([...baseTags, raw], { kind: "add", tag: raw });
   };
 
   const handleRemoveTag = async (tagToRemove: string) => {
     if (disabled || busy) return;
-    const baseTags = acknowledgedTagsRef.current;
-    await persistTags(baseTags.filter((tag) => tag !== tagToRemove));
+    const baseTags = computeWorkingTags(
+      propsTagsRef.current,
+      pendingAddedRef.current,
+      pendingRemovedRef.current,
+    );
+    await persistTags(
+      baseTags.filter((tag) => tag !== tagToRemove),
+      { kind: "remove", tag: tagToRemove },
+    );
   };
 
   const applyPrefixChip = (facet: KnownTagFacet) => {

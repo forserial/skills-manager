@@ -2316,6 +2316,9 @@
     "hermesViews": "Hermes：查看 {{count}} 次",
     "aside": {
       "tags": "标签"
+    },
+    "files": {
+      "referencedFileMissing": "此技能目录中未找到引用的文件“{{path}}”。"
     }
   },
   "presetBindings": {
@@ -2637,6 +2640,8 @@
     "revealFailed": "打开文件夹失败。",
     "tooLargeTitle": "文件过大，无法内联预览",
     "binaryTitle": "二进制文件无法内联预览",
+    "unavailableTitle": "未找到引用的文件",
+    "unavailableBody": "此技能目录中不存在“{{path}}”。请从左侧列表选择已有文件。",
     "sizeLabel": "大小：{{size}}"
   },
   "skillTags": {

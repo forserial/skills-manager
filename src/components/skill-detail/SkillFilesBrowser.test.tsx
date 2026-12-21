@@ -369,4 +369,53 @@ describe("SkillFilesBrowser", () => {
       container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
     ).toBe("references/guide.md");
   });
+
+  it("renders an explicit unavailable state when requestedFile is absent instead of falling back to SKILL.md (CODEX-W10-W3-3)", async () => {
+    const files: SkillFileDto[] = [
+      { relative_path: "SKILL.md", size: 40, executable: false },
+      { relative_path: "references/guide.md", size: 40, executable: false },
+    ];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "list_skill_files") return files;
+      if (cmd === "read_skill_file") {
+        return {
+          relative_path: String(args?.relativePath ?? ""),
+          content_kind: "text",
+          text: `# Loaded ${String(args?.relativePath ?? "")}`,
+          byte_len: 20,
+        };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillFilesBrowser
+          skillId="s-missing-jump"
+          requestedFile={{ path: "docs/missing.md", requestId: 1 }}
+        />,
+      ),
+    );
+    await flush();
+
+    // Must render explicit unavailable notice for docs/missing.md and NEVER read SKILL.md.
+    const unavailable = container.querySelector('[data-testid="skill-file-unavailable"]');
+    expect(unavailable).not.toBeNull();
+    expect(unavailable?.textContent).toContain("docs/missing.md");
+    expect(container.querySelector('[data-testid="skill-files-active-path"]')).toBeNull();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "read_skill_file")).toHaveLength(0);
+
+    // Selecting an existing file from the tree clears unavailable state and loads that file.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-file-item-SKILL.md"]')!
+        .click();
+    });
+    await flush();
+    expect(container.querySelector('[data-testid="skill-file-unavailable"]')).toBeNull();
+    expect(
+      container.querySelector('[data-testid="skill-files-active-path"]')?.textContent,
+    ).toBe("SKILL.md");
+    expect(container.textContent).toContain("Loaded SKILL.md");
+  });
 });

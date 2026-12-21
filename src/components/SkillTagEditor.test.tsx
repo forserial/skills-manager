@@ -196,4 +196,101 @@ describe("SkillTagEditor", () => {
     await act(async () => resolveSave());
     expect(onChanged).not.toHaveBeenCalled();
   });
+
+  it("reconciles sorted server readbacks and preserves concurrent external additions across local saves (CODEX-W10-W3-1)", async () => {
+    setSkillTagsMock.mockResolvedValue(undefined);
+    const onChanged = vi.fn();
+
+    // Step 1: start with ["z"]
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s-order" tags={["z"]} allTags={[]} onChanged={onChanged} />,
+      ),
+    );
+
+    // Step 2: locally add "a" (out-of-order relative to SQL sorted order)
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const input = container.querySelector("input")!;
+    const addConfirm = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input, "a"));
+    await act(async () => addConfirm.click());
+    expect(setSkillTagsMock).toHaveBeenNthCalledWith(1, "s-order", ["z", "a"]);
+
+    // Step 3: server readback returns sorted ["a", "z"] -> must clear pending delta
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s-order" tags={["a", "z"]} allTags={[]} onChanged={onChanged} />,
+      ),
+    );
+
+    // Step 4: external tag "b" is added and parent refreshes with ["a", "b", "z"]
+    await act(async () =>
+      root.render(
+        <SkillTagEditor
+          skillId="s-order"
+          tags={["a", "b", "z"]}
+          allTags={[]}
+          onChanged={onChanged}
+        />,
+      ),
+    );
+    expect(container.querySelector('[data-testid="skill-tag-chip-b"]')).not.toBeNull();
+
+    // Step 5: locally add "c" -> must submit all four tags without dropping "b"
+    const input2 = container.querySelector("input")!;
+    const addConfirm2 = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input2, "c"));
+    await act(async () => addConfirm2.click());
+    const submitted = setSkillTagsMock.mock.calls[1][1] as string[];
+    expect(setSkillTagsMock.mock.calls[1][0]).toBe("s-order");
+    expect([...submitted].sort()).toEqual(["a", "b", "c", "z"]);
+  });
+
+  it("clears pending local deltas once an async onChanged refresh settles even if a tag was externally reverted (CODEX-W10-W3-1)", async () => {
+    setSkillTagsMock.mockResolvedValue(undefined);
+    let resolveRefresh!: () => void;
+    const onChanged = vi.fn(
+      () =>
+        new Promise<void>((res) => {
+          resolveRefresh = res;
+        }),
+    );
+
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s-revert" tags={["z"]} allTags={[]} onChanged={onChanged} />,
+      ),
+    );
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const input = container.querySelector("input")!;
+    const addConfirm = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => setInputValue(input, "temp-tag"));
+    await act(async () => addConfirm.click());
+
+    // Optimistic chip visible while parent refresh is still pending.
+    expect(container.querySelector('[data-testid="skill-tag-chip-temp-tag"]')).not.toBeNull();
+
+    // Parent refresh settles with server state still ["z"] (external revert): pending delta clears.
+    await act(async () => {
+      resolveRefresh();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[data-testid="skill-tag-chip-temp-tag"]')).toBeNull();
+    expect(container.querySelector('[data-testid="skill-tag-chip-z"]')).not.toBeNull();
+  });
 });
