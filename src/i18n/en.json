@@ -637,6 +637,7 @@
     },
     "updateActions": {
       "check": "Check",
+      "retryCheck": "Retry",
       "checkAll": "Check All",
       "checkedAll": "Checked all skill updates",
       "update": "Update",
@@ -705,6 +706,28 @@
     "batchSourceGone": "{{count}} skills removed upstream; local copies kept",
     "batchSourceUnreachable": "{{count}} skills could not reach their source repository",
     "batchUpdateFailed": "{{count}} skills failed to refresh",
+    "batchUpdateFailedDetail": "{{count}} skill(s) failed to refresh: {{details}}",
+    "skillUpdateFailed": "Failed to update {{name}}: {{reason}}",
+    "hermesUsageBadge": "Hermes · {{count}}",
+    "hermesUsageTooltip": "Hermes: {{uses}} uses · {{views}} views across {{profiles}} profile(s)",
+    "curationFilters": {
+      "gradeLabel": "Filter by evaluation grade",
+      "allGrades": "All Grades",
+      "ungraded": "Ungraded",
+      "stale": "Stale",
+      "watchLabel": "Filter by watched upstream",
+      "watchAll": "All Watches",
+      "watched": "Watched",
+      "upstreamMoved": "Upstream Moved"
+    },
+    "sort": {
+      "label": "Sort skills",
+      "name": "Name",
+      "updated": "Updated",
+      "grade": "Grade",
+      "hermesUsed": "Hermes Most Used",
+      "dormantFirst": "Dormant First"
+    },
     "deleteSelected": "Delete {{count}}",
     "batchDeleteConfirm": "Delete {{count}} selected skills permanently? This removes their central library files, preset links, and synced agent targets.",
     "batchDeleted": "{{count}} skills deleted",
@@ -1784,8 +1807,10 @@
     "sectionTitle": "Deployments",
     "activeCount": "{{count}} active",
     "dormantBadge": "Dormant",
+    "inPresetBadge": "In Preset",
     "filters": {
       "deployed": "Deployed",
+      "undeployedInPreset": "In Preset",
       "dormant": "Dormant"
     },
     "scope": {
@@ -2528,6 +2553,50 @@
       "unfaceted": "Unfaceted"
     },
     "untagged": "Untagged",
-    "migrateButton": "Organize tags…"
+    "clearSelection": "Clear tags",
+    "migrateButton": "Organize tags…",
+    "migration": {
+      "title": "Organize Tags into Facets",
+      "subtitle": "Preview proposed renames and cleanup before modifying any skill tags.",
+      "dropProfileLabel": "Also drop legacy profile tags (now represented by presets/targets)",
+      "loadingPreview": "Computing tag organization preview…",
+      "previewFailed": "Could not preview tag organization.",
+      "refreshPreview": "Refresh preview",
+      "summaryStats": "Inspected {{tags}} tag(s) · {{skills}} skill(s) affected",
+      "keptCount": "{{count}} already faceted",
+      "noChanges": "All tags are already organized — nothing to change.",
+      "renamesHeading": "Proposed renames ({{count}})",
+      "redundantDropsHeading": "Redundant source tags to remove ({{count}})",
+      "profileDropsHeading": "Legacy profile tags to remove ({{count}})",
+      "affectedSkillsCount": "{{count}} skill(s)",
+      "applyButton": "Apply ({{count}})",
+      "applying": "Applying…",
+      "applyFailed": "Failed to apply tag organization plan.",
+      "appliedToast": "Applied {{applied}} tag change(s) ({{renamed}} renamed, {{deleted}} deleted, {{skipped}} skipped)."
+    }
+  },
+  "packs": {
+    "kind": {
+      "repo": "Repo",
+      "site": "Site",
+      "localImport": "Import",
+      "localFolder": "Local",
+      "unknown": "Unclassified"
+    },
+    "counts": {
+      "deployed": "{{count}} deployed",
+      "inPreset": "{{count}} in preset",
+      "dormant": "{{count}} dormant",
+      "total": "{{count}} total",
+      "hermesUses": "Hermes: {{count}} uses",
+      "hermesUsedSkills": "Hermes: {{count}} used",
+      "errors": "{{count}} errors",
+      "watchedMoved": "{{count}} upstream moved"
+    },
+    "actions": {
+      "selectPack": "Select Pack",
+      "selectDormant": "Select Dormant",
+      "deployPack": "Deploy Pack…"
+    }
   }
 }

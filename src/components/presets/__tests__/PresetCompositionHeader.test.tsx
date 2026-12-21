@@ -3,6 +3,7 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Preset } from "../../../lib/tauri";
 import type { PresetCompositionDetailDto } from "../../../lib/presetBindingsApi";
+import { dispatchCurationNotesChanged } from "../../../lib/curationApi";
 import { cleanup, mount } from "../../../test-utils/mount";
 import {
   PresetCompositionHeader,
@@ -321,5 +322,114 @@ describe("PresetCompositionHeader", () => {
     expect(
       node.querySelector('[data-testid="composition-filter-inherited"]')?.textContent,
     ).toContain("Inherited (2)");
+  });
+
+  it("loads and edits preset curation notes and prevents stale preset-switch responses from leaking across presets", async () => {
+    let resolveFirstNotes!: (records: unknown[]) => void;
+    let notesCall = 0;
+
+    mocks.invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_preset_composition") return Promise.resolve(detail);
+      if (cmd === "get_curation_notes") {
+        notesCall += 1;
+        if (notesCall === 1) {
+          return new Promise((resolve) => {
+            resolveFirstNotes = resolve;
+          });
+        }
+        return Promise.resolve([
+          {
+            schema_version: 1,
+            scope: "preset",
+            target_key: "core",
+            note: "Core preset note",
+            updated_at: 20,
+          },
+        ]);
+      }
+      if (cmd === "set_curation_note") {
+        return Promise.resolve({
+          schema_version: 1,
+          scope: "preset",
+          target_key: args?.targetKey,
+          note: args?.note,
+          updated_at: 30,
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const node = mount(
+      <PresetCompositionHeader
+        preset={presets[1]}
+        presets={presets}
+        membershipFilter="all"
+        presetScopeActive={false}
+        onSelectMembershipFilter={vi.fn()}
+        onCompositionLoaded={vi.fn()}
+        onSelectPreset={vi.fn()}
+        onOpenExtractCore={vi.fn()}
+        onCompositionMutated={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    // Switch to preset "core" before "cipher"'s slow note fetch resolves.
+    mount(
+      <PresetCompositionHeader
+        preset={presets[2]}
+        presets={presets}
+        membershipFilter="all"
+        presetScopeActive={false}
+        onSelectMembershipFilter={vi.fn()}
+        onCompositionLoaded={vi.fn()}
+        onSelectPreset={vi.fn()}
+        onOpenExtractCore={vi.fn()}
+        onCompositionMutated={vi.fn()}
+      />,
+    );
+    await act(async () => {});
+
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).toContain("Core preset note");
+
+    // Stale response from preset "cipher" resolves late -> MUST NOT overwrite "core"'s note.
+    await act(async () => {
+      resolveFirstNotes([
+        {
+          schema_version: 1,
+          scope: "preset",
+          target_key: "core",
+          note: "STALE OVERWRITE",
+          updated_at: 1,
+        },
+        {
+          schema_version: 1,
+          scope: "preset",
+          target_key: "cipher",
+          note: "Cipher note",
+          updated_at: 2,
+        },
+      ]);
+    });
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).toContain("Core preset note");
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).not.toContain("STALE OVERWRITE");
+
+    // External preset note change updates the displayed note immediately.
+    await act(async () => {
+      dispatchCurationNotesChanged({
+        scope: "preset",
+        targetKey: "core",
+        note: "Updated core note",
+      });
+    });
+    expect(
+      node.querySelector('[data-testid="preset-curation-note-row"]')?.textContent,
+    ).toContain("Updated core note");
   });
 });

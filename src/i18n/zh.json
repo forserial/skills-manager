@@ -637,6 +637,7 @@
     },
     "updateActions": {
       "check": "检查",
+      "retryCheck": "重试",
       "checkAll": "检查全部",
       "checkedAll": "已检查全部 Skill 更新",
       "update": "更新",
@@ -705,6 +706,28 @@
     "batchSourceGone": "{{count}} 个 Skill 上游已删除，已保留本地副本",
     "batchSourceUnreachable": "{{count}} 个 Skill 无法访问来源仓库",
     "batchUpdateFailed": "{{count}} 个 Skill 更新失败",
+    "batchUpdateFailedDetail": "{{count}} 个 Skill 更新失败：{{details}}",
+    "skillUpdateFailed": "更新 {{name}} 失败：{{reason}}",
+    "hermesUsageBadge": "Hermes · {{count}}",
+    "hermesUsageTooltip": "Hermes：使用 {{uses}} 次 · 查看 {{views}} 次（跨 {{profiles}} 个配置）",
+    "curationFilters": {
+      "gradeLabel": "按评估等级筛选",
+      "allGrades": "全部等级",
+      "ungraded": "未评级",
+      "stale": "已过期",
+      "watchLabel": "按关注上游筛选",
+      "watchAll": "全部关注",
+      "watched": "已关注",
+      "upstreamMoved": "上游有更新"
+    },
+    "sort": {
+      "label": "排序方式",
+      "name": "按名称",
+      "updated": "按更新时间",
+      "grade": "按评估等级",
+      "hermesUsed": "按 Hermes 使用次数",
+      "dormantFirst": "闲置优先"
+    },
     "deleteSelected": "删除 {{count}} 个",
     "batchDeleteConfirm": "确定彻底删除选中的 {{count}} 个 Skill 吗？中央仓库文件、Preset 关联和已同步到各 Agent 的目标都会被移除。",
     "batchDeleted": "已删除 {{count}} 个 Skill",
@@ -1778,8 +1801,10 @@
     "sectionTitle": "部署位置",
     "activeCount": "{{count}} 个已生效",
     "dormantBadge": "未部署",
+    "inPresetBadge": "预设中",
     "filters": {
       "deployed": "已部署",
+      "undeployedInPreset": "预设中",
       "dormant": "未部署"
     },
     "scope": {
@@ -2522,6 +2547,50 @@
       "unfaceted": "未分类"
     },
     "untagged": "无标签",
-    "migrateButton": "整理标签…"
+    "clearSelection": "清除标签",
+    "migrateButton": "整理标签…",
+    "migration": {
+      "title": "整理分面标签",
+      "subtitle": "在修改任何技能标签前，先预览建议的重命名与清理方案。",
+      "dropProfileLabel": "同时移除旧版配置标签（现已由预设与目标表示）",
+      "loadingPreview": "正在计算标签整理预览…",
+      "previewFailed": "无法预览标签整理方案。",
+      "refreshPreview": "刷新预览",
+      "summaryStats": "已检查 {{tags}} 个标签 · 影响 {{skills}} 个技能",
+      "keptCount": "{{count}} 个已分类",
+      "noChanges": "所有标签均已规范分类，无需修改。",
+      "renamesHeading": "建议重命名（{{count}}）",
+      "redundantDropsHeading": "将移除的冗余来源标签（{{count}}）",
+      "profileDropsHeading": "将移除的旧版配置标签（{{count}}）",
+      "affectedSkillsCount": "{{count}} 个技能",
+      "applyButton": "应用（{{count}}）",
+      "applying": "正在应用…",
+      "applyFailed": "应用标签整理方案失败。",
+      "appliedToast": "已应用 {{applied}} 项标签变更（重命名 {{renamed}} 个，删除 {{deleted}} 个，跳过 {{skipped}} 个）。"
+    }
+  },
+  "packs": {
+    "kind": {
+      "repo": "仓库",
+      "site": "网站",
+      "localImport": "导入",
+      "localFolder": "本地",
+      "unknown": "未分类"
+    },
+    "counts": {
+      "deployed": "{{count}} 个已部署",
+      "inPreset": "{{count}} 个在预设中",
+      "dormant": "{{count}} 个闲置",
+      "total": "共 {{count}} 个",
+      "hermesUses": "Hermes：使用 {{count}} 次",
+      "hermesUsedSkills": "Hermes：{{count}} 个已使用",
+      "errors": "{{count}} 个错误",
+      "watchedMoved": "{{count}} 个上游有更新"
+    },
+    "actions": {
+      "selectPack": "选中整包",
+      "selectDormant": "仅选闲置",
+      "deployPack": "部署整包…"
+    }
   }
 }
