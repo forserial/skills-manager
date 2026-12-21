@@ -214,21 +214,39 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
         }
     }
 
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (default_port, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (Some("443"), rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (Some("80"), rest)
+    } else {
+        return None;
+    };
     let authority = rest.split('/').next()?;
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = host_port.split_once(':').map_or(host_port, |(h, _)| h);
-    if !is_valid_host_token(host) {
+    let (host_raw, port_opt) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if !is_valid_host_token(host_raw) {
         return None;
     }
-    let host = host.to_ascii_lowercase();
+    let normalized_host = host_raw.to_ascii_lowercase();
+    let host_with_port = match port_opt {
+        Some(port) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            if default_port == Some(port) {
+                normalized_host
+            } else {
+                format!("{normalized_host}:{port}")
+            }
+        }
+        Some(_) => return None,
+        None => normalized_host,
+    };
     Some(PackIdentity {
-        pack_key: format!("site:{host}"),
-        pack_label: host.clone(),
+        pack_key: format!("site:{host_with_port}"),
+        pack_label: host_with_port.clone(),
         pack_kind: PackKind::Site,
-        host: Some(host),
+        host: Some(host_with_port),
         owner_repo: None,
     })
 }
@@ -273,9 +291,6 @@ pub fn derive_skill_pack(skill: &SkillRecord) -> PackIdentity {
     match skill.source_type.as_str() {
         "git" => {
             if let Some(id) = parse_git_ref(resolved).or_else(|| parse_git_ref(raw_ref)) {
-                return id;
-            }
-            if let Some(id) = parse_site_ref(resolved).or_else(|| parse_site_ref(raw_ref)) {
                 return id;
             }
         }
@@ -326,12 +341,7 @@ pub fn derive_skill_pack(skill: &SkillRecord) -> PackIdentity {
                 owner_repo: None,
             };
         }
-        _ => {
-            // Non-git HTTP(S) fallback when source_type is unrecognized.
-            if let Some(id) = parse_site_ref(raw_ref).or_else(|| parse_site_ref(resolved)) {
-                return id;
-            }
-        }
+        _ => {}
     }
 
     PackIdentity {
@@ -541,10 +551,10 @@ pub fn summarize_packs_from_inputs(
         if dormant {
             entry.dormant_count += 1;
         }
-        if skill.update_status == "error"
-            || skill.update_status == "source_gone"
-            || skill.update_status == "source_unreachable"
-        {
+        if matches!(
+            skill.update_status.as_str(),
+            "error" | "source_gone" | "source_unreachable" | "source_missing"
+        ) {
             entry.error_count += 1;
         }
         if evaluated_skill_ids.contains(&skill.id) {
@@ -597,8 +607,7 @@ pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
 
     let skills_in_any_preset = compute_skills_in_any_preset(store)?;
     let evaluated_skill_ids: HashSet<String> = store
-        .latest_evaluation_summaries()
-        .unwrap_or_default()
+        .latest_evaluation_summaries()?
         .into_iter()
         .map(|s| s.skill_id)
         .collect();
@@ -613,7 +622,7 @@ pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
             .filter(|(_, summary)| summary.use_count > 0)
             .map(|(skill_id, _)| skill_id)
             .collect();
-    let pack_notes = curation_notes::curation_notes_map(CurationNoteScope::Pack).unwrap_or_default();
+    let pack_notes = curation_notes::curation_notes_map(CurationNoteScope::Pack)?;
 
     Ok(summarize_packs_from_inputs(
         &skills,
@@ -854,5 +863,115 @@ mod tests {
         assert_eq!(p.in_preset_count, 1);
         assert_eq!(p.dormant_count, 1);
         assert_eq!(p.curation_note.as_deref(), Some("Pack audit note"));
+    }
+
+    #[test]
+    fn site_port_equivalence_unknown_source_type_and_source_missing_error_count() {
+        // Shared equivalence table matching `src/lib/skillSource.ts` URL.host rules.
+        let cases: &[(&str, &str, &str, PackKind)] = &[
+            (
+                "well-known",
+                "http://example.com:80/skill",
+                "site:example.com",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://example.com:443/skill",
+                "site:example.com",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://example.com:8443/skill",
+                "site:example.com:8443",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "http://registry.local:9000/skill",
+                "site:registry.local:9000",
+                PackKind::Site,
+            ),
+            (
+                "git",
+                "https://github.com/",
+                "unknown",
+                PackKind::Unknown,
+            ),
+            (
+                "custom-unrecognized",
+                "https://example.com/some/skill",
+                "unknown",
+                PackKind::Unknown,
+            ),
+            (
+                "git",
+                "https://github.com/owner/repo/blob/main/skills/foo/SKILL.md",
+                "repo:github.com/owner/repo",
+                PackKind::Repo,
+            ),
+        ];
+        for (source_type, source_ref, expected_key, expected_kind) in cases {
+            let rec = skill("s", source_type, Some(source_ref), None);
+            let pack = derive_skill_pack(&rec);
+            assert_eq!(pack.pack_key, *expected_key, "{source_type} {source_ref}");
+            assert_eq!(pack.pack_kind, *expected_kind, "{source_type} {source_ref}");
+        }
+
+        // `source_missing` is counted in `PackSummaryDto.error_count`.
+        let mut missing_skill = skill("m1", "local", Some("/tmp/gone"), None);
+        missing_skill.update_status = "source_missing".to_string();
+        let summaries = summarize_packs_from_inputs(
+            &[missing_skill],
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(summaries[0].error_count, 1);
+    }
+
+    #[test]
+    fn summarize_packs_propagates_evaluation_and_curation_note_errors() {
+        let repo = test_repo();
+        let mut s = skill("s1", "git", Some("https://github.com/acme/repo.git"), None);
+        s.central_path = central_repo::skills_dir()
+            .join("s1")
+            .to_string_lossy()
+            .to_string();
+        repo.store.insert_skill(&s).unwrap();
+
+        // 1. Linked `.skills-manager` root causes curation-note error -> propagated as Err.
+        let outside = repo._tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let meta_dir = crate::core::sync_metadata::metadata_dir();
+        if meta_dir.exists() {
+            std::fs::remove_dir_all(&meta_dir).unwrap();
+        }
+        #[cfg(windows)]
+        junction::create(&outside, &meta_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &meta_dir).unwrap();
+        assert!(summarize_packs(&repo.store).is_err());
+
+        // Restore real metadata dir, then break `skill_evaluations` table -> propagated as Err.
+        #[cfg(windows)]
+        junction::delete(&meta_dir).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&meta_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+
+        repo.store
+            .in_write_transaction(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE skill_evaluations;
+                     CREATE TABLE skill_evaluations (broken INTEGER);",
+                )
+            })
+            .unwrap();
+        assert!(summarize_packs(&repo.store).is_err());
     }
 }

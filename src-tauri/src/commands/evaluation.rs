@@ -610,7 +610,7 @@ mod tests {
         assert!(why.contains("agent_binary_claude_code"), "{why}");
         assert!(why.contains(&missing.display().to_string()), "{why}");
         let codex = &runners[1];
-        assert!(codex.experimental);
+        assert!(!codex.experimental);
         assert_eq!(
             codex.binary.as_deref(),
             Some(real.display().to_string().as_str())

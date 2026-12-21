@@ -8,9 +8,21 @@
 //! - `--ignore-user-config --disable apps` disables user MCP servers, plugins,
 //!   and hooks from `$CODEX_HOME/config.toml` (live probe proved `-c mcp_servers={}`
 //!   merges rather than clearing existing user MCP entries in `0.178.0`).
-//!   On Windows, if `$CODEX_HOME/config.toml` configures `[windows] sandbox = "elevated"`
-//!   or `"unelevated"`, `build_command` forwards only that single sandbox mode so
-//!   Windows sandboxed reads work cleanly without loading any other user config.
+//! - **Provider & model contract (`CODEX-W10-W1-9`):**
+//!   - Because `--ignore-user-config` drops `[model_providers.<id>]` tables from
+//!     `$CODEX_HOME/config.toml`, `build_command` inspects `$CODEX_HOME/config.toml`
+//!     before launching: if a non-default `model_provider` (anything other than
+//!     `"openai"`) is configured, the adapter fails closed with an actionable
+//!     error rather than silently switching providers.
+//!   - When `model_provider` is unset or `"openai"`, an explicit `request.model`
+//!     wins; otherwise any safe top-level `model` from `$CODEX_HOME/config.toml`
+//!     is forwarded via `-m` so the operator's configured OpenAI model is kept
+//!     despite `--ignore-user-config` (or Codex's built-in OpenAI default runs).
+//!   - On Windows, if `$CODEX_HOME/config.toml` configures `[windows] sandbox`
+//!     (or top-level `windows.sandbox`) as `"elevated"` or `"unelevated"`,
+//!     `build_command` forwards only that single sandbox mode so read-only
+//!     commands work inside the Windows sandbox without loading any other user
+//!     config.
 //! - Unauthenticated runs on `0.178.0` exit non-zero with empty stdout and emit
 //!   `Error: Not logged in. Run \`codex login\` or set CODEX_API_KEY.` on stderr;
 //!   `classify_stderr_failure` maps that to `FailureKind::Auth`.
@@ -77,23 +89,20 @@ impl AgentAdapter for CodexAdapter {
         // is also the run directory, so a relative path would point inside
         // itself. Pass it absolute.
         let cwd = absolute(&request.cwd);
-        let schema_path = write_schema_file(&cwd, &request.output_schema)?;
+        #[cfg(windows)]
+        let user_config = read_codex_user_config();
+        #[cfg(not(windows))]
+        let user_config = {
+            let mut cfg = read_codex_user_config();
+            cfg.windows_sandbox = None;
+            cfg
+        };
+        // Fail closed on custom `model_provider` before touching disk or launching.
+        let schema_path = cwd.join(SCHEMA_FILE_NAME);
+        let args = build_args_with_codex_config(request, &cwd, &schema_path, &user_config)?;
+        write_schema_file(&cwd, &request.output_schema)?;
         if request.budget_usd.is_some() {
             log::info!("Codex has no spend cap; the run's budget is not enforced");
-        }
-        let mut args = build_args(request, &cwd, &schema_path);
-        // On Windows, `--ignore-user-config` also drops `[windows] sandbox`.
-        // Forward ONLY that single sandbox mode if configured in the user's
-        // Codex config so read-only commands succeed inside the Windows
-        // sandbox while keeping all user MCP servers, plugins, and hooks off.
-        #[cfg(windows)]
-        if let Some(sandbox_mode) = configured_windows_sandbox_mode() {
-            let insert_at = args.len().saturating_sub(1);
-            args.insert(insert_at, "-c".into());
-            args.insert(
-                insert_at + 1,
-                format!("windows.sandbox=\"{sandbox_mode}\"").into(),
-            );
         }
         let mut cmd = launch.command();
         cmd.args(args);
@@ -136,9 +145,46 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
+/// Subset of `$CODEX_HOME/config.toml` inspected before launching Codex with
+/// `--ignore-user-config` (`CODEX-W10-W1-9`, `AGY-W10-W1-8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexUserConfig {
+    pub model_provider: Option<String>,
+    pub model: Option<String>,
+    pub windows_sandbox: Option<&'static str>,
+}
+
 /// The arguments after the program (and after the entry script for a node
-/// launch). The prompt is not among them: it goes on stdin (`-`).
+/// launch) using default user-config settings. The prompt goes on stdin (`-`).
 pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<OsString> {
+    build_args_with_codex_config(request, cwd, schema_path, &CodexUserConfig::default())
+        .expect("default CodexUserConfig is always valid")
+}
+
+/// Pure, cross-platform testable argument builder incorporating parsed
+/// `$CODEX_HOME/config.toml` metadata (`CODEX-W10-W1-9`, `AGY-W10-W1-8`).
+pub fn build_args_with_codex_config(
+    request: &RunRequest,
+    cwd: &Path,
+    schema_path: &Path,
+    user_config: &CodexUserConfig,
+) -> Result<Vec<OsString>, String> {
+    if let Some(provider) = user_config
+        .model_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        if !provider.eq_ignore_ascii_case("openai") {
+            return Err(format!(
+                "Codex config sets custom model_provider = \"{provider}\", which cannot be loaded \
+                 while Skills Manager runs Codex with `--ignore-user-config` for MCP and plugin \
+                 isolation. Use Claude Code for evaluations, or set CODEX_HOME to an OpenAI-backed \
+                 Codex profile."
+            ));
+        }
+    }
+
     let mut args: Vec<OsString> = [
         "exec",
         "--json",
@@ -158,68 +204,239 @@ pub fn build_args(request: &RunRequest, cwd: &Path, schema_path: &Path) -> Vec<O
     args.push(schema_path.as_os_str().to_owned());
     args.push("-C".into());
     args.push(cwd.as_os_str().to_owned());
-    if let Some(model) = request
+
+    let effective_model = request
         .model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty())
-    {
+        .or_else(|| {
+            user_config
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| is_safe_model_id(m))
+        });
+    if let Some(model) = effective_model {
         args.push("-m".into());
         args.push(model.into());
     }
+
+    if let Some(sandbox_mode) = user_config.windows_sandbox {
+        args.push("-c".into());
+        args.push(format!("windows.sandbox=\"{sandbox_mode}\"").into());
+    }
+
     // Read the whole prompt from stdin.
     args.push("-".into());
-    args
+    Ok(args)
 }
 
-/// Read ONLY the `[windows] sandbox` value (`"elevated"` or `"unelevated"`)
-/// from `$CODEX_HOME/config.toml` (or `~/.codex/config.toml`). Never returns
-/// any other setting, and stays `None` under unit tests so `build_command`
-/// tests are completely deterministic.
-#[cfg(windows)]
-fn configured_windows_sandbox_mode() -> Option<&'static str> {
-    if cfg!(test) {
-        return None;
-    }
-    let config_path = std::env::var_os("CODEX_HOME")
+fn is_safe_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.is_ascii()
+        && !model.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn read_codex_user_config() -> CodexUserConfig {
+    let codex_home = std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            crate::core::target_registry::effective_home_dir().map(|h| h.join(".codex"))
-        })?
-        .join("config.toml");
-    let raw = std::fs::read_to_string(config_path).ok()?;
-    parse_windows_sandbox_mode(&raw)
+            // Under unit tests, never read the developer's live `~/.codex/config.toml`;
+            // tests that want to exercise config loading set `CODEX_HOME` explicitly.
+            #[cfg(test)]
+            {
+                None
+            }
+            #[cfg(not(test))]
+            {
+                crate::core::target_registry::effective_home_dir().map(|h| h.join(".codex"))
+            }
+        });
+    let Some(home) = codex_home else {
+        return CodexUserConfig::default();
+    };
+    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
+        return CodexUserConfig::default();
+    };
+    parse_codex_user_config(&raw)
 }
 
-fn parse_windows_sandbox_mode(toml_text: &str) -> Option<&'static str> {
-    let mut in_windows = false;
+/// Strip `# ...` comments outside TOML single/double-quoted strings on one line.
+fn strip_toml_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Parse a single-line TOML string literal (`"..."` or `'...'`), returning `None`
+/// for non-strings or multi-line delimiters.
+fn parse_toml_string_literal(raw_value: &str) -> Option<String> {
+    let v = raw_value.trim();
+    if v.starts_with("\"\"\"") || v.starts_with("'''") {
+        return None;
+    }
+    if let Some(inner) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn normalize_toml_table_header(header: &str) -> String {
+    header
+        .split('.')
+        .map(|part| part.trim().trim_matches(['"', '\'']))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn parse_sandbox_allowlist(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "elevated" => Some("elevated"),
+        "unelevated" => Some("unelevated"),
+        _ => None,
+    }
+}
+
+/// TOML-aware extractor for `model_provider`, `model`, and `[windows].sandbox`
+/// (including dotted top-level `windows.sandbox`, spaced headers `[ windows ]`,
+/// comments, and multi-line string skipping).
+pub fn parse_codex_user_config(toml_text: &str) -> CodexUserConfig {
+    let mut cfg = CodexUserConfig::default();
+    let mut section = String::new();
+    // Tracks active multi-line TOML string delimiter (`"""` or `'''`) so lines
+    // inside multi-line literals are never interpreted as headers or keys.
+    let mut multiline_delim: Option<&'static str> = None;
+
     for raw_line in toml_text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(delim) = multiline_delim {
+            if let Some(end_idx) = raw_line.find(delim) {
+                let rest = &raw_line[end_idx + 3..];
+                if rest.contains(delim) {
+                    // Odd/even transitions on the same line are rare; only close when balanced.
+                    let count = rest.matches(delim).count();
+                    if count % 2 == 0 {
+                        multiline_delim = None;
+                    }
+                } else {
+                    multiline_delim = None;
+                }
+            }
+            continue;
+        }
+
+        let line = strip_toml_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
+
+        // Array-of-tables `[[...]]` changes section out of top-level / `[windows]`.
+        if line.starts_with("[[") && line.ends_with("]]") {
+            section = format!("[[{}]]", normalize_toml_table_header(&line[2..line.len() - 2]));
+            continue;
+        }
         if line.starts_with('[') && line.ends_with(']') {
-            in_windows = line == "[windows]";
+            section = normalize_toml_table_header(&line[1..line.len() - 1]);
             continue;
         }
-        if !in_windows {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
+
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "sandbox" {
+        let value_trimmed = raw_value.trim();
+        if let Some(delim) = if value_trimmed.starts_with("\"\"\"") {
+            Some("\"\"\"")
+        } else if value_trimmed.starts_with("'''") {
+            Some("'''")
+        } else {
+            None
+        } {
+            let after_open = &value_trimmed[3..];
+            if !after_open.contains(delim) {
+                multiline_delim = Some(delim);
+            }
             continue;
         }
-        let unquoted = value.trim().trim_matches(['"', '\'']);
-        return match unquoted {
-            "elevated" => Some("elevated"),
-            "unelevated" => Some("unelevated"),
-            _ => None,
+
+        let key = normalize_toml_table_header(raw_key);
+        let Some(parsed_val) = parse_toml_string_literal(value_trimmed) else {
+            continue;
         };
+
+        if section.is_empty() {
+            match key.as_str() {
+                "model_provider" => {
+                    let trimmed = parsed_val.trim();
+                    if !trimmed.is_empty() {
+                        cfg.model_provider = Some(trimmed.to_string());
+                    }
+                }
+                "model" => {
+                    let trimmed = parsed_val.trim();
+                    if is_safe_model_id(trimmed) {
+                        cfg.model = Some(trimmed.to_string());
+                    }
+                }
+                "windows.sandbox" => {
+                    cfg.windows_sandbox = parse_sandbox_allowlist(&parsed_val);
+                }
+                _ => {}
+            }
+        } else if section == "windows" && key == "sandbox" {
+            cfg.windows_sandbox = parse_sandbox_allowlist(&parsed_val);
+        }
     }
-    None
+
+    cfg
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -781,18 +998,106 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_windows_sandbox_mode_from_config_toml() {
-        let cfg = "[features]\nsandbox = \"elevated\"\n[windows]\nsandbox = \"elevated\" # comment\n[mcp_servers.foo]\ncommand = \"bar\"\n";
-        assert_eq!(parse_windows_sandbox_mode(cfg), Some("elevated"));
-        assert_eq!(
-            parse_windows_sandbox_mode("[windows]\nsandbox = 'unelevated'\n"),
-            Some("unelevated")
-        );
-        assert_eq!(
-            parse_windows_sandbox_mode("[windows]\nsandbox = \"unknown\"\n"),
-            None
-        );
-        assert_eq!(parse_windows_sandbox_mode("model = \"gpt-5.5\"\n"), None);
+    fn parses_codex_toml_sections_dotted_keys_multiline_strings_and_provider_guard() {
+        let cfg_text = r#"
+# Top-level OpenAI model and ignored multiline string containing fake headers
+model_provider = "openai"
+model = "gpt-5.4" # inline comment
+banner = """
+[windows]
+sandbox = "unelevated"
+model_provider = "evil"
+"""
+
+[ windows ]
+sandbox = "elevated" # comment
+
+[windows.nested]
+sandbox = "unelevated"
+
+[mcp_servers.foo]
+command = "bar"
+"#;
+        let parsed = parse_codex_user_config(cfg_text);
+        assert_eq!(parsed.model_provider.as_deref(), Some("openai"));
+        assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(parsed.windows_sandbox, Some("elevated"));
+
+        // Dotted top-level `windows.sandbox` works too.
+        let dotted = parse_codex_user_config("windows.sandbox = 'unelevated'\n");
+        assert_eq!(dotted.windows_sandbox, Some("unelevated"));
+        assert_eq!(dotted.model_provider, None);
+        assert_eq!(dotted.model, None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let schema = tmp.path().join(SCHEMA_FILE_NAME);
+
+        // 1. Default/OpenAI provider forwards configured model + windows.sandbox before `-`.
+        let mut req_no_model = request(tmp.path());
+        req_no_model.model = None;
+        let args =
+            build_args_with_codex_config(&req_no_model, tmp.path(), &schema, &parsed).unwrap();
+        let expected_tail: Vec<OsString> = vec![
+            "-m".into(),
+            "gpt-5.4".into(),
+            "-c".into(),
+            "windows.sandbox=\"elevated\"".into(),
+            "-".into(),
+        ];
+        assert_eq!(&args[args.len() - 5..], expected_tail.as_slice());
+        assert!(args.iter().any(|a| a == "--ignore-user-config"));
+        assert!(args.iter().any(|a| a == "--disable"));
+        assert!(args.iter().any(|a| a == "--ephemeral"));
+        assert!(args.iter().any(|a| a == "--ignore-rules"));
+
+        // 2. Explicit request.model overrides config.toml's model.
+        let mut req_explicit = request(tmp.path());
+        req_explicit.model = Some("gpt-5.5".into());
+        let args_override =
+            build_args_with_codex_config(&req_explicit, tmp.path(), &schema, &parsed).unwrap();
+        let m_idx = args_override.iter().position(|a| a == "-m").unwrap();
+        assert_eq!(args_override[m_idx + 1], "gpt-5.5");
+
+        // 3. Non-default custom model_provider fails closed before launch.
+        let custom_provider = parse_codex_user_config("model_provider = \"azure\"\nmodel = \"gpt-5.4\"\n");
+        let err = build_args_with_codex_config(&req_no_model, tmp.path(), &schema, &custom_provider)
+            .unwrap_err();
+        assert!(err.contains("azure"), "{err}");
+        assert!(err.contains("--ignore-user-config"), "{err}");
+    }
+
+    #[test]
+    fn build_command_with_custom_codex_home_fails_closed_on_custom_provider() {
+        // Lock with central_repo lock to avoid env races if any sibling test mutates env.
+        let _lock = crate::core::central_repo::test_base_dir_lock();
+        struct CodexHomeGuard(Option<OsString>);
+        impl Drop for CodexHomeGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(val) => std::env::set_var("CODEX_HOME", val),
+                    None => std::env::remove_var("CODEX_HOME"),
+                }
+            }
+        }
+        let _guard = CodexHomeGuard(std::env::var_os("CODEX_HOME"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"custom\"\nmodel = \"my-proxy-model\"\n",
+        )
+        .unwrap();
+        std::env::set_var("CODEX_HOME", &codex_home);
+
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("custom"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists(), "must fail before writing schema");
     }
 
     // --- Strict schema ----------------------------------------------------

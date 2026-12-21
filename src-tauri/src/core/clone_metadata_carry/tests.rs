@@ -1037,3 +1037,85 @@ fn r2_item_c_external_store_layout_uses_unified_base_dir_sidecar() {
     assert_eq!(exclusions[0].skill_id, "shared-a");
     assert_eq!(exclusions[0].reason.as_deref(), Some("ext keep off"));
 }
+
+/// CODEX-W10-W1-16: first-connect clone + reindex carries a local-only skill
+/// curation note onto the winning remote skill ID when both devices have the
+/// same folder path under different IDs, while preserving any existing remote note.
+#[test]
+fn w10_r1_first_connect_clone_carries_same_path_skill_curation_note_and_survives_reindex() {
+    let env = setup();
+    env.remote_holds(&[
+        ("shared/SKILL.md", skill_md("shared").into_bytes()),
+        (".skills-manager/schema.json", SCHEMA.to_vec()),
+        (
+            ".skills-manager/skills/shared-a.json",
+            skill_meta("shared-a", "shared"),
+        ),
+    ]);
+
+    let local = env.local();
+    local.add_skill("shared-d", "shared", None);
+    local.write_metadata();
+    crate::core::curation_notes::set_curation_note(
+        crate::core::curation_notes::CurationNoteScope::Skill,
+        "shared-d",
+        "Keep tuned for Acumatica workflows",
+    )
+    .unwrap();
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    let carried = crate::core::curation_notes::get_curation_note(
+        crate::core::curation_notes::CurationNoteScope::Skill,
+        "shared-a",
+    )
+    .unwrap()
+    .expect("local skill curation note should be remapped to winning remote ID shared-a");
+    assert_eq!(carried.target_key, "shared-a");
+    assert_eq!(carried.note, "Keep tuned for Acumatica workflows");
+    assert!(
+        crate::core::curation_notes::get_curation_note(
+            crate::core::curation_notes::CurationNoteScope::Skill,
+            "shared-d",
+        )
+        .unwrap()
+        .is_none(),
+        "old unmapped skill note should not remain after reindex"
+    );
+}
+
+/// AGY-W10-W1-5 part 3: when the remote clone has no `schema.json` and the local
+/// library has not yet exported `scenarios/*.json`, local `fork-preset-note.*.json`
+/// files are still carried cleanly.
+#[test]
+fn w10_r1_schema_absent_clone_carries_local_preset_note_without_scenarios_dir() {
+    let env = setup();
+    env.remote_holds(&[
+        ("remote-only/SKILL.md", skill_md("remote-only").into_bytes()),
+        (".skills-manager/.keep", b"".to_vec()),
+    ]);
+
+    let local = env.local();
+    local.add_preset("p-unexported", "Unexported", &[]);
+    crate::core::curation_notes::set_curation_note(
+        crate::core::curation_notes::CurationNoteScope::Preset,
+        "p-unexported",
+        "Preserved across schema-absent clone",
+    )
+    .unwrap();
+    // Ensure `local/.skills-manager/scenarios/` does not exist before clone.
+    let scenarios_dir = local.skills.join(".skills-manager/scenarios");
+    if scenarios_dir.exists() {
+        std::fs::remove_dir_all(&scenarios_dir).unwrap();
+    }
+
+    local.connect_by_clone(env.remote_url()).unwrap();
+
+    let note = crate::core::curation_notes::get_curation_note(
+        crate::core::curation_notes::CurationNoteScope::Preset,
+        "p-unexported",
+    )
+    .unwrap()
+    .expect("preset note must survive schema-absent clone even without scenarios/");
+    assert_eq!(note.note, "Preserved across schema-absent clone");
+}

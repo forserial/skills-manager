@@ -1543,22 +1543,29 @@ fn assess(skill: &SkillRecord, audit_hold: Option<Option<UpdateOutcome>>) -> Ass
     if let Some(state) = source_state_of(skill) {
         return assessed(state, None);
     }
-    if let Some(hold) = auto_round_state::current_hold(skill) {
-        // sm-3b2: when a subsequent check or update failed AFTER the hold was
-        // recorded (`update_status == "error"` with `last_check_error` and
-        // `last_checked_at > hold.held_at`), do not hide that active failure
-        // behind the older auto-hold.
-        if !has_newer_error_than_hold(skill, &hold) {
+    let current_hold = auto_round_state::current_hold(skill);
+    // sm-3b2 (`AGY-W10-W1-2`, `CODEX-W10-W1-11`): when a subsequent check or
+    // update failed strictly AFTER the hold was recorded (`update_status ==
+    // "error"` with `last_check_error` and `last_checked_at > hold.held_at`),
+    // skip BOTH the remembered `fork-auto-hold` AND the matching SQLite
+    // `audit_hold` slot so `/health` surfaces the active failure.
+    let newer_error_supersedes_hold = current_hold
+        .as_ref()
+        .is_some_and(|hold| has_newer_error_than_hold(skill, hold));
+    if let Some(hold) = current_hold {
+        if !newer_error_supersedes_hold {
             return assessed(held_state(Some(hold.outcome)), Some(remembered_hold(&hold)));
         }
     }
-    if let Some(outcome) = audit_hold {
-        let logged = HoldDetail {
-            automatic: false,
-            remote_revision: None,
-            held_at: None,
-        };
-        return assessed(held_state(outcome), Some(logged));
+    if !newer_error_supersedes_hold {
+        if let Some(outcome) = audit_hold {
+            let logged = HoldDetail {
+                automatic: false,
+                remote_revision: None,
+                held_at: None,
+            };
+            return assessed(held_state(outcome), Some(logged));
+        }
     }
     let checkable = matches!(
         skill.source_type.as_str(),
@@ -3392,9 +3399,25 @@ mod local_edits_tests {
             "hold fixture must genuinely bind to record"
         );
 
-        // Newer error must surface as Failed with its error message instead of
-        // being hidden behind the older HeldRemovals hold.
+        // Also populate the matching SQLite `audit_active_hold:<id>` slot just
+        // like production `audit_policy` does (`AGY-W10-W1-2`, `CODEX-W10-W1-11`).
+        store
+            .set_setting(
+                &format!("audit_active_hold:{}", record.id),
+                r#"{"hold":"episode-1","held_as":"held_removals"}"#,
+            )
+            .unwrap();
+        assert!(
+            audit_policy::active_holds(store)
+                .unwrap()
+                .contains_key(&record.id),
+            "fixture must carry both fork-auto-hold and SQLite audit_hold"
+        );
+
+        // 1. Newer error (`last_checked_at > held_at`) must supersede BOTH holds
+        //    and surface as Failed with its error message and needs_owner = true.
         let report = build(store).unwrap();
+        assert!(report.needs_owner);
         assert_eq!(
             report.updates.counts.get(&SkillState::Failed).copied().unwrap_or(0),
             1
@@ -3420,7 +3443,36 @@ mod local_edits_tests {
             Some("Failed to install: Access is denied (os error 5)")
         );
 
-        // Conversely, when the hold is newer than `last_checked_at`, the hold still wins.
+        // 2. Equal timestamps (`last_checked_at == held_at`): hold still wins.
+        hold.held_at = newer_error_time;
+        crate::core::fork_files::write(
+            crate::core::fork_files::ForkConcern::AutoHold,
+            &record.id,
+            &hold,
+        )
+        .unwrap();
+        let equal_report = build(store).unwrap();
+        assert!(equal_report.needs_owner);
+        assert_eq!(
+            equal_report
+                .updates
+                .counts
+                .get(&SkillState::HeldRemovals)
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(
+            equal_report
+                .updates
+                .counts
+                .get(&SkillState::Failed)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        // 3. Hold strictly newer than `last_checked_at`: hold still wins.
         hold.held_at = newer_error_time + 60_000;
         crate::core::fork_files::write(
             crate::core::fork_files::ForkConcern::AutoHold,
@@ -3429,6 +3481,7 @@ mod local_edits_tests {
         )
         .unwrap();
         let held_report = build(store).unwrap();
+        assert!(held_report.needs_owner);
         assert_eq!(
             held_report
                 .updates

@@ -823,8 +823,46 @@ fn skill_central_dir(store: &SkillStore, skill_id: &str) -> Result<PathBuf, AppE
     Ok(PathBuf::from(skill.central_path))
 }
 
-fn list_skill_files_in(dir: &Path) -> Vec<SkillFileDto> {
-    crate::core::content_hash::list_content_files(dir)
+/// Validate a skill directory through the component-aware non-waking resolver
+/// so neither direct stopped-WSL roots nor local symlink/junction aliases into
+/// an offline destination can trigger OS probes (`CODEX-W10-W1-2`, `AGY-W10-W1-3`).
+fn resolve_skill_dir_non_waking(dir: &Path) -> Result<PathBuf, AppError> {
+    match skill_identity::resolve_path_non_waking(dir, true, false) {
+        skill_identity::NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => {
+            let meta = std::fs::symlink_metadata(&resolved_path).map_err(|e| {
+                AppError::io(format!(
+                    "Failed to inspect skill directory {}: {e}",
+                    resolved_path.display()
+                ))
+            })?;
+            if crate::core::curation_notes::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return Err(AppError::invalid_input(format!(
+                    "Skill folder is not a regular directory: {}",
+                    dir.display()
+                )));
+            }
+            Ok(resolved_path)
+        }
+        skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+            Err(AppError::invalid_input(format!(
+                "Folder is on an offline or stopped WSL path ({reason}): {}",
+                dir.display()
+            )))
+        }
+        _ => Err(AppError::invalid_input(format!(
+            "Folder does not exist: {}",
+            dir.display()
+        ))),
+    }
+}
+
+fn list_skill_files_in(dir: &Path) -> Result<Vec<SkillFileDto>, AppError> {
+    let resolved = resolve_skill_dir_non_waking(dir)?;
+    Ok(crate::core::content_hash::list_content_files(&resolved)
         .into_iter()
         .map(|entry| SkillFileDto {
             size: std::fs::symlink_metadata(&entry.path)
@@ -833,37 +871,162 @@ fn list_skill_files_in(dir: &Path) -> Vec<SkillFileDto> {
             executable: entry.is_executable(),
             relative_path: entry.relative_path,
         })
-        .collect()
+        .collect())
 }
 
-/// Reads only a file the content enumeration returned, looked up by exact
-/// `relative_path`. The requested string is never joined onto the directory,
-/// so `../`, absolute paths, NUL bytes, and symlinks out of the skill cannot
-/// be reached (`4186e7f`).
-fn read_skill_file_in(dir: &Path, relative_path: &str) -> Result<SkillFileContentDto, AppError> {
-    let entry = crate::core::content_hash::list_content_files(dir)
-        .into_iter()
-        .find(|entry| entry.relative_path == relative_path)
-        .ok_or_else(|| AppError::not_found(format!("File not found in skill: {relative_path}")))?;
+#[cfg(test)]
+std::thread_local! {
+    /// Optional test hook invoked right after enumeration and before opening
+    /// a skill file in `read_skill_file_in` to simulate concurrent directory
+    /// swap or file growth (`CODEX-W10-W1-1`).
+    static TEST_BEFORE_SKILL_FILE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_SKILL_FILE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-    let meta = std::fs::symlink_metadata(&entry.path)
+fn open_contained_regular_file_no_follow(
+    root: &Path,
+    relative_path: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), AppError> {
+    use std::fs::OpenOptions;
+
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|e| AppError::io(format!("Failed to inspect skill root: {e}")))?;
+    if crate::core::curation_notes::is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err(AppError::invalid_input(format!(
+            "Skill root is not a regular directory: {}",
+            root.display()
+        )));
+    }
+
+    let components: Vec<&str> = relative_path.split('/').collect();
+    if components.is_empty()
+        || components
+            .iter()
+            .any(|seg| seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['\\', '\0']))
+    {
+        return Err(AppError::not_found(format!(
+            "File not found in skill: {relative_path}"
+        )));
+    }
+
+    let mut cursor = root.to_path_buf();
+    for dir_seg in &components[..components.len() - 1] {
+        cursor.push(dir_seg);
+        let meta = std::fs::symlink_metadata(&cursor)
+            .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
+        if crate::core::curation_notes::is_symlink_or_reparse(&meta) || !meta.is_dir() {
+            return Err(AppError::invalid_input(format!(
+                "Refusing to traverse symlink or non-directory ancestor in skill: {relative_path}"
+            )));
+        }
+    }
+
+    cursor.push(components[components.len() - 1]);
+    let pre_meta = std::fs::symlink_metadata(&cursor)
         .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if crate::core::curation_notes::is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
         return Err(AppError::invalid_input(format!(
             "Refusing to read non-regular file in skill: {relative_path}"
         )));
     }
 
-    // Judge size before reading so oversized binaries/archives are never loaded into memory.
-    let byte_len = meta.len();
-    let (kind, text) = if byte_len > MAX_DIFF_FILE_BYTES as u64 {
-        ("too_large", None)
-    } else {
-        let bytes = std::fs::read(&entry.path)
-            .map_err(|e| AppError::io(format!("Failed to read {relative_path}: {e}")))?;
-        classify_diff_bytes(Some(bytes))
-    };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0x10000;
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
+        const O_NOFOLLOW: i32 = 0;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
 
+    let file = opts
+        .open(&cursor)
+        .map_err(|e| AppError::io(format!("Failed to open {relative_path}: {e}")))?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
+    if crate::core::curation_notes::is_symlink_or_reparse(&handle_meta) || !handle_meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to read non-regular file in skill: {relative_path}"
+        )));
+    }
+    Ok((file, handle_meta))
+}
+
+/// Reads only a file the content enumeration returned, looked up by exact
+/// `relative_path`, with no-follow component containment and a handle-bounded
+/// `Read::take(MAX_DIFF_FILE_BYTES + 1)` read (`4186e7f`, `CODEX-W10-W1-1`,
+/// `CODEX-W10-W1-2`, `AGY-W10-W1-3`).
+fn read_skill_file_in(dir: &Path, relative_path: &str) -> Result<SkillFileContentDto, AppError> {
+    use std::io::Read;
+
+    let resolved = resolve_skill_dir_non_waking(dir)?;
+    let entry = crate::core::content_hash::list_content_files(&resolved)
+        .into_iter()
+        .find(|entry| entry.relative_path == relative_path)
+        .ok_or_else(|| AppError::not_found(format!("File not found in skill: {relative_path}")))?;
+
+    #[cfg(test)]
+    TEST_BEFORE_SKILL_FILE_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(&resolved);
+        }
+    });
+
+    let (file, handle_meta) = open_contained_regular_file_no_follow(&resolved, &entry.relative_path)?;
+
+    // Judge size from the open handle before reading so oversized files are never loaded.
+    let initial_len = handle_meta.len();
+    if initial_len > MAX_DIFF_FILE_BYTES as u64 {
+        return Ok(SkillFileContentDto {
+            relative_path: entry.relative_path,
+            content_kind: "too_large".into(),
+            text: None,
+            byte_len: initial_len,
+        });
+    }
+
+    #[cfg(test)]
+    TEST_AFTER_SKILL_FILE_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(&resolved);
+        }
+    });
+
+    let mut bytes = Vec::with_capacity((initial_len as usize).min(MAX_DIFF_FILE_BYTES));
+    (&file)
+        .take((MAX_DIFF_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| AppError::io(format!("Failed to read {relative_path}: {e}")))?;
+
+    if bytes.len() > MAX_DIFF_FILE_BYTES {
+        return Ok(SkillFileContentDto {
+            relative_path: entry.relative_path,
+            content_kind: "too_large".into(),
+            text: None,
+            byte_len: initial_len.max(bytes.len() as u64),
+        });
+    }
+
+    let byte_len = bytes.len() as u64;
+    let (kind, text) = classify_diff_bytes(Some(bytes));
     Ok(SkillFileContentDto {
         relative_path: entry.relative_path,
         content_kind: kind.into(),
@@ -881,20 +1044,8 @@ where
     F: FnOnce(&Path) -> Result<(), AppError>,
 {
     let path = skill_central_dir(store, skill_id)?;
-    let path_str = path.to_string_lossy();
-    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(&path_str) {
-        return Err(AppError::invalid_input(format!(
-            "Folder is on an offline or stopped WSL path ({reason}): {}",
-            path.display()
-        )));
-    }
-    if !path.is_dir() {
-        return Err(AppError::invalid_input(format!(
-            "Folder does not exist: {}",
-            path.display()
-        )));
-    }
-    reveal_fn(&path)
+    let resolved = resolve_skill_dir_non_waking(&path)?;
+    reveal_fn(&resolved)
 }
 
 #[tauri::command]
@@ -905,7 +1056,7 @@ pub async fn list_skill_files(
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let dir = skill_central_dir(&store, &skill_id)?;
-        Ok(list_skill_files_in(&dir))
+        list_skill_files_in(&dir)
     })
     .await?
 }
@@ -1384,7 +1535,8 @@ fn log_attempt(
         (Ok(None), None) => audit_policy::end_hold_as_decided(store, skill_id, decided),
         (Err(e), _) if e.kind == crate::core::error::ErrorKind::SkillPinned => {}
         (Err(e), _) => {
-            log::warn!("skill update failed for {skill_id}: {}", e.message);
+            let safe_msg = crate::core::backup_health::sanitize(&e.message);
+            log::warn!("skill update failed for {skill_id}: {safe_msg}");
             store.log_audit(failed_update_entry(store, skill_id, e).decided_at(decided.cloned()));
         }
     }
@@ -2502,13 +2654,13 @@ pub fn batch_update_skills_internal(
                         }
                     }
                     Err(err) => {
+                        let safe_msg = crate::core::backup_health::sanitize(&err.message);
                         log::warn!(
-                            "batch update failed for {} ({}): {}",
+                            "batch update failed for {} ({}): {safe_msg}",
                             skill.name,
-                            skill.id,
-                            err.message
+                            skill.id
                         );
-                        failed.push(format!("{}: {}", skill.name, err.message));
+                        failed.push(format!("{}: {safe_msg}", skill.name));
                     }
                 }
             }
@@ -2521,13 +2673,13 @@ pub fn batch_update_skills_internal(
                 Ok(result) if result.content_changed => refreshed += 1,
                 Ok(_) => unchanged += 1,
                 Err(err) => {
+                    let safe_msg = crate::core::backup_health::sanitize(&err.message);
                     log::warn!(
-                        "batch reimport failed for {} ({}): {}",
+                        "batch reimport failed for {} ({}): {safe_msg}",
                         skill.name,
-                        skill.id,
-                        err.message
+                        skill.id
                     );
-                    failed.push(format!("{}: {}", skill.name, err.message));
+                    failed.push(format!("{}: {safe_msg}", skill.name));
                 }
             },
             _ => failed.push(format!("{}: Source type cannot be refreshed", skill.name)),
@@ -3237,8 +3389,9 @@ fn record_failed_update_locked(
     if binding.bound_row(store, &skill.id)?.is_some() {
         return write_failed_update(store, skill, Some(remote_revision), err);
     }
+    let safe_msg = crate::core::backup_health::sanitize(&err.message);
     store
-        .update_skill_check_state(&skill.id, Some(remote_revision), "error", Some(&err.message))
+        .update_skill_check_state(&skill.id, Some(remote_revision), "error", Some(&safe_msg))
         .map_err(AppError::db)
 }
 
@@ -3253,7 +3406,8 @@ fn write_failed_update(
     if source_state::is_source_state(&skill.update_status) {
         store.update_skill_update_status(&skill.id, &skill.update_status)
     } else {
-        store.update_skill_check_state(&skill.id, remote_revision, "error", Some(&err.message))
+        let safe_msg = crate::core::backup_health::sanitize(&err.message);
+        store.update_skill_check_state(&skill.id, remote_revision, "error", Some(&safe_msg))
     }
     .map_err(AppError::db)
 }
@@ -8112,7 +8266,7 @@ mod tests {
         std::fs::create_dir_all(skill.join(".git")).unwrap();
         std::fs::write(skill.join(".git/HEAD"), "ref").unwrap();
 
-        let files = list_skill_files_in(&skill);
+        let files = list_skill_files_in(&skill).unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.relative_path.as_str()).collect();
         assert_eq!(
             paths,
@@ -8252,6 +8406,87 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(revealed.as_deref(), Some(existing_dir.as_path()));
+        assert_eq!(
+            dunce::canonicalize(revealed.as_deref().unwrap()).unwrap(),
+            dunce::canonicalize(&existing_dir).unwrap()
+        );
+    }
+
+    #[test]
+    fn files_commands_refuse_direct_and_aliased_offline_roots_with_zero_probes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let offline_skill = tmp.path().join("offline-wsl-skill");
+        std::fs::create_dir_all(&offline_skill).unwrap();
+        std::fs::write(offline_skill.join("SKILL.md"), "# Secret\n").unwrap();
+
+        let alias_skill = tmp.path().join("aliased-skill-link");
+        #[cfg(windows)]
+        junction::create(&offline_skill, &alias_skill).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&offline_skill, &alias_skill).unwrap();
+
+        let _offline = skill_identity::OfflineRootGuard::new(vec![offline_skill.clone()]);
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+
+        for target in [&offline_skill, &alias_skill] {
+            assert!(list_skill_files_in(target).is_err());
+            assert!(read_skill_file_in(target, "SKILL.md").is_err());
+            assert!(resolve_skill_dir_non_waking(target).is_err());
+        }
+
+        let canonical_offline = dunce::canonicalize(&offline_skill)
+            .unwrap_or_else(|_| offline_skill.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        for probed in fs_log.snapshot() {
+            let p = probed.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !p.starts_with(&canonical_offline),
+                "files commands must never probe inside offline root; probed: {}",
+                probed.display()
+            );
+        }
+    }
+
+    #[test]
+    fn read_skill_file_rejects_swapped_ancestor_link_and_bounds_growing_files() {
+        // 1. Concurrent ancestor swap between enumeration and open must fail closed.
+        let (tmp, skill) = skill_files_fixture();
+        let outside = tmp.path().join("outside-refs");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("notes.md"), "escaped secret").unwrap();
+
+        let outside_for_hook = outside.clone();
+        TEST_BEFORE_SKILL_FILE_OPEN.with(move |slot| {
+            *slot.borrow_mut() = Some(Box::new(move |root: &Path| {
+                let refs = root.join("references");
+                std::fs::remove_dir_all(&refs).unwrap();
+                #[cfg(windows)]
+                junction::create(&outside_for_hook, &refs).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside_for_hook, &refs).unwrap();
+            }));
+        });
+
+        let err = read_skill_file_in(&skill, "references/notes.md").unwrap_err();
+        assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+
+        // 2. A file growing past MAX_DIFF_FILE_BYTES after open is bounded by
+        //    Read::take(MAX_DIFF_FILE_BYTES + 1) and reports consistent too_large DTO.
+        let (_tmp2, skill2) = skill_files_fixture();
+        TEST_AFTER_SKILL_FILE_OPEN.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|root: &Path| {
+                let target = root.join("references/notes.md");
+                std::fs::write(target, "b".repeat(MAX_DIFF_FILE_BYTES + 4096)).unwrap();
+            }));
+        });
+        let grown = read_skill_file_in(&skill2, "references/notes.md").unwrap();
+        assert_eq!(grown.content_kind, "too_large");
+        assert!(grown.text.is_none());
+        assert!(
+            grown.byte_len > MAX_DIFF_FILE_BYTES as u64,
+            "byte_len must reflect > 256 KiB, got {}",
+            grown.byte_len
+        );
     }
 }

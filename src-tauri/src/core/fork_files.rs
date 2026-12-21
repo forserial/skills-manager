@@ -89,6 +89,9 @@ pub fn path_for(concern: ForkConcern, skill_id: &str) -> Result<PathBuf> {
 
 /// Read one concern's state for a skill. A missing file is `Ok(None)`.
 pub fn read<T: DeserializeOwned>(concern: ForkConcern, skill_id: &str) -> Result<Option<T>> {
+    if concern == ForkConcern::CurationNote && !super::curation_notes::preflight_metadata_root()? {
+        return Ok(None);
+    }
     let path = path_for(concern, skill_id)?;
     let raw = match fs::read(&path) {
         Ok(raw) => raw,
@@ -108,6 +111,9 @@ pub fn write<T: Serialize>(concern: ForkConcern, skill_id: &str, value: &T) -> R
 
 /// [`write`] for callers that already hold the repo lock.
 pub fn write_unlocked<T: Serialize>(concern: ForkConcern, skill_id: &str, value: &T) -> Result<()> {
+    if concern == ForkConcern::CurationNote {
+        super::curation_notes::preflight_metadata_root()?;
+    }
     atomic_write_json(&path_for(concern, skill_id)?, value)
 }
 
@@ -119,6 +125,9 @@ pub fn remove(concern: ForkConcern, skill_id: &str) -> Result<()> {
 
 /// [`remove`] for callers that already hold the repo lock.
 pub fn remove_unlocked(concern: ForkConcern, skill_id: &str) -> Result<()> {
+    if concern == ForkConcern::CurationNote && !super::curation_notes::preflight_metadata_root()? {
+        return Ok(());
+    }
     remove_if_present(&path_for(concern, skill_id)?)
 }
 
@@ -146,7 +155,7 @@ pub fn sweep_orphans(store: &SkillStore) -> Result<()> {
 /// [`sweep_orphans`] for callers that already hold the repo lock.
 pub fn sweep_orphans_unlocked(store: &SkillStore) -> Result<()> {
     let dir = sync_metadata::metadata_dir();
-    if !dir.is_dir() {
+    if !super::curation_notes::preflight_real_dir(&dir)? {
         return Ok(());
     }
     let live: HashSet<String> = store.get_all_skills()?.into_iter().map(|s| s.id).collect();

@@ -94,28 +94,31 @@ impl AppError {
     }
 
     /// Convert an error originating from database operations, preserving
-    /// multi-level `anyhow::Error` cause chains (`{e:#}`).
+    /// multi-level `anyhow::Error` cause chains (`{e:#}`) while scrubbing
+    /// embedded URL/header credentials (`CODEX-W10-W1-10`).
     pub fn db(e: impl fmt::Display) -> Self {
         Self {
             kind: ErrorKind::Database,
-            message: format!("{e:#}"),
+            message: sanitize_error_message(e),
             details: None,
         }
     }
 
-    /// Convert an error originating from git operations, preserving cause chains.
+    /// Convert an error originating from git operations, preserving cause chains
+    /// with credential redaction (`CODEX-W10-W1-10`).
     pub fn git(e: impl fmt::Display) -> Self {
         Self {
             kind: ErrorKind::Git,
-            message: format!("{e:#}"),
+            message: sanitize_error_message(e),
             details: None,
         }
     }
 
     /// Classify a git operation error into cancellation, network, or generic git error,
-    /// inspecting the full cause chain so nested transport failures classify accurately.
+    /// inspecting the full cause chain so nested transport failures classify accurately
+    /// while redacting any embedded URL credentials (`CODEX-W10-W1-10`).
     pub fn classify_git_error(e: impl fmt::Display) -> Self {
-        let message = format!("{e:#}");
+        let message = sanitize_error_message(e);
         let lower = message.to_ascii_lowercase();
         if lower.contains("cancelled") || lower.contains("canceled") {
             Self {
@@ -143,20 +146,22 @@ impl AppError {
         }
     }
 
-    /// Convert an error originating from network operations, preserving cause chains.
+    /// Convert an error originating from network operations, preserving cause chains
+    /// with credential redaction.
     pub fn network(e: impl fmt::Display) -> Self {
         Self {
             kind: ErrorKind::Network,
-            message: format!("{e:#}"),
+            message: sanitize_error_message(e),
             details: None,
         }
     }
 
-    /// Convert an error originating from IO operations, preserving cause chains.
+    /// Convert an error originating from IO operations, preserving cause chains
+    /// with credential redaction.
     pub fn io(e: impl fmt::Display) -> Self {
         Self {
             kind: ErrorKind::Io,
-            message: format!("{e:#}"),
+            message: sanitize_error_message(e),
             details: None,
         }
     }
@@ -215,10 +220,15 @@ impl AppError {
     pub fn internal(e: impl fmt::Display) -> Self {
         Self {
             kind: ErrorKind::Internal,
-            message: format!("{e:#}"),
+            message: sanitize_error_message(e),
             details: None,
         }
     }
+}
+
+fn sanitize_error_message(e: impl fmt::Display) -> String {
+    let raw = format!("{e:#}");
+    crate::core::backup_health::sanitize(&raw)
 }
 
 impl std::error::Error for AppError {}
@@ -376,5 +386,35 @@ mod tests {
         // Single-frame error has no duplication.
         let single = anyhow::anyhow!("plain failure");
         assert_eq!(AppError::io(single).message, "plain failure");
+    }
+
+    #[test]
+    fn redacts_embedded_url_credentials_across_nested_anyhow_cause_chains() {
+        let secret_https = anyhow::anyhow!(
+            "fatal: repository 'https://user:ghp_SuperSecretToken@github.com/org/repo.git' not found"
+        )
+        .context("fetch remote https://user:ghp_SuperSecretToken@github.com/org/repo.git");
+        let git_err = AppError::classify_git_error(&secret_https);
+        let serialized = serde_json::to_string(&git_err).unwrap();
+        assert!(!serialized.contains("ghp_SuperSecretToken"), "{serialized}");
+        assert!(!serialized.contains("user:"), "{serialized}");
+        assert!(serialized.contains("https://github.com/org/repo.git"), "{serialized}");
+        assert!(serialized.contains("not found"), "{serialized}");
+
+        let secret_token = anyhow::anyhow!(
+            "Failed to connect to http://token123@gitlab.example.com:8443/a/b.git: Connection refused"
+        )
+        .context("update skill");
+        let net_err = AppError::classify_git_error(&secret_token);
+        assert_eq!(net_err.kind, ErrorKind::Network);
+        assert!(!net_err.message.contains("token123"), "{}", net_err.message);
+        assert!(
+            net_err
+                .message
+                .contains("http://gitlab.example.com:8443/a/b.git"),
+            "{}",
+            net_err.message
+        );
+        assert!(net_err.message.contains("update skill"), "{}", net_err.message);
     }
 }

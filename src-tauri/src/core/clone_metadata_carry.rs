@@ -176,15 +176,18 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRema
     }
     let local_records: Vec<Json<SkillMetaFile>> = read_json_dir(&local.join("skills"), Strict::Yes)?;
     if !is_real_file(&theirs.join("schema.json"))? {
+        let mut local_skill_identity: BTreeMap<String, String> = BTreeMap::new();
         for record in &local_records {
             let parsed = record.parsed();
             if folder_exists(clone, &parsed.path)? {
                 carry_fork_files(local, theirs, &parsed.skill_id)?;
+                local_skill_identity.insert(parsed.skill_id.clone(), parsed.skill_id.clone());
             }
         }
-        // Carry local pack notes and unremapped local preset notes even when the
-        // clone has no schema.json yet (the DB keeps local preset IDs verbatim).
-        let local_preset_identity: HashMap<String, (String, bool)> =
+        // Carry local pack notes, skill curation notes, and unremapped local
+        // preset notes (unioning scenarios/*.json with fork-preset-note.*.json
+        // so preset notes survive even before a scenario snapshot was exported).
+        let mut local_preset_identity: HashMap<String, (String, bool)> =
             read_json_dir::<ScenarioMetaFile>(&local.join("scenarios"), Strict::Yes)?
                 .into_iter()
                 .map(|p| {
@@ -192,12 +195,32 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRema
                     (id.clone(), (id, true))
                 })
                 .collect();
-        super::curation_notes::carry_local_curation_notes(local, theirs, &local_preset_identity)?;
+        for entry in fs::read_dir(local)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if let Some(pid) = super::curation_notes::parse_preset_note_file_name(&name) {
+                local_preset_identity
+                    .entry(pid.to_string())
+                    .or_insert_with(|| (pid.to_string(), true));
+            }
+        }
+        super::curation_notes::carry_local_curation_notes(
+            local,
+            theirs,
+            &local_skill_identity,
+            &local_preset_identity,
+        )?;
         return Ok(PendingCloneIdRemaps::default());
     }
     let skills = carry_skill_records(local, clone, theirs, &local_records)?;
     let presets = carry_presets(local, theirs)?;
     carry_memberships(local, theirs, &skills, &presets)?;
+    let all_skill_id_map: BTreeMap<String, String> = skills
+        .iter()
+        .map(|(local_id, placed)| (local_id.clone(), placed.id.clone()))
+        .collect();
     let skill_id_remaps: BTreeMap<String, String> = skills
         .iter()
         .filter(|(local_id, placed)| *local_id != &placed.id)
@@ -213,7 +236,12 @@ fn carry(local: &Path, clone: &Path, theirs: &Path) -> Result<PendingCloneIdRema
         .map(|(local_id, placed)| (local_id, (placed.id, placed.from_local)))
         .collect();
     super::preset_composition::carry_local_preset_includes(local, theirs, &preset_id_map)?;
-    super::curation_notes::carry_local_curation_notes(local, theirs, &preset_id_map)?;
+    super::curation_notes::carry_local_curation_notes(
+        local,
+        theirs,
+        &all_skill_id_map,
+        &preset_id_map,
+    )?;
     Ok(PendingCloneIdRemaps {
         schema_version: PENDING_CLONE_REMAPS_SCHEMA_VERSION,
         skill_id_remaps,
@@ -390,6 +418,7 @@ fn carry_fork_files(local: &Path, theirs: &Path, skill_id: &str) -> Result<()> {
                 stem.starts_with("fork-")
                     && !stem.contains('.')
                     && stem != "fork-preset-includes"
+                    && stem != super::curation_notes::SKILL_NOTE_STEM
                     && stem != super::curation_notes::PACK_NOTE_STEM
                     && stem != super::curation_notes::PRESET_NOTE_STEM
             });

@@ -1,32 +1,41 @@
 //! Strictly read-only, non-waking reader for Hermes Agent `.usage.json` files (`F19`).
 //!
 //! Safety guarantees:
-//! 1. Always checks `skill_identity::is_offline_or_stopped_wsl_path(&skills_dir)`
-//!    BEFORE any `symlink_metadata()` / `File::open()` call, ensuring zero OS
-//!    probes touch stopped WSL distributions.
+//! 1. Validates every candidate Hermes `skills_dir` via component-aware
+//!    `skill_identity::resolve_path_non_waking` BEFORE any filesystem probe,
+//!    ensuring zero OS calls touch stopped WSL distributions directly or via
+//!    local symlinks/junctions (`CODEX-W10-W1-5`).
 //! 2. Never opens Hermes `state.db` and never acquires `.usage.json.lock`.
-//! 3. Verifies regular-file metadata and enforces a 4 MiB ceiling before reading
-//!    bytes; missing, unreadable, or malformed files are logged and skipped so
-//!    library queries never fail.
-//! 4. Caches parsed files in memory by `(path, modified, len)` so repeated reads
-//!    complete in under 1 ms.
+//! 3. Opens `.usage.json` no-follow (`O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`)
+//!    and reads from that single handle via `Read::take(MAX_USAGE_FILE_BYTES + 1)`
+//!    (4 MiB ceiling), evicting stale cache entries on missing, invalid, or
+//!    oversized files (`AGY-W10-W1-4`, `CODEX-W10-W1-6`).
+//! 4. Attributes nested `category/slug` entries via Hermes deployment
+//!    `relative_path` first and unambiguous leaf-slug fallback second, using
+//!    platform-correct path deduplication (`CODEX-W10-W1-7`).
+//! 5. Parses numeric timestamps with checked math and sane year bounds so
+//!    `i64::MIN`/`i64::MAX` never panic or win comparisons (`CODEX-W10-W1-15`).
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use super::skill_identity;
+use super::curation_notes::is_symlink_or_reparse;
+use super::skill_identity::{self, NonWakingPathStatus, PhysicalEntryId};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::target_registry::{self, TargetKind};
 
 /// Maximum bytes read from a single `.usage.json` file.
 const MAX_USAGE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const USAGE_FILE_NAME: &str = ".usage.json";
+const MIN_VALID_TIMESTAMP_YEAR: i32 = 2000;
+const MAX_VALID_TIMESTAMP_YEAR: i32 = 2200;
 
 /// Aggregated read-only Hermes usage metrics for one skill across all online
 /// Hermes targets (default + named profiles / online WSL instances).
@@ -42,6 +51,10 @@ pub struct HermesUsageSummary {
 
 #[derive(Debug, Clone)]
 struct ParsedUsageEntry {
+    /// Normalized forward-slash relative key (e.g. `"creative/tool"` or `"tool"`).
+    norm_key: String,
+    /// Lowercase leaf slug (e.g. `"tool"`).
+    leaf_slug: String,
     use_count: u64,
     view_count: u64,
     last_used_at: Option<String>,
@@ -50,9 +63,10 @@ struct ParsedUsageEntry {
 
 #[derive(Debug, Clone)]
 struct CachedUsageFile {
-    modified: Option<SystemTime>,
+    physical_id: PhysicalEntryId,
+    modified: SystemTime,
     len: u64,
-    entries: HashMap<String, ParsedUsageEntry>,
+    entries: Vec<ParsedUsageEntry>,
 }
 
 fn usage_cache() -> &'static Mutex<HashMap<PathBuf, CachedUsageFile>> {
@@ -67,18 +81,80 @@ pub(crate) fn clear_cache_for_tests() {
     }
 }
 
+fn evict_cache_entry(path: &Path) {
+    if let Ok(mut cache) = usage_cache().lock() {
+        cache.remove(path);
+    }
+}
+
+fn normalize_usage_key(raw: &str) -> Option<(String, String)> {
+    let norm = raw
+        .trim()
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if norm.is_empty() {
+        return None;
+    }
+    let leaf = norm.rsplit('/').next().unwrap_or(&norm).to_ascii_lowercase();
+    if leaf.is_empty() {
+        return None;
+    }
+    Some((norm, leaf))
+}
+
 fn normalize_slug_key(slug: &str) -> String {
     slug.trim().to_ascii_lowercase()
+}
+
+fn platform_path_key(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        stripped.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped.to_string()
+    }
+}
+
+fn platform_relative_key(rel: &str) -> String {
+    let norm = rel
+        .trim()
+        .replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
 }
 
 fn parse_u64_field(obj: &serde_json::Map<String, Value>, key: &str) -> u64 {
     match obj.get(key) {
         Some(Value::Number(n)) => n
             .as_u64()
-            .or_else(|| n.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
             .unwrap_or(0),
         _ => 0,
     }
+}
+
+fn is_sane_timestamp(dt: &DateTime<Utc>) -> bool {
+    let year = dt.year();
+    (MIN_VALID_TIMESTAMP_YEAR..=MAX_VALID_TIMESTAMP_YEAR).contains(&year)
 }
 
 fn parse_timestamp_field(
@@ -91,91 +167,162 @@ fn parse_timestamp_field(
             if trimmed.is_empty() {
                 return (None, None);
             }
-            let ms = DateTime::parse_from_rfc3339(trimmed)
-                .ok()
-                .map(|dt| dt.timestamp_millis());
-            (Some(trimmed.to_string()), ms)
+            match DateTime::parse_from_rfc3339(trimmed) {
+                Ok(dt) => {
+                    let utc = dt.with_timezone(&Utc);
+                    if is_sane_timestamp(&utc) {
+                        (Some(trimmed.to_string()), Some(utc.timestamp_millis()))
+                    } else {
+                        (None, None)
+                    }
+                }
+                Err(_) => (None, None),
+            }
         }
         Some(Value::Number(n)) => {
             let Some(val) = n.as_i64() else {
                 return (None, None);
             };
-            // Heuristic: values >= 10^12 are epoch milliseconds; smaller positive values are epoch seconds.
-            let ms = if val.abs() >= 1_000_000_000_000 {
-                val
+            if val <= 0 {
+                return (None, None);
+            }
+            let dt = if val >= 1_000_000_000_000 {
+                Utc.timestamp_millis_opt(val).single()
             } else {
-                val.saturating_mul(1000)
+                Utc.timestamp_opt(val, 0).single()
             };
-            let iso = Utc.timestamp_millis_opt(ms).single().map(|dt| dt.to_rfc3339());
-            (iso, Some(ms))
+            match dt.filter(is_sane_timestamp) {
+                Some(valid) => (Some(valid.to_rfc3339()), Some(valid.timestamp_millis())),
+                None => (None, None),
+            }
         }
         _ => (None, None),
     }
 }
 
-fn parse_usage_json_bytes(bytes: &[u8]) -> Result<HashMap<String, ParsedUsageEntry>, String> {
+fn parse_usage_json_bytes(bytes: &[u8]) -> Result<Vec<ParsedUsageEntry>, String> {
     let root: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let Some(map) = root.as_object() else {
         return Err("root JSON value is not an object".to_string());
     };
 
-    let mut entries = HashMap::with_capacity(map.len());
-    for (raw_slug, val) in map {
+    let mut entries = Vec::with_capacity(map.len());
+    for (raw_key, val) in map {
         let Some(obj) = val.as_object() else {
             continue;
         };
-        let key = normalize_slug_key(raw_slug);
-        if key.is_empty() {
+        let Some((norm_key, leaf_slug)) = normalize_usage_key(raw_key) else {
             continue;
-        }
+        };
         let use_count = parse_u64_field(obj, "use_count");
         let view_count = parse_u64_field(obj, "view_count");
         let (last_used_at, last_used_at_ms) = parse_timestamp_field(obj, "last_used_at");
 
-        entries.insert(
-            key,
-            ParsedUsageEntry {
-                use_count,
-                view_count,
-                last_used_at,
-                last_used_at_ms,
-            },
-        );
+        entries.push(ParsedUsageEntry {
+            norm_key,
+            leaf_slug,
+            use_count,
+            view_count,
+            last_used_at,
+            last_used_at_ms,
+        });
     }
     Ok(entries)
 }
 
-/// Read one Hermes skills directory's `.usage.json` strictly read-only and
-/// non-waking, reusing the in-memory `(path, mtime, len)` cache.
-fn read_hermes_dir_usage(skills_dir: &str) -> Option<HashMap<String, ParsedUsageEntry>> {
+fn open_usage_file_no_follow(path: &Path) -> std::io::Result<Option<(File, fs::Metadata)>> {
+    let pre_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "usage file is not a regular file",
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0x10000;
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
+        const O_NOFOLLOW: i32 = 0;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let handle_meta = file.metadata()?;
+    if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "open usage handle is not a regular file",
+        ));
+    }
+    Ok(Some((file, handle_meta)))
+}
+
+/// Read one Hermes skills directory's `.usage.json` strictly read-only,
+/// non-waking (including aliased/symlinked ancestors), no-follow, and bounded
+/// to `MAX_USAGE_FILE_BYTES`.
+fn read_hermes_dir_usage(skills_dir: &str) -> Option<Vec<ParsedUsageEntry>> {
     let trimmed = skills_dir.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // Hard safety invariant: NEVER probe offline or stopped WSL paths.
-    if let Some(reason) = skill_identity::is_offline_or_stopped_wsl_path(trimmed) {
-        log::debug!("usage_signals: skipping offline/stopped path {trimmed:?}: {reason}");
-        return None;
-    }
+    // Component-aware non-waking resolution catches both direct stopped-WSL
+    // paths AND local symlinks/junctions pointing into an offline root.
+    let resolved_dir = match skill_identity::resolve_path_non_waking(Path::new(trimmed), true, false)
+    {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => resolved_path,
+        NonWakingPathStatus::UnavailableOffline { reason } => {
+            log::debug!("usage_signals: skipping offline/stopped path {trimmed:?}: {reason}");
+            return None;
+        }
+        _ => return None,
+    };
 
-    let usage_path = Path::new(trimmed).join(USAGE_FILE_NAME);
-    let meta = match fs::symlink_metadata(&usage_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+    let usage_path = resolved_dir.join(USAGE_FILE_NAME);
+    let (file, meta) = match open_usage_file_no_follow(&usage_path) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            evict_cache_entry(&usage_path);
+            return None;
+        }
         Err(err) => {
-            log::debug!("usage_signals: could not stat {}: {err}", usage_path.display());
+            log::debug!(
+                "usage_signals: skipping unreadable usage file {}: {err}",
+                usage_path.display()
+            );
+            evict_cache_entry(&usage_path);
             return None;
         }
     };
-
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        log::debug!(
-            "usage_signals: skipping non-regular usage file {}",
-            usage_path.display()
-        );
-        return None;
-    }
 
     let len = meta.len();
     if len > MAX_USAGE_FILE_BYTES {
@@ -183,37 +330,56 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<HashMap<String, ParsedUsage
             "usage_signals: skipping oversized usage file {} ({len} bytes > {MAX_USAGE_FILE_BYTES})",
             usage_path.display()
         );
+        evict_cache_entry(&usage_path);
         return None;
     }
 
     let modified = meta.modified().ok();
-    if let Ok(cache) = usage_cache().lock() {
-        if let Some(cached) = cache.get(&usage_path) {
-            if cached.len == len && cached.modified == modified {
-                return Some(cached.entries.clone());
+    let physical_id = skill_identity::physical_entry_id_no_follow(&usage_path);
+    if let (Some(pid), Some(mtime)) = (physical_id, modified) {
+        if let Ok(cache) = usage_cache().lock() {
+            if let Some(cached) = cache.get(&usage_path) {
+                if cached.physical_id == pid && cached.len == len && cached.modified == mtime {
+                    return Some(cached.entries.clone());
+                }
             }
         }
     }
 
-    let bytes = match fs::read(&usage_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            log::debug!("usage_signals: could not read {}: {err}", usage_path.display());
-            return None;
-        }
-    };
+    let mut bytes = Vec::with_capacity((len as usize).min(MAX_USAGE_FILE_BYTES as usize));
+    if let Err(err) = file
+        .take(MAX_USAGE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+    {
+        log::debug!("usage_signals: could not read {}: {err}", usage_path.display());
+        evict_cache_entry(&usage_path);
+        return None;
+    }
+    if bytes.len() as u64 > MAX_USAGE_FILE_BYTES {
+        log::warn!(
+            "usage_signals: skipping usage file {} that grew past {MAX_USAGE_FILE_BYTES} bytes",
+            usage_path.display()
+        );
+        evict_cache_entry(&usage_path);
+        return None;
+    }
 
     match parse_usage_json_bytes(&bytes) {
         Ok(entries) => {
-            if let Ok(mut cache) = usage_cache().lock() {
-                cache.insert(
-                    usage_path,
-                    CachedUsageFile {
-                        modified,
-                        len,
-                        entries: entries.clone(),
-                    },
-                );
+            if let (Some(pid), Some(mtime)) = (physical_id, modified) {
+                if let Ok(mut cache) = usage_cache().lock() {
+                    cache.insert(
+                        usage_path,
+                        CachedUsageFile {
+                            physical_id: pid,
+                            modified: mtime,
+                            len: bytes.len() as u64,
+                            entries: entries.clone(),
+                        },
+                    );
+                }
+            } else {
+                evict_cache_entry(&usage_path);
             }
             Some(entries)
         }
@@ -222,6 +388,7 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<HashMap<String, ParsedUsage
                 "usage_signals: ignoring malformed {}: {err}",
                 usage_path.display()
             );
+            evict_cache_entry(&usage_path);
             None
         }
     }
@@ -238,7 +405,7 @@ fn collect_hermes_candidate_dirs(store: &SkillStore) -> Vec<(String, String)> {
         if trimmed.is_empty() {
             return;
         }
-        let dedup_key = trimmed.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+        let dedup_key = platform_path_key(trimmed);
         if seen_dirs.insert(dedup_key) {
             candidates.push((target_id, trimmed.to_string()));
         }
@@ -299,48 +466,124 @@ fn merge_usage_entry(
     }
 }
 
-/// Collect aggregated Hermes usage keyed by normalized lowercase skill slug.
+/// Collect aggregated Hermes usage keyed by normalized lowercase leaf slug.
 pub fn collect_hermes_usage_by_slug(store: &SkillStore) -> HashMap<String, HermesUsageSummary> {
     let mut aggregated: HashMap<String, HermesUsageSummary> = HashMap::new();
     for (source_id, skills_dir) in collect_hermes_candidate_dirs(store) {
         let Some(entries) = read_hermes_dir_usage(&skills_dir) else {
             continue;
         };
-        for (slug, entry) in entries {
-            let summary = aggregated.entry(slug).or_insert_with(|| HermesUsageSummary {
-                use_count: 0,
-                view_count: 0,
-                last_used_at: None,
-                last_used_at_ms: None,
-                profile_count: 0,
-                sources: Vec::new(),
-            });
+        for entry in entries {
+            let summary = aggregated
+                .entry(entry.leaf_slug.clone())
+                .or_insert_with(|| HermesUsageSummary {
+                    use_count: 0,
+                    view_count: 0,
+                    last_used_at: None,
+                    last_used_at_ms: None,
+                    profile_count: 0,
+                    sources: Vec::new(),
+                });
             merge_usage_entry(summary, &source_id, &entry);
         }
     }
     aggregated
 }
 
-/// Collect aggregated Hermes usage mapped to library `skill.id`s.
-/// Matches by library folder slug first, falling back to normalized `skill.name`.
+/// Collect aggregated Hermes usage mapped to library `skill.id`s (`CODEX-W10-W1-7`).
+///
+/// Resolution priority for each `.usage.json` entry on a Hermes target:
+/// 1. Exact deployment `(target_id, relative_path)` match on that Hermes target
+///    (resolves nested `category/tool` and disambiguates duplicate slugs!).
+/// 2. Unambiguous library folder-slug match (exactly 1 library skill has that leaf slug).
+/// 3. Unambiguous library skill-name match (exactly 1 library skill has that name).
+/// Ambiguous unqualified entries are skipped rather than double-attributed.
 pub fn collect_hermes_usage_for_skills(
     store: &SkillStore,
     skills: &[SkillRecord],
 ) -> HashMap<String, HermesUsageSummary> {
-    let by_slug = collect_hermes_usage_by_slug(store);
-    if by_slug.is_empty() {
+    if skills.is_empty() {
         return HashMap::new();
     }
 
-    let mut by_skill_id = HashMap::new();
+    // Index Hermes deployments by `(target_id, platform_relative_path) -> skill_id`.
+    let mut deployed_rel_to_skill: HashMap<(String, String), String> = HashMap::new();
+    if let Ok(projections) = store.list_all_skill_deployment_projections() {
+        for proj in projections {
+            if proj.agent_key != "hermes" {
+                continue;
+            }
+            let rel_key = platform_relative_key(&proj.relative_path);
+            if !rel_key.is_empty() {
+                deployed_rel_to_skill
+                    .entry((proj.target_id, rel_key))
+                    .or_insert(proj.skill_id);
+            }
+        }
+    }
+
+    // Build uniqueness indices for unambiguous leaf-slug / name fallback.
+    let mut folder_slug_owners: HashMap<String, Vec<String>> = HashMap::new();
+    let mut name_owners: HashMap<String, Vec<String>> = HashMap::new();
     for skill in skills {
         let folder_slug =
             normalize_slug_key(&skill_identity::folder_slug_from_path(&skill.central_path, &skill.name));
+        if !folder_slug.is_empty() {
+            folder_slug_owners
+                .entry(folder_slug)
+                .or_default()
+                .push(skill.id.clone());
+        }
         let name_slug = normalize_slug_key(&skill.name);
-        if let Some(usage) = by_slug.get(&folder_slug).or_else(|| by_slug.get(&name_slug)) {
-            by_skill_id.insert(skill.id.clone(), usage.clone());
+        if !name_slug.is_empty() {
+            name_owners
+                .entry(name_slug)
+                .or_default()
+                .push(skill.id.clone());
         }
     }
+
+    let mut by_skill_id: HashMap<String, HermesUsageSummary> = HashMap::new();
+    for (source_id, skills_dir) in collect_hermes_candidate_dirs(store) {
+        let Some(entries) = read_hermes_dir_usage(&skills_dir) else {
+            continue;
+        };
+        for entry in entries {
+            let rel_lookup = (source_id.clone(), platform_relative_key(&entry.norm_key));
+            let matched_skill_id = deployed_rel_to_skill
+                .get(&rel_lookup)
+                .cloned()
+                .or_else(|| {
+                    folder_slug_owners
+                        .get(&entry.leaf_slug)
+                        .filter(|ids| ids.len() == 1)
+                        .map(|ids| ids[0].clone())
+                })
+                .or_else(|| {
+                    name_owners
+                        .get(&entry.leaf_slug)
+                        .filter(|ids| ids.len() == 1)
+                        .map(|ids| ids[0].clone())
+                });
+
+            let Some(skill_id) = matched_skill_id else {
+                continue;
+            };
+
+            let summary = by_skill_id
+                .entry(skill_id)
+                .or_insert_with(|| HermesUsageSummary {
+                    use_count: 0,
+                    view_count: 0,
+                    last_used_at: None,
+                    last_used_at_ms: None,
+                    profile_count: 0,
+                    sources: Vec::new(),
+                });
+            merge_usage_entry(summary, &source_id, &entry);
+        }
+    }
+
     by_skill_id
 }
 
@@ -348,7 +591,7 @@ pub fn collect_hermes_usage_for_skills(
 mod tests {
     use super::*;
     use crate::core::central_repo;
-    use crate::core::target_registry::DeploymentTargetRecord;
+    use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord};
     use std::sync::MutexGuard;
     use tempfile::{tempdir, TempDir};
 
@@ -386,6 +629,17 @@ mod tests {
         }
     }
 
+    fn create_dir_link_for_test(target: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            junction::create(target, link).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+
     fn insert_hermes_target(store: &SkillStore, id: &str, kind: TargetKind, skills_dir: &Path) {
         let now = Utc::now().timestamp_millis();
         store
@@ -409,6 +663,33 @@ mod tests {
                 updated_at: now,
             })
             .unwrap();
+    }
+
+    fn make_skill(id: &str, name: &str, folder_slug: &str) -> SkillRecord {
+        SkillRecord {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: None,
+            source_type: "git".to_string(),
+            source_ref: Some("https://github.com/acme/repo.git".to_string()),
+            source_ref_resolved: None,
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: central_repo::skills_dir()
+                .join(folder_slug)
+                .to_string_lossy()
+                .to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 0,
+            updated_at: 0,
+            status: "ok".to_string(),
+            update_status: "up_to_date".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        }
     }
 
     #[test]
@@ -435,7 +716,7 @@ mod tests {
         fs::write(
             profile_dir.join(".usage.json"),
             r#"{
-                "systematic-debugging": {
+                "software-development/systematic-debugging": {
                     "use_count": 5,
                     "view_count": 7,
                     "last_used_at": "2026-09-05T19:16:48.913142+00:00"
@@ -484,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn skips_offline_or_stopped_paths_with_zero_filesystem_probes() {
+    fn skips_direct_and_aliased_offline_roots_with_zero_filesystem_probes() {
         let env = test_env();
         let offline_dir = env.home.join("stopped-wsl-hermes");
         fs::create_dir_all(&offline_dir).unwrap();
@@ -493,16 +774,165 @@ mod tests {
             r#"{"secret-skill":{"use_count":99,"view_count":99}}"#,
         )
         .unwrap();
+
+        let alias_dir = env.home.join("aliased-hermes-link");
+        create_dir_link_for_test(&offline_dir, &alias_dir);
+
         insert_hermes_target(
             &env.store,
             "instance:hermes:wsl:stopped",
             TargetKind::AgentInstance,
             &offline_dir,
         );
+        insert_hermes_target(
+            &env.store,
+            "instance:hermes:profile:aliased",
+            TargetKind::AgentInstance,
+            &alias_dir,
+        );
 
-        let _guard = skill_identity::OfflineRootGuard::new(vec![offline_dir.clone()]);
+        let _offline_guard = skill_identity::OfflineRootGuard::new(vec![offline_dir.clone()]);
+        let fs_log = skill_identity::FsAccessLogGuard::start();
         let by_slug = collect_hermes_usage_by_slug(&env.store);
         assert!(!by_slug.contains_key("secret-skill"));
+
+        let canonical_offline = dunce::canonicalize(&offline_dir)
+            .unwrap_or_else(|_| offline_dir.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        for probed in fs_log.snapshot() {
+            let p = probed.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !p.starts_with(&canonical_offline),
+                "usage_signals must never probe inside offline root; probed: {}",
+                probed.display()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_keys_and_ambiguous_slug_protection_attribute_accurately() {
+        let env = test_env();
+        let hermes_dir = env.home.join(".hermes").join("skills");
+        fs::create_dir_all(&hermes_dir).unwrap();
+        insert_hermes_target(&env.store, "global:hermes", TargetKind::GlobalAgent, &hermes_dir);
+
+        // Unique nested skill `creative/ascii-video` -> matches library skill `s-ascii`.
+        let s_ascii = make_skill("s-ascii", "ascii-video", "ascii-video");
+        // Colliding library skills sharing name `"tool"` (different folders `tool-a`, `tool-b`).
+        let s_tool_a = make_skill("s-tool-a", "tool", "tool-a");
+        let s_tool_b = make_skill("s-tool-b", "tool", "tool-b");
+        for s in [&s_ascii, &s_tool_a, &s_tool_b] {
+            env.store.insert_skill(s).unwrap();
+        }
+        // Only `s-tool-a` is deployed at `creative/tool`; `tool` alone is ambiguous!
+        env.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-tool-a".to_string(),
+                skill_id: "s-tool-a".to_string(),
+                target_id: "global:hermes".to_string(),
+                relative_path: "creative/tool".to_string(),
+                target_path: hermes_dir.join("creative/tool").to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        fs::write(
+            hermes_dir.join(".usage.json"),
+            r#"{
+                "creative/ascii-video": { "use_count": 7, "view_count": 9 },
+                "creative/tool": { "use_count": 4, "view_count": 5 },
+                "tool": { "use_count": 99, "view_count": 99 }
+            }"#,
+        )
+        .unwrap();
+
+        let skills = vec![s_ascii, s_tool_a, s_tool_b];
+        let by_skill = collect_hermes_usage_for_skills(&env.store, &skills);
+        assert_eq!(by_skill.get("s-ascii").unwrap().use_count, 7);
+        // `creative/tool` attributed directly via deployment relative_path to s-tool-a.
+        assert_eq!(by_skill.get("s-tool-a").unwrap().use_count, 4);
+        // Unqualified `"tool"` is ambiguous across s-tool-a/s-tool-b so neither gets 99.
+        assert!(!by_skill.contains_key("s-tool-b"));
+    }
+
+    #[test]
+    fn cache_evicts_on_deletion_truncation_and_parse_failure() {
+        let env = test_env();
+        let dir = env.home.join(".hermes").join("skills");
+        fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join(".usage.json");
+
+        // 1. Initial read populates cache.
+        fs::write(&usage, r#"{"alpha":{"use_count":10,"view_count":10}}"#).unwrap();
+        assert_eq!(
+            collect_hermes_usage_by_slug(&env.store)
+                .get("alpha")
+                .unwrap()
+                .use_count,
+            10
+        );
+
+        // 2. Delete file -> cache evicted, returns empty.
+        fs::remove_file(&usage).unwrap();
+        assert!(collect_hermes_usage_by_slug(&env.store).is_empty());
+
+        // 3. Restore same-length content with different count -> must NOT return stale 10.
+        fs::write(&usage, r#"{"alpha":{"use_count":25,"view_count":25}}"#).unwrap();
+        assert_eq!(
+            collect_hermes_usage_by_slug(&env.store)
+                .get("alpha")
+                .unwrap()
+                .use_count,
+            25
+        );
+
+        // 4. Corrupt JSON -> evicts cache and returns empty.
+        fs::write(&usage, "{ broken").unwrap();
+        assert!(collect_hermes_usage_by_slug(&env.store).is_empty());
+
+        // 5. Truncate to empty valid object -> returns empty.
+        fs::write(&usage, "{}").unwrap();
+        assert!(collect_hermes_usage_by_slug(&env.store).is_empty());
+    }
+
+    #[test]
+    fn extreme_numeric_timestamps_do_not_panic_and_preserve_sibling_entries() {
+        let env = test_env();
+        let dir = env.home.join(".hermes").join("skills");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".usage.json"),
+            format!(
+                r#"{{
+                    "min-ts": {{ "use_count": 3, "view_count": 4, "last_used_at": {} }},
+                    "max-ts": {{ "use_count": 2, "view_count": 2, "last_used_at": {} }},
+                    "neg-ts": {{ "use_count": 1, "view_count": 1, "last_used_at": -500 }},
+                    "good-sec": {{ "use_count": 8, "view_count": 9, "last_used_at": 1760000000 }}
+                }}"#,
+                i64::MIN,
+                i64::MAX
+            ),
+        )
+        .unwrap();
+
+        let by_slug = collect_hermes_usage_by_slug(&env.store);
+        assert_eq!(by_slug.get("min-ts").unwrap().use_count, 3);
+        assert_eq!(by_slug.get("min-ts").unwrap().last_used_at, None);
+        assert_eq!(by_slug.get("min-ts").unwrap().last_used_at_ms, None);
+        assert_eq!(by_slug.get("max-ts").unwrap().last_used_at, None);
+        assert_eq!(by_slug.get("neg-ts").unwrap().last_used_at, None);
+        assert_eq!(by_slug.get("good-sec").unwrap().use_count, 8);
+        assert_eq!(
+            by_slug.get("good-sec").unwrap().last_used_at_ms,
+            Some(1_760_000_000_000)
+        );
     }
 
     #[test]
