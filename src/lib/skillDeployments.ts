@@ -13,6 +13,7 @@ export type DeploymentScope = "global" | "shared" | "instance" | "project";
 export type DeploymentFilterMode =
   | "all"
   | "deployed"
+  | "undeployed_in_preset"
   | "dormant"
   | "global"
   | "shared"
@@ -54,6 +55,7 @@ export interface GroupedSkillDeployments {
 
 export interface DeploymentFilterCounts {
   deployed: number;
+  undeployedInPreset: number;
   dormant: number;
   global: number;
   shared: number;
@@ -72,9 +74,20 @@ function leafName(path: string, fallback: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || fallback;
 }
 
+type SkillDeploymentInput = Pick<ManagedSkill, "targets" | "deployments"> & {
+  name?: string;
+};
+
+type SkillDormancyInput = Pick<
+  ManagedSkill,
+  "targets" | "deployments" | "in_any_preset"
+> & {
+  name?: string;
+};
+
 /** Return the skill's unified deployments, falling back to legacy global
  *  `targets` only when `deployments` is omitted (e.g. legacy test fixtures). */
-export function getSkillDeployments(skill: ManagedSkill): SkillDeployment[] {
+export function getSkillDeployments(skill: SkillDeploymentInput): SkillDeployment[] {
   if (Array.isArray(skill.deployments)) {
     return skill.deployments;
   }
@@ -88,7 +101,7 @@ export function getSkillDeployments(skill: ManagedSkill): SkillDeployment[] {
     display_name: target.tool,
     project_id: null,
     project_name: null,
-    relative_path: leafName(target.target_path, skill.name),
+    relative_path: leafName(target.target_path, skill.name ?? target.skill_id),
     target_path: target.target_path,
     mode: target.mode,
     enabled: true,
@@ -125,16 +138,24 @@ export function isNestedRelativePath(relativePath: string): boolean {
 
 /** A skill is Deployed when it has at least one active deployment across
  *  Global, Profile/Instance, OR Project scopes (F7). */
-export function isSkillDeployed(skill: ManagedSkill): boolean {
+export function isSkillDeployed(skill: SkillDeploymentInput): boolean {
   return getSkillDeployments(skill).some(isDeploymentActive);
 }
 
-export function isSkillDormant(skill: ManagedSkill): boolean {
-  return !isSkillDeployed(skill);
+/** A skill is truly Dormant when it has 0 active deployments AND belongs to 0
+ *  direct or inherited presets (Stage 2 Track 4, F19). */
+export function isSkillDormant(skill: SkillDormancyInput): boolean {
+  return !isSkillDeployed(skill) && !skill.in_any_preset;
+}
+
+/** A skill is Undeployed-in-Preset when it has 0 active deployments yet is still
+ *  referenced by at least one direct or inherited preset (Stage 2 Track 4, F19). */
+export function isSkillUndeployedInPreset(skill: SkillDormancyInput): boolean {
+  return !isSkillDeployed(skill) && Boolean(skill.in_any_preset);
 }
 
 export function skillHasActiveScope(
-  skill: ManagedSkill,
+  skill: SkillDeploymentInput,
   scope: DeploymentScope,
 ): boolean {
   return getSkillDeployments(skill).some(
@@ -145,7 +166,7 @@ export function skillHasActiveScope(
 }
 
 export function matchesDeploymentFilter(
-  skill: ManagedSkill,
+  skill: SkillDormancyInput,
   filter: DeploymentFilterMode,
 ): boolean {
   switch (filter) {
@@ -153,6 +174,8 @@ export function matchesDeploymentFilter(
       return true;
     case "deployed":
       return isSkillDeployed(skill);
+    case "undeployed_in_preset":
+      return isSkillUndeployedInPreset(skill);
     case "dormant":
       return isSkillDormant(skill);
     case "global":
@@ -164,9 +187,10 @@ export function matchesDeploymentFilter(
 }
 
 export function countSkillsByDeployment(
-  skills: readonly ManagedSkill[],
+  skills: readonly SkillDormancyInput[],
 ): DeploymentFilterCounts {
   let deployed = 0;
+  let undeployedInPreset = 0;
   let dormant = 0;
   let global = 0;
   let shared = 0;
@@ -189,8 +213,13 @@ export function countSkillsByDeployment(
       else hasProject = true;
     }
 
-    if (hasGlobal || hasShared || hasInstance || hasProject) deployed += 1;
-    else dormant += 1;
+    if (hasGlobal || hasShared || hasInstance || hasProject) {
+      deployed += 1;
+    } else if (skill.in_any_preset) {
+      undeployedInPreset += 1;
+    } else {
+      dormant += 1;
+    }
 
     if (hasGlobal) global += 1;
     if (hasShared) shared += 1;
@@ -198,7 +227,7 @@ export function countSkillsByDeployment(
     if (hasProject) project += 1;
   }
 
-  return { deployed, dormant, global, shared, instance, project };
+  return { deployed, undeployedInPreset, dormant, global, shared, instance, project };
 }
 
 export function groupDeploymentsByScope(

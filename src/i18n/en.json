@@ -2498,5 +2498,36 @@
       "minOverlapMin": "Minimum overlap must be at least 2.",
       "minOverlapMax": "Minimum overlap cannot exceed selected presets ({{max}})."
     }
+  },
+  "curationNote": {
+    "scopeLabel": {
+      "skill": "Curation note",
+      "pack": "Pack note",
+      "preset": "Preset note"
+    },
+    "addButton": "Add curation note…",
+    "editButton": "Edit",
+    "clearButton": "Clear",
+    "saveButton": "Save",
+    "saving": "Saving…",
+    "cancelButton": "Cancel",
+    "editAria": "Edit {{label}}",
+    "clearAria": "Clear {{label}}",
+    "placeholder": "Why you keep this, caveats, or how it fits your setup…",
+    "charCount": "{{count}} / {{max}}",
+    "tooLong": "Note exceeds the {{max}}-character limit.",
+    "saveFailed": "Failed to save curation note.",
+    "clearFailed": "Failed to clear curation note."
+  },
+  "tagFacets": {
+    "groups": {
+      "domain": "Domain",
+      "workflow": "Workflow",
+      "origin": "Origin",
+      "custom": "Custom",
+      "unfaceted": "Unfaceted"
+    },
+    "untagged": "Untagged",
+    "migrateButton": "Organize tags…"
   }
 }

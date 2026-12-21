@@ -13,6 +13,7 @@ import {
   isNestedRelativePath,
   isSkillDeployed,
   isSkillDormant,
+  isSkillUndeployedInPreset,
   matchesDeploymentFilter,
   type SkillDeployment,
 } from "./skillDeployments";
@@ -152,6 +153,7 @@ describe("skillDeployments helpers", () => {
     ]);
     expect(counts).toEqual({
       deployed: 3,
+      undeployedInPreset: 0,
       dormant: 3,
       global: 1,
       shared: 0,
@@ -352,6 +354,7 @@ describe("skillDeployments helpers", () => {
       ])
     ).toEqual({
       deployed: 1,
+      undeployedInPreset: 0,
       dormant: 2,
       global: 0,
       shared: 0,
@@ -389,6 +392,7 @@ describe("skillDeployments helpers", () => {
 
     expect(countSkillsByDeployment([sharedSkill])).toEqual({
       deployed: 1,
+      undeployedInPreset: 0,
       dormant: 0,
       global: 0,
       shared: 1,
@@ -416,5 +420,62 @@ describe("skillDeployments helpers", () => {
     const targets = deriveProjectAgentTargets(linked, []);
     expect(targets).toHaveLength(1);
     expect(targets[0].key).toBe("my-custom-workspace");
+  });
+
+  it("separates true Dormant from Undeployed-in-Preset using in_any_preset (F19)", () => {
+    const deployedInPreset = makeSkill({
+      id: "s-deployed-preset",
+      deployments: [makeDeployment({ target_kind: "global_agent" })],
+      in_any_preset: true,
+    });
+    const undeployedInPreset = makeSkill({
+      id: "s-undeployed-preset",
+      deployments: [],
+      in_any_preset: true,
+    });
+    const trulyDormant = makeSkill({
+      id: "s-truly-dormant",
+      deployments: [],
+      in_any_preset: false,
+    });
+    const legacyNoFlag = makeSkill({
+      id: "s-legacy-dormant",
+      deployments: [],
+    });
+
+    expect(isSkillDeployed(deployedInPreset)).toBe(true);
+    expect(isSkillUndeployedInPreset(deployedInPreset)).toBe(false);
+    expect(isSkillDormant(deployedInPreset)).toBe(false);
+
+    expect(isSkillDeployed(undeployedInPreset)).toBe(false);
+    expect(isSkillUndeployedInPreset(undeployedInPreset)).toBe(true);
+    expect(isSkillDormant(undeployedInPreset)).toBe(false);
+    expect(matchesDeploymentFilter(undeployedInPreset, "undeployed_in_preset")).toBe(true);
+    expect(matchesDeploymentFilter(undeployedInPreset, "dormant")).toBe(false);
+
+    expect(isSkillDormant(trulyDormant)).toBe(true);
+    expect(isSkillUndeployedInPreset(trulyDormant)).toBe(false);
+    expect(matchesDeploymentFilter(trulyDormant, "dormant")).toBe(true);
+    expect(matchesDeploymentFilter(trulyDormant, "undeployed_in_preset")).toBe(false);
+
+    expect(isSkillDormant(legacyNoFlag)).toBe(true);
+    expect(isSkillUndeployedInPreset(legacyNoFlag)).toBe(false);
+
+    expect(
+      countSkillsByDeployment([
+        deployedInPreset,
+        undeployedInPreset,
+        trulyDormant,
+        legacyNoFlag,
+      ]),
+    ).toEqual({
+      deployed: 1,
+      undeployedInPreset: 1,
+      dormant: 2,
+      global: 1,
+      shared: 0,
+      instance: 0,
+      project: 0,
+    });
   });
 });

@@ -2492,5 +2492,36 @@
       "minOverlapMin": "最小重合数必须至少为 2。",
       "minOverlapMax": "最小重合数不能超过所选预设数量（{{max}}）。"
     }
+  },
+  "curationNote": {
+    "scopeLabel": {
+      "skill": "整理备注",
+      "pack": "来源包备注",
+      "preset": "预设备注"
+    },
+    "addButton": "添加整理备注…",
+    "editButton": "编辑",
+    "clearButton": "清除",
+    "saveButton": "保存",
+    "saving": "保存中…",
+    "cancelButton": "取消",
+    "editAria": "编辑{{label}}",
+    "clearAria": "清除{{label}}",
+    "placeholder": "记录保留原因、注意事项或适用场景…",
+    "charCount": "{{count}} / {{max}}",
+    "tooLong": "备注不能超过 {{max}} 个字符。",
+    "saveFailed": "保存整理备注失败。",
+    "clearFailed": "清除整理备注失败。"
+  },
+  "tagFacets": {
+    "groups": {
+      "domain": "领域",
+      "workflow": "流程",
+      "origin": "来源",
+      "custom": "自定义",
+      "unfaceted": "未分类"
+    },
+    "untagged": "无标签",
+    "migrateButton": "整理标签…"
   }
 }
