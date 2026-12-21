@@ -633,10 +633,17 @@
       "switchSuggestion": "A watched upstream still has it. To switch this skill's source to it, run:",
       "keepLocal": "Keep as local skill",
       "keepLocalHint": "Stops tracking the source. Your files, deployments, presets, tags, notes and watched upstreams stay.",
-      "keptLocal": "{{name}} is now a local skill"
+      "keptLocal": "{{name}} is now a local skill",
+      "updateFailedBadge": "Update failed",
+      "checkFailedBadge": "Check failed",
+      "updateFailedHint": "The last update attempt failed. Review the error details below and retry when ready.",
+      "checkFailedHint": "Checking upstream for updates failed. Your local copy is unchanged.",
+      "retryCheck": "Check Update",
+      "retryingCheck": "Checking…"
     },
     "updateActions": {
       "check": "Check",
+      "retryCheck": "Retry",
       "checkAll": "Check All",
       "checkedAll": "Checked all skill updates",
       "update": "Update",
@@ -705,6 +712,31 @@
     "batchSourceGone": "{{count}} skills removed upstream; local copies kept",
     "batchSourceUnreachable": "{{count}} skills could not reach their source repository",
     "batchUpdateFailed": "{{count}} skills failed to refresh",
+    "batchUpdateFailedDetail": "{{count}} skill(s) failed to refresh: {{details}}",
+    "skillUpdateFailed": "Failed to update {{name}}: {{reason}}",
+    "skillCheckFailed": "Failed to check {{name}}: {{reason}}",
+    "relinkFailed": "Failed to relink {{name}}: {{reason}}",
+    "detachFailed": "Failed to detach {{name}}: {{reason}}",
+    "hermesUsageBadge": "Hermes · {{count}}",
+    "hermesUsageTooltip": "Hermes: {{uses}} uses · {{views}} views across {{profiles}} profile(s)",
+    "curationFilters": {
+      "gradeLabel": "Filter by evaluation grade",
+      "allGrades": "All Grades",
+      "ungraded": "Ungraded",
+      "stale": "Stale",
+      "watchLabel": "Filter by watched upstream",
+      "watchAll": "All Watches",
+      "watched": "Watched",
+      "upstreamMoved": "Upstream Moved"
+    },
+    "sort": {
+      "label": "Sort skills",
+      "name": "Name",
+      "updated": "Updated",
+      "grade": "Grade",
+      "hermesUsed": "Hermes Most Used",
+      "dormantFirst": "Dormant First"
+    },
     "deleteSelected": "Delete {{count}}",
     "batchDeleteConfirm": "Delete {{count}} selected skills permanently? This removes their central library files, preset links, and synced agent targets.",
     "batchDeleted": "{{count}} skills deleted",
@@ -1113,7 +1145,8 @@
     "collapse": "Collapse",
     "close": "Close",
     "refresh": "Refresh",
-    "add": "Add"
+    "add": "Add",
+    "expand": "Expand"
   },
   "addFromLibrary": {
     "title": "Add from Library",
@@ -1762,7 +1795,10 @@
       "invalidBudget": "The spend cap must be an amount greater than zero.",
       "saved": "Evaluation settings saved",
       "saveFailed": "Could not save the evaluation settings"
-    }
+    },
+    "authRecoveryTitle": "Runner authentication required",
+    "authRecoveryBody": "Run `{{command}}` in a terminal to sign in, or switch the evaluation runner to {{alternate}}.",
+    "switchRunner": "Switch to {{runner}}"
   },
   "errorBoundary": {
     "title": "Something went wrong",
@@ -1784,8 +1820,10 @@
     "sectionTitle": "Deployments",
     "activeCount": "{{count}} active",
     "dormantBadge": "Dormant",
+    "inPresetBadge": "In Preset",
     "filters": {
       "deployed": "Deployed",
+      "undeployedInPreset": "In Preset",
       "dormant": "Dormant"
     },
     "scope": {
@@ -2270,6 +2308,24 @@
       "unexcludeOnTarget": "Unexclude on Target",
       "loadFailed": "Could not load target binding status.",
       "dormantExclusionBadge": "Excluded (ad-hoc)"
+    },
+    "tabs": {
+      "files": "Files",
+      "aria": "Skill document views"
+    },
+    "status": {
+      "deployed": "Deployed",
+      "undeployedInPreset": "Undeployed (in preset)",
+      "dormant": "Dormant"
+    },
+    "hermesUses": "Hermes: {{count}} uses",
+    "hermesViews": "Hermes: {{count}} views",
+    "aside": {
+      "tags": "Tags"
+    },
+    "files": {
+      "referencedFileMissing": "Referenced file \"{{path}}\" was not found in this skill directory.",
+      "enumerationError": "Could not check \"{{path}}\": {{error}}"
     }
   },
   "presetBindings": {
@@ -2498,5 +2554,111 @@
       "minOverlapMin": "Minimum overlap must be at least 2.",
       "minOverlapMax": "Minimum overlap cannot exceed selected presets ({{max}})."
     }
+  },
+  "curationNote": {
+    "scopeLabel": {
+      "skill": "Curation note",
+      "pack": "Pack note",
+      "preset": "Preset note"
+    },
+    "addButton": "Add curation note…",
+    "editButton": "Edit",
+    "clearButton": "Clear",
+    "saveButton": "Save",
+    "saving": "Saving…",
+    "cancelButton": "Cancel",
+    "editAria": "Edit {{label}}",
+    "clearAria": "Clear {{label}}",
+    "placeholder": "Why you keep this, caveats, or how it fits your setup…",
+    "charCount": "{{count}} / {{max}}",
+    "tooLong": "Note exceeds the {{max}}-character limit.",
+    "loading": "Loading note…",
+    "loadFailed": "Failed to load note.",
+    "retryLoad": "Retry",
+    "saveFailed": "Failed to save curation note.",
+    "clearFailed": "Failed to clear curation note."
+  },
+  "tagFacets": {
+    "groups": {
+      "domain": "Domain",
+      "workflow": "Workflow",
+      "origin": "Origin",
+      "custom": "Custom",
+      "unfaceted": "Unfaceted"
+    },
+    "untagged": "Untagged",
+    "clearSelection": "Clear tags",
+    "migrateButton": "Organize tags…",
+    "migration": {
+      "title": "Organize Tags into Facets",
+      "subtitle": "Preview proposed renames and cleanup before modifying any skill tags.",
+      "dropProfileLabel": "Also drop legacy profile tags (now represented by presets/targets)",
+      "loadingPreview": "Computing tag organization preview…",
+      "previewFailed": "Could not preview tag organization.",
+      "refreshPreview": "Refresh preview",
+      "summaryStats": "Inspected {{tags}} tag(s) · {{skills}} skill(s) affected",
+      "keptCount": "{{count}} already faceted",
+      "noChanges": "All tags are already organized — nothing to change.",
+      "renamesHeading": "Proposed renames ({{count}})",
+      "redundantDropsHeading": "Redundant source tags to remove ({{count}})",
+      "profileDropsHeading": "Legacy profile tags to remove ({{count}})",
+      "affectedSkillsCount": "{{count}} skill(s)",
+      "applyButton": "Apply ({{count}})",
+      "applying": "Applying…",
+      "applyFailed": "Failed to apply tag organization plan.",
+      "appliedToast": "Applied {{applied}} tag change(s) ({{renamed}} renamed, {{deleted}} deleted, {{skipped}} skipped)."
+    }
+  },
+  "packs": {
+    "kind": {
+      "repo": "Repo",
+      "site": "Site",
+      "localImport": "Import",
+      "localFolder": "Local",
+      "unknown": "Unclassified"
+    },
+    "counts": {
+      "deployed": "{{count}} deployed",
+      "inPreset": "{{count}} in preset",
+      "dormant": "{{count}} dormant",
+      "total": "{{count}} total",
+      "hermesUses": "Hermes: {{count}} uses",
+      "hermesUsedSkills": "Hermes: {{count}} used",
+      "errors": "{{count}} errors",
+      "watchedMoved": "{{count}} upstream moved"
+    },
+    "actions": {
+      "selectPack": "Select Pack",
+      "selectDormant": "Select Dormant",
+      "deployPack": "Deploy Pack…"
+    }
+  },
+  "skillFiles": {
+    "count": "{{count}} files",
+    "preview": "Preview",
+    "raw": "Raw",
+    "refresh": "Refresh files",
+    "revealFolder": "Reveal Folder",
+    "loading": "Loading skill files…",
+    "empty": "No files found in this skill directory.",
+    "fileListAria": "Skill files",
+    "listFailed": "Failed to list skill files.",
+    "readFailed": "Failed to read file.",
+    "revealFailed": "Failed to open folder.",
+    "tooLargeTitle": "File is too large to preview inline",
+    "binaryTitle": "Binary file cannot be previewed inline",
+    "unavailableTitle": "Referenced file not found",
+    "unavailableBody": "\"{{path}}\" is not present in this skill directory. Choose an existing file from the list.",
+    "sizeLabel": "Size: {{size}}"
+  },
+  "skillTags": {
+    "saveFailed": "Failed to update tags.",
+    "invalidTag": "Enter a valid tag or facet:value (for example domain:rust).",
+    "removeAria": "Remove tag {{tag}}",
+    "addFirst": "Add tag",
+    "addShort": "Tag",
+    "inputPlaceholder": "domain:rust or tag name…",
+    "inputAria": "Add tag",
+    "addConfirm": "Add"
   }
 }

@@ -3,6 +3,9 @@ import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ManagedSkill } from "../lib/tauri";
 import type { LocalChangeMarker } from "../lib/localChangesApi";
+import type { EvaluationSummary } from "../lib/evaluationApi";
+import type { WatchedMarker } from "../lib/watchedUpstreamsApi";
+import type { HermesUsageSummary } from "../lib/curationApi";
 import type { SkillViewMode } from "../hooks/useSkillViewMode";
 import { cleanup, mount } from "../test-utils/mount";
 import { MySkills } from "./MySkills";
@@ -10,7 +13,11 @@ import { MySkills } from "./MySkills";
 const fixture = vi.hoisted(() => ({
   skills: [] as ManagedSkill[],
   markers: {} as Record<string, LocalChangeMarker>,
+  watchedMarkers: {} as Record<string, WatchedMarker>,
+  evaluationSummaries: {} as Record<string, EvaluationSummary>,
+  hermesUsageSignals: {} as Record<string, HermesUsageSummary>,
   viewMode: "list" as SkillViewMode,
+  grouped: false,
   presets: [
     {
       id: "preset",
@@ -34,10 +41,22 @@ const mocks = vi.hoisted(() => ({
   refreshProjects: vi.fn(),
   refreshManagedSkills: vi.fn(),
   setViewedPresetId: vi.fn(),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastInfo: vi.fn(),
+  toastWarning: vi.fn(),
   lastDetailPanelProps: null as Record<string, unknown> | null,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
+vi.mock("sonner", () => ({
+  toast: {
+    error: mocks.toastError,
+    success: mocks.toastSuccess,
+    info: mocks.toastInfo,
+    warning: mocks.toastWarning,
+  },
+}));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string, options?: Record<string, unknown>) =>
@@ -69,6 +88,8 @@ vi.mock("../context/AppContext", () => {
       activePreset: null,
       detailSkillId: fixture.detailSkillId,
       managedSkills: fixture.skills,
+      evaluationSummaries: fixture.evaluationSummaries,
+      hermesUsageSignals: fixture.hermesUsageSignals,
     };
   };
   return { useApp: getContext, useOptionalApp: getContext };
@@ -78,7 +99,7 @@ vi.mock("../hooks/useSkillViewMode", async () => {
   return {
     useSkillViewMode: () => {
       const [view, setView] = useState(fixture.viewMode);
-      const [grouped, setGrouped] = useState(false);
+      const [grouped, setGrouped] = useState(fixture.grouped);
       return [view, setView, grouped, setGrouped];
     },
   };
@@ -87,7 +108,7 @@ vi.mock("../hooks/useLocalChangeMarkers", () => ({
   useLocalChangeMarkers: () => fixture.markers,
 }));
 vi.mock("../hooks/useWatchedUpstreamMarkers", () => ({
-  useWatchedUpstreamMarkers: () => ({}),
+  useWatchedUpstreamMarkers: () => fixture.watchedMarkers,
 }));
 // The card's more-actions menu renders every action these hooks return.
 vi.mock("../hooks/useEvaluateCardAction", () => ({
@@ -144,6 +165,11 @@ function skill(
     targets: [],
     preset_ids: enabled ? ["preset"] : [],
     tags,
+    pack_key: `repo:github.com/example/${repo}`,
+    pack_label: `example/${repo}`,
+    pack_kind: "repo",
+    curation_note: null,
+    in_any_preset: false,
   };
 }
 
@@ -161,6 +187,10 @@ beforeEach(() => {
     return [];
   });
   fixture.viewMode = "list";
+  fixture.grouped = false;
+  fixture.watchedMarkers = {};
+  fixture.evaluationSummaries = {};
+  fixture.hermesUsageSignals = {};
   fixture.presets = [
     {
       id: "preset",
@@ -219,7 +249,7 @@ describe("MySkills upstream filters with the fork's Edited filter", () => {
   it("combines Edited with channel, tag and source filters without hiding other source choices", async () => {
     const node = await render();
     await click(node.querySelector<HTMLButtonElement>('[data-testid="edited-filter-pill"]')!);
-    await click(button(node, "design"));
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="faceted-tag-pill-design"]')!);
     await click(button(node, "mySkills.sourceFilter.git"));
     expectSkills(node, ["cedar", "willow"]);
 
@@ -288,6 +318,8 @@ describe.each(["grid", "list"] as const)("MySkills %s accessibility", (mode) => 
       last_checked_at: null, last_check_error: null, central_path: `/fixture/${id}`,
       enabled: true, created_at: 0, updated_at: 0, status: "ok", targets: [],
       preset_ids: ["preset"], tags: [],
+      pack_key: "repo:example.com/skills", pack_label: "skills", pack_kind: "repo",
+      curation_note: null, in_any_preset: true,
     }));
     fixture.markers = {};
     fixture.viewMode = mode;
@@ -893,4 +925,462 @@ describe("MySkills preset composition direct vs inherited membership (W3-A)", ()
     expect(mocks.lastDetailPanelProps).not.toHaveProperty("isActivePreset");
     fixture.detailSkillId = null;
   });
+});
+
+describe("MySkills Wave 3 Lane B curation workbench & sm-566 error surfaces", () => {
+  const setSelect = async (select: HTMLSelectElement, value: string) => {
+    await act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+
+  it("distinguishes Deployed, Undeployed-in-Preset (In Preset), and truly Dormant skills across filters and badges", async () => {
+    fixture.viewMode = "grid";
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("sk-deployed", "repo-a", []),
+        in_any_preset: false,
+        deployments: [
+          {
+            id: "dep-1",
+            target_id: "global:codex",
+            target_kind: "global_agent",
+            agent_key: "codex",
+            display_name: "Codex",
+            relative_path: "sk-deployed",
+            target_path: "/codex/sk-deployed",
+            mode: "symlink",
+            enabled: true,
+            status: "ok",
+            synced_at: 1,
+          },
+        ],
+      },
+      {
+        ...skill("sk-in-preset", "repo-a", []),
+        in_any_preset: true,
+        deployments: [],
+      },
+      {
+        ...skill("sk-dormant", "repo-a", []),
+        in_any_preset: false,
+        deployments: [],
+      },
+    ];
+
+    const node = await render();
+
+    expect(node.querySelector('[data-testid="deployment-count-deployed"]')?.textContent).toBe("1");
+    expect(
+      node.querySelector('[data-testid="deployment-count-undeployed_in_preset"]')?.textContent,
+    ).toBe("1");
+    expect(node.querySelector('[data-testid="deployment-count-dormant"]')?.textContent).toBe("1");
+
+    expect(node.querySelectorAll('[data-testid="skill-in-preset-badge"]')).toHaveLength(1);
+    expect(node.querySelectorAll('[data-testid="skill-dormant-badge"]')).toHaveLength(1);
+
+    await click(
+      node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-undeployed_in_preset"]')!,
+    );
+    expectSkills(node, ["sk-in-preset"]);
+
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="deployment-filter-dormant"]')!);
+    expectSkills(node, ["sk-dormant"]);
+  });
+
+  it("filters by evaluation grade (including verdict-only Ungraded and Stale), watch status, and sorts deterministically by Hermes Most Used and Dormant First", async () => {
+    fixture.viewMode = "list";
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      { ...skill("Beta", "repo-a", []), id: "id-beta", updated_at: 20, in_any_preset: false, deployments: [] },
+      { ...skill("alpha", "repo-a", []), id: "id-alpha", updated_at: 30, in_any_preset: true, deployments: [] },
+      {
+        ...skill("Gamma", "repo-a", []),
+        id: "id-gamma",
+        updated_at: 10,
+        in_any_preset: false,
+        deployments: [
+          {
+            id: "dep-g",
+            target_id: "global:codex",
+            target_kind: "global_agent",
+            agent_key: "codex",
+            display_name: "Codex",
+            relative_path: "Gamma",
+            target_path: "/codex/Gamma",
+            mode: "symlink",
+            enabled: true,
+            status: "ok",
+            synced_at: 1,
+          },
+        ],
+      },
+      { ...skill("Delta", "repo-a", []), id: "id-delta", updated_at: 40, in_any_preset: false, deployments: [] },
+    ];
+    fixture.evaluationSummaries = {
+      "id-alpha": {
+        skill_id: "id-alpha",
+        evaluation_id: "ev-a",
+        grade: "A",
+        score_value: 96,
+        score_max: 100,
+        stale: false,
+        finished_at: 100,
+      },
+      "id-beta": {
+        skill_id: "id-beta",
+        evaluation_id: "ev-b",
+        grade: "C",
+        score_value: 72,
+        score_max: 100,
+        stale: true,
+        finished_at: 90,
+      },
+      // Verdict-only evaluation with grade == null must count as Ungraded!
+      "id-gamma": {
+        skill_id: "id-gamma",
+        evaluation_id: "ev-g",
+        grade: null,
+        score_value: null,
+        score_max: null,
+        stale: false,
+        finished_at: 80,
+      },
+    };
+    fixture.watchedMarkers = {
+      "id-alpha": { skill_id: "id-alpha", watch_count: 1, moved_count: 0 },
+      "id-beta": { skill_id: "id-beta", watch_count: 2, moved_count: 1 },
+    };
+    fixture.hermesUsageSignals = {
+      "id-gamma": {
+        use_count: 15,
+        view_count: 20,
+        last_used_at: null,
+        last_used_at_ms: null,
+        profile_count: 2,
+        sources: ["default", "work"],
+      },
+      "id-beta": {
+        use_count: 5,
+        view_count: 8,
+        last_used_at: null,
+        last_used_at_ms: null,
+        profile_count: 1,
+        sources: ["default"],
+      },
+      "id-alpha": {
+        use_count: 5,
+        view_count: 6,
+        last_used_at: null,
+        last_used_at_ms: null,
+        profile_count: 1,
+        sources: ["default"],
+      },
+    };
+
+    const node = await render();
+
+    // Hermes usage pill rendered for skills with use_count > 0.
+    expect(node.querySelector('[data-testid="skill-hermes-usage-id-gamma"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="skill-hermes-usage-id-delta"]')).toBeNull();
+
+    const gradeSelect = node.querySelector<HTMLSelectElement>('[data-testid="eval-grade-filter"]')!;
+    const watchSelect = node.querySelector<HTMLSelectElement>('[data-testid="watch-filter"]')!;
+    const sortSelect = node.querySelector<HTMLSelectElement>('[data-testid="skill-sort-selector"]')!;
+
+    await setSelect(gradeSelect, "A");
+    expectSkills(node, ["alpha"]);
+
+    // Ungraded includes both never-evaluated (Delta) AND verdict-only grade==null (Gamma).
+    await setSelect(gradeSelect, "ungraded");
+    expectSkills(node, ["Gamma", "Delta"]);
+
+    await setSelect(gradeSelect, "stale");
+    expectSkills(node, ["Beta"]);
+
+    await setSelect(gradeSelect, "all");
+    await setSelect(watchSelect, "watched");
+    expectSkills(node, ["alpha", "Beta"]);
+
+    await setSelect(watchSelect, "moved");
+    expectSkills(node, ["Beta"]);
+
+    await setSelect(watchSelect, "all");
+
+    // Sort by Hermes Most Used: Gamma (15), then tie at 5 broken by lowercase name: alpha before Beta, then Delta (0).
+    await setSelect(sortSelect, "hermes_used");
+    const headingsAfterHermes = [...node.querySelectorAll("h3")].map((h) => h.textContent?.trim());
+    expect(headingsAfterHermes).toEqual(["Gamma", "alpha", "Beta", "Delta"]);
+
+    // Sort by Dormant First: truly dormant (Beta, Delta) -> In Preset (alpha) -> Deployed (Gamma).
+    await setSelect(sortSelect, "dormant_first");
+    const headingsAfterDormant = [...node.querySelectorAll("h3")].map((h) => h.textContent?.trim());
+    expect(headingsAfterDormant).toEqual(["Beta", "Delta", "alpha", "Gamma"]);
+  }, 15_000);
+
+  it("groups by canonical pack_key with PackGroupHeader, selects only truly dormant skills, and opens Deploy Pack dialog", async () => {
+    fixture.viewMode = "grid";
+    fixture.grouped = true;
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("p-in-preset", "repo-x", []),
+        pack_key: "repo:github.com/acme/suite",
+        pack_label: "acme/suite",
+        pack_kind: "repo",
+        in_any_preset: true,
+        deployments: [],
+      },
+      {
+        ...skill("p-dormant", "repo-x", []),
+        pack_key: "repo:github.com/acme/suite",
+        pack_label: "acme/suite",
+        pack_kind: "repo",
+        in_any_preset: false,
+        deployments: [],
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "list_skill_packs") {
+        return [
+          {
+            pack_key: "repo:github.com/acme/suite",
+            pack_label: "acme/suite",
+            pack_kind: "repo",
+            total_count: 2,
+            deployed_count: 0,
+            undeployed_count: 2,
+            in_preset_count: 1,
+            dormant_count: 1,
+            error_count: 0,
+            evaluated_count: 0,
+            watched_moved_count: 0,
+            hermes_used_count: 0,
+            curation_note: "Suite note from pack",
+            skill_ids: ["p-in-preset", "p-dormant"],
+          },
+        ];
+      }
+      if (cmd === "get_curation_notes") return [];
+      if (cmd === "list_deployment_targets") return [];
+      if (cmd === "list_target_deploy_descriptors") return [];
+      return [];
+    });
+
+    const node = await render();
+    const header = node.querySelector<HTMLElement>(
+      '[data-testid="pack-group-header-repo:github.com/acme/suite"]',
+    )!;
+    expect(header).not.toBeNull();
+    expect(header.textContent).toContain("Suite note from pack");
+
+    // Select Dormant selects ONLY p-dormant (count 1), never p-in-preset.
+    await click(header.querySelector<HTMLButtonElement>('[data-testid="pack-select-dormant-btn"]')!);
+    expect(node.textContent).toContain('mySkills.selectedCount{"count":1}');
+
+    // Deploy Pack opens BatchTargetDeployDialog for the pack's skills.
+    await click(header.querySelector<HTMLButtonElement>('[data-testid="pack-deploy-btn"]')!);
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+  }, 15_000);
+
+  it("keeps cleared pack curation notes empty instead of resurrecting stale packSummary.curation_note (AGY-W10-W3-1, CODEX-W10-W3-4)", async () => {
+    fixture.viewMode = "grid";
+    fixture.grouped = true;
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("p-clear", "repo-clear", []),
+        pack_key: "repo:github.com/acme/clearable",
+        pack_label: "acme/clearable",
+        pack_kind: "repo",
+        in_any_preset: false,
+        deployments: [],
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "list_skill_packs") {
+        return [
+          {
+            pack_key: "repo:github.com/acme/clearable",
+            pack_label: "acme/clearable",
+            pack_kind: "repo",
+            total_count: 1,
+            deployed_count: 0,
+            undeployed_count: 1,
+            in_preset_count: 0,
+            dormant_count: 1,
+            error_count: 0,
+            evaluated_count: 0,
+            watched_moved_count: 0,
+            hermes_used_count: 0,
+            curation_note: "Stale summary pack note",
+            skill_ids: ["p-clear"],
+          },
+        ];
+      }
+      if (cmd === "get_curation_notes") {
+        return [
+          {
+            schema_version: 1,
+            scope: "pack",
+            target_key: "repo:github.com/acme/clearable",
+            note: "Stale summary pack note",
+            updated_at: 10,
+          },
+        ];
+      }
+      if (cmd === "set_curation_note") return null;
+      return [];
+    });
+
+    const node = await render();
+    const header = node.querySelector<HTMLElement>(
+      '[data-testid="pack-group-header-repo:github.com/acme/clearable"]',
+    )!;
+    expect(header.textContent).toContain("Stale summary pack note");
+
+    // Clear via inline PackGroupHeader CurationNoteEditor -> must NOT fall back to summary note.
+    const clearBtn = [...header.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("curationNote.clearButton"),
+    )!;
+    await click(clearBtn);
+    expect(header.textContent).not.toContain("Stale summary pack note");
+
+    // Now test cross-view event clearing a re-populated note.
+    const { dispatchCurationNotesChanged } = await import("../lib/curationApi");
+    await act(async () => {
+      dispatchCurationNotesChanged({
+        scope: "pack",
+        targetKey: "repo:github.com/acme/clearable",
+        note: "Updated remotely",
+      });
+    });
+    expect(header.textContent).toContain("Updated remotely");
+
+    await act(async () => {
+      dispatchCurationNotesChanged({
+        scope: "pack",
+        targetKey: "repo:github.com/acme/clearable",
+        note: null,
+      });
+    });
+    expect(header.textContent).not.toContain("Updated remotely");
+    expect(header.textContent).not.toContain("Stale summary pack note");
+  }, 15_000);
+
+  it("renders accessible error badges with last_check_error tooltip, Retry button, and informative batch-update failure toast (sm-566)", async () => {
+    fixture.viewMode = "grid";
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("broken-skill", "repo-a", []),
+        update_status: "error",
+        last_check_error: "HTTP 403 rate limit exceeded",
+      },
+      {
+        ...skill("updatable-skill", "repo-a", []),
+        update_status: "update_available",
+        last_check_error: null,
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "check_skill_update") return fixture.skills[0];
+      if (cmd === "batch_update_skills") {
+        return {
+          refreshed: 0,
+          unchanged: 0,
+          held_back: [],
+          failed: ["updatable-skill: https://user:secret@github.com/acme/repo denied"],
+          pinned: [],
+          source_gone: [],
+          source_unreachable: [],
+        };
+      }
+      return [];
+    });
+
+    const node = await render();
+
+    const errorBadge = node.querySelector<HTMLElement>(
+      '[data-testid="skill-error-badge-broken-skill"]',
+    )!;
+    expect(errorBadge).not.toBeNull();
+    expect(errorBadge.title).toBe("HTTP 403 rate limit exceeded");
+    expect(errorBadge.getAttribute("aria-label")).toContain("HTTP 403 rate limit exceeded");
+
+    // Retry button triggers check_skill_update for the failed skill.
+    await click(node.querySelector<HTMLButtonElement>('[data-testid="skill-error-retry-broken-skill"]')!);
+    expect(mocks.invoke).toHaveBeenCalledWith("check_skill_update", {
+      skillId: "broken-skill",
+      force: true,
+    });
+
+    // Batch update failure toast names the failed skill and sanitizes URL credentials.
+    const updateAllBtn = [...node.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+      b.textContent?.includes("mySkills.updateActions.updateAvailable"),
+    )!;
+    await click(updateAllBtn);
+
+    expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    const toastArg = String(mocks.toastError.mock.calls[0][0]);
+    expect(toastArg).toContain("mySkills.batchUpdateFailedDetail");
+    expect(toastArg).toContain("updatable-skill");
+    expect(toastArg).not.toContain("user:secret");
+    expect(toastArg).toContain("***@");
+  }, 15_000);
+
+  it("toasts action-specific skillCheckFailed on failed check retry and hides dead Retry button on uncheckable/source_gone skills (AGY-W10-W3-4)", async () => {
+    fixture.viewMode = "grid";
+    fixture.viewedPresetId = null;
+    fixture.skills = [
+      {
+        ...skill("check-fail-git", "repo-a", []),
+        update_status: "error",
+        last_check_error: "network timeout",
+      },
+      {
+        ...skill("gone-with-err", "repo-a", []),
+        update_status: "source_gone",
+        last_check_error: "404 Not Found",
+      },
+      {
+        ...skill("local-no-ref-err", "repo-a", [], "local"),
+        source_ref: null,
+        update_status: "error",
+        last_check_error: "orphaned check error",
+      },
+    ];
+
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_settings" || cmd === "git_backup_status") return null;
+      if (cmd === "check_skill_update") throw new Error("timeout reaching origin");
+      return [];
+    });
+
+    const node = await render();
+
+    // Checkable git skill shows Retry button and toasts skillCheckFailed (not skillUpdateFailed).
+    const retryBtn = node.querySelector<HTMLButtonElement>(
+      '[data-testid="skill-error-retry-check-fail-git"]',
+    )!;
+    expect(retryBtn).not.toBeNull();
+    await click(retryBtn);
+    expect(mocks.toastError).toHaveBeenCalledTimes(1);
+    expect(String(mocks.toastError.mock.calls[0][0])).toContain("mySkills.skillCheckFailed");
+    expect(String(mocks.toastError.mock.calls[0][0])).not.toContain("mySkills.skillUpdateFailed");
+
+    // source_gone and uncheckable local skill still display error badges but omit Retry-check buttons.
+    expect(node.querySelector('[data-testid="skill-error-badge-gone-with-err"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-retry-gone-with-err"]')).toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-badge-local-no-ref-err"]')).not.toBeNull();
+    expect(node.querySelector('[data-testid="skill-error-retry-local-no-ref-err"]')).toBeNull();
+  }, 15_000);
 });

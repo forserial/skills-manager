@@ -49,6 +49,11 @@ function makeSkill(id: string, name: string, deployments?: ManagedSkill["deploym
     deployments,
     preset_ids: [],
     tags: [],
+    pack_key: "local:lib",
+    pack_label: "lib",
+    pack_kind: "local_folder",
+    curation_note: null,
+    in_any_preset: false,
   };
 }
 

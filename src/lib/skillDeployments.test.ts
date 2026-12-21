@@ -13,6 +13,7 @@ import {
   isNestedRelativePath,
   isSkillDeployed,
   isSkillDormant,
+  isSkillUndeployedInPreset,
   matchesDeploymentFilter,
   type SkillDeployment,
 } from "./skillDeployments";
@@ -40,6 +41,11 @@ function makeSkill(overrides: Partial<ManagedSkill> = {}): ManagedSkill {
     targets: [],
     preset_ids: [],
     tags: [],
+    pack_key: "local:lib",
+    pack_label: "lib",
+    pack_kind: "local_folder",
+    curation_note: null,
+    in_any_preset: false,
     ...overrides,
   };
 }
@@ -152,6 +158,7 @@ describe("skillDeployments helpers", () => {
     ]);
     expect(counts).toEqual({
       deployed: 3,
+      undeployedInPreset: 0,
       dormant: 3,
       global: 1,
       shared: 0,
@@ -352,6 +359,7 @@ describe("skillDeployments helpers", () => {
       ])
     ).toEqual({
       deployed: 1,
+      undeployedInPreset: 0,
       dormant: 2,
       global: 0,
       shared: 0,
@@ -389,6 +397,7 @@ describe("skillDeployments helpers", () => {
 
     expect(countSkillsByDeployment([sharedSkill])).toEqual({
       deployed: 1,
+      undeployedInPreset: 0,
       dormant: 0,
       global: 0,
       shared: 1,
@@ -416,5 +425,100 @@ describe("skillDeployments helpers", () => {
     const targets = deriveProjectAgentTargets(linked, []);
     expect(targets).toHaveLength(1);
     expect(targets[0].key).toBe("my-custom-workspace");
+  });
+
+  it("separates true Dormant from Undeployed-in-Preset using in_any_preset (F19)", () => {
+    const deployedInPreset = makeSkill({
+      id: "s-deployed-preset",
+      deployments: [makeDeployment({ target_kind: "global_agent" })],
+      in_any_preset: true,
+    });
+    const undeployedInPreset = makeSkill({
+      id: "s-undeployed-preset",
+      deployments: [],
+      in_any_preset: true,
+    });
+    const trulyDormant = makeSkill({
+      id: "s-truly-dormant",
+      deployments: [],
+      in_any_preset: false,
+    });
+    const legacyNoFlag = makeSkill({
+      id: "s-legacy-dormant",
+      deployments: [],
+    });
+
+    expect(isSkillDeployed(deployedInPreset)).toBe(true);
+    expect(isSkillUndeployedInPreset(deployedInPreset)).toBe(false);
+    expect(isSkillDormant(deployedInPreset)).toBe(false);
+
+    expect(isSkillDeployed(undeployedInPreset)).toBe(false);
+    expect(isSkillUndeployedInPreset(undeployedInPreset)).toBe(true);
+    expect(isSkillDormant(undeployedInPreset)).toBe(false);
+    expect(matchesDeploymentFilter(undeployedInPreset, "undeployed_in_preset")).toBe(true);
+    expect(matchesDeploymentFilter(undeployedInPreset, "dormant")).toBe(false);
+
+    expect(isSkillDormant(trulyDormant)).toBe(true);
+    expect(isSkillUndeployedInPreset(trulyDormant)).toBe(false);
+    expect(matchesDeploymentFilter(trulyDormant, "dormant")).toBe(true);
+    expect(matchesDeploymentFilter(trulyDormant, "undeployed_in_preset")).toBe(false);
+
+    expect(isSkillDormant(legacyNoFlag)).toBe(true);
+    expect(isSkillUndeployedInPreset(legacyNoFlag)).toBe(false);
+
+    expect(
+      countSkillsByDeployment([
+        deployedInPreset,
+        undeployedInPreset,
+        trulyDormant,
+        legacyNoFlag,
+      ]),
+    ).toEqual({
+      deployed: 1,
+      undeployedInPreset: 1,
+      dormant: 2,
+      global: 1,
+      shared: 0,
+      instance: 0,
+      project: 0,
+    });
+  });
+
+  it("enforces required Wave 10 DTO fields on ManagedSkill at compile time (CODEX-W10-W3-9)", () => {
+    const valid: ManagedSkill = makeSkill({
+      pack_key: "repo:github.com/acme/tools",
+      pack_label: "acme/tools",
+      pack_kind: "repo",
+      curation_note: null,
+      in_any_preset: false,
+    });
+    expect(valid.curation_note).toBeNull();
+    expect(valid.in_any_preset).toBe(false);
+
+    // @ts-expect-error in_any_preset and pack metadata are required on ManagedSkill
+    const missingRequired: ManagedSkill = {
+      id: "missing",
+      name: "missing",
+      description: null,
+      source_type: "local",
+      source_ref: null,
+      source_ref_resolved: null,
+      source_subpath: null,
+      source_branch: null,
+      source_revision: null,
+      remote_revision: null,
+      update_status: "local_only",
+      last_checked_at: null,
+      last_check_error: null,
+      central_path: "/lib/missing",
+      enabled: true,
+      created_at: 0,
+      updated_at: 0,
+      status: "ok",
+      targets: [],
+      preset_ids: [],
+      tags: [],
+    };
+    expect(missingRequired.id).toBe("missing");
   });
 });

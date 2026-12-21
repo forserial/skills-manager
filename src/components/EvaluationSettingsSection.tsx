@@ -222,9 +222,16 @@ export function EvaluationSettingsSection() {
 
         {runners.map((runner) => (
           <div key={runner.key} className={row}>
-            <h3 className={label}>
-              {t("evaluation.settings.binaryLabel", { agent: runner.display_name })}
-            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className={label}>
+                {t("evaluation.settings.binaryLabel", { agent: runner.display_name })}
+              </h3>
+              {runner.experimental && (
+                <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                  {t("evaluation.experimental")}
+                </span>
+              )}
+            </div>
             <p className={desc}>{t("evaluation.settings.binaryDesc")}</p>
             <input
               type="text"

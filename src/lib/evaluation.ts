@@ -22,6 +22,8 @@ export interface EvaluationRunState {
   /** Null until the backend has returned or reported the run id. */
   runId: string | null;
   phase: RunPhase;
+  /** Originating runner key submitted for this run (used to attribute auth errors accurately). */
+  agent?: string | null;
   /** The last MAX_PROGRESS_LINES progress lines, oldest first. */
   lines: string[];
   /** Unix ms, when the user asked for the run. */
@@ -35,7 +37,7 @@ export interface EvaluationRunState {
 export type EvaluationRuns = Record<string, EvaluationRunState>;
 
 export type EvaluationRunAction =
-  | { type: "requested"; skillId: string; at: number }
+  | { type: "requested"; skillId: string; at: number; agent?: string | null }
   | { type: "started"; skillId: string; runId: string }
   | { type: "startFailed"; skillId: string; error: string }
   | { type: "progress"; event: EvaluationProgress; at: number };
@@ -47,8 +49,16 @@ export const isTerminalPhase = (phase: RunPhase) => TERMINAL.has(phase);
 export const isRunActive = (run: EvaluationRunState | undefined | null): boolean =>
   !!run && !isTerminalPhase(run.phase);
 
-function freshRun(at: number, runId: string | null): EvaluationRunState {
-  return { runId, phase: "starting", lines: [], startedAt: at, error: null, evaluationId: null };
+function freshRun(at: number, runId: string | null, agent: string | null = null): EvaluationRunState {
+  return {
+    runId,
+    phase: "starting",
+    agent,
+    lines: [],
+    startedAt: at,
+    error: null,
+    evaluationId: null,
+  };
 }
 
 export function evaluationRunsReducer(
@@ -58,7 +68,10 @@ export function evaluationRunsReducer(
   switch (action.type) {
     case "requested": {
       if (isRunActive(state[action.skillId])) return state;
-      return { ...state, [action.skillId]: freshRun(action.at, null) };
+      return {
+        ...state,
+        [action.skillId]: freshRun(action.at, null, action.agent ?? null),
+      };
     }
     case "started": {
       const run = state[action.skillId];

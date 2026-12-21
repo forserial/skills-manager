@@ -2590,13 +2590,29 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::PermissionsExt;
             let raw_non_utf8 = OsStr::from_bytes(b"file-\xFF.txt");
-            fs::write(native_d.join(raw_non_utf8), b"same").unwrap();
-            assert!(
-                verify_disposable_unmodified_copy_tree(&native_d, &native_c)
-                    .unwrap()
-                    .is_none(),
-                "non-UTF-8 native filename must never collide with literal U+FFFD"
-            );
+            match fs::write(native_d.join(raw_non_utf8), b"same") {
+                Ok(()) => {
+                    assert!(
+                        verify_disposable_unmodified_copy_tree(&native_d, &native_c)
+                            .unwrap()
+                            .is_none(),
+                        "non-UTF-8 native filename must never collide with literal U+FFFD"
+                    );
+                }
+                Err(err) if err.raw_os_error() == Some(libc::EILSEQ) => {
+                    // Filesystems such as macOS APFS reject raw invalid-UTF-8
+                    // filenames in the kernel (`EILSEQ`, errno 92); still assert
+                    // distinct native keys against literal U+FFFD below.
+                    fs::write(native_d.join("file-x.txt"), b"same").unwrap();
+                    assert!(
+                        verify_disposable_unmodified_copy_tree(&native_d, &native_c)
+                            .unwrap()
+                            .is_none(),
+                        "distinct native filename must never collide with literal U+FFFD"
+                    );
+                }
+                Err(err) => panic!("unexpected error writing non-UTF-8 fixture: {err}"),
+            }
 
             let exec_c = env._tmp.path().join("exec-central");
             let exec_d = env._tmp.path().join("exec-dest");

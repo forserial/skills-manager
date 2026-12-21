@@ -21,12 +21,12 @@ import {
   Square,
   GripVertical,
   Circle,
-  ChevronDown,
-  ChevronRight,
   FolderOpen,
   FolderSync,
   FolderTree,
   AlertTriangle,
+  Activity,
+  ArrowUpDown,
   Pencil,
   Share2,
   Tag,
@@ -85,9 +85,17 @@ import {
   groupDeploymentsByScope,
   hasDeploymentWarning,
   isDeploymentActive,
+  isSkillDormant,
+  isSkillUndeployedInPreset,
   matchesDeploymentFilter,
   type DeploymentFilterMode,
 } from "../lib/skillDeployments";
+import {
+  getCurationNotes,
+  listSkillPacks,
+  onCurationNotesChanged,
+  type PackSummaryDto,
+} from "../lib/curationApi";
 import * as api from "../lib/tauri";
 import { getTagColor, pruneStaleTagFilters, UNTAGGED_FILTER } from "../lib/skillTags";
 import type {
@@ -103,11 +111,12 @@ import { buildSkillRows, renderedSkillIds, type SkillListRow } from "../lib/skil
 import { channelsForSkills } from "../lib/skillChannels";
 import { ChannelPills } from "../components/ChannelPills";
 import { SourcePicker } from "../components/SourcePicker";
-import { TagFilterPills } from "../components/TagFilterPills";
+import { FacetedTagFilterBar } from "../components/FacetedTagFilterBar";
+import { PackGroupHeader } from "../components/PackGroupHeader";
 import {
-  buildSourceGroups,
   getSkillSourceInfo,
-  sourceCandidates,
+  type SkillSourceGroup,
+  type SkillSourceKind,
 } from "../lib/skillSource";
 import {
   DndContext,
@@ -190,6 +199,131 @@ function getToolDisplayName(toolKey: string, tools: ToolInfo[]) {
 
 function centralDirName(skill: ManagedSkill) {
   return skill.central_path.split(/[\\/]/).filter(Boolean).pop() || skill.name;
+}
+
+type EvalGradeFilter = "all" | "A" | "B" | "C" | "D" | "F" | "ungraded" | "stale";
+type WatchFilter = "all" | "watched" | "moved";
+type SkillSortMode = "name" | "updated" | "grade" | "hermes_used" | "dormant_first";
+
+function evalGradeRank(grade: string | null | undefined): number {
+  switch (grade?.trim().toUpperCase()) {
+    case "A":
+      return 5;
+    case "B":
+      return 4;
+    case "C":
+      return 3;
+    case "D":
+      return 2;
+    case "F":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+function compareSkillsByNameThenId(a: ManagedSkill, b: ManagedSkill): number {
+  const aName = a.name.toLowerCase();
+  const bName = b.name.toLowerCase();
+  if (aName !== bName) return aName < bName ? -1 : 1;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function dormantSortRank(skill: ManagedSkill): number {
+  if (isSkillDormant(skill)) return 0;
+  if (isSkillUndeployedInPreset(skill)) return 1;
+  return 2;
+}
+
+function sanitizeErrorReason(raw: string): string {
+  return raw
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+)@/gi, "$1***@")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function formatBatchFailureSummary(failed: readonly string[], maxShown = 3): string {
+  const cleaned = failed.map(sanitizeErrorReason).filter(Boolean);
+  if (cleaned.length === 0) return "";
+  const head = cleaned.slice(0, maxShown).join("; ");
+  const remaining = cleaned.length - maxShown;
+  return remaining > 0 ? `${head} (+${remaining})` : head;
+}
+
+function toSkillSourceKind(packKind: string): SkillSourceKind {
+  if (packKind === "repo") return "repo";
+  if (packKind === "site") return "site";
+  if (packKind === "local_import" || packKind === "local_folder" || packKind === "path") {
+    return "path";
+  }
+  return "unknown";
+}
+
+function getCanonicalPackInfo(skill: ManagedSkill): {
+  key: string;
+  label: string | null;
+  packKind: string;
+  sourceKind: SkillSourceKind;
+} {
+  const explicitKey = skill.pack_key?.trim();
+  if (explicitKey) {
+    const packKind = skill.pack_kind?.trim() || "unknown";
+    return {
+      key: explicitKey,
+      label: skill.pack_label?.trim() || (explicitKey === "unknown" ? null : explicitKey),
+      packKind,
+      sourceKind: toSkillSourceKind(packKind),
+    };
+  }
+  const fallback = getSkillSourceInfo(skill);
+  return {
+    key: fallback.key,
+    label: fallback.label,
+    packKind: fallback.kind === "path" ? "local_folder" : fallback.kind,
+    sourceKind: fallback.kind,
+  };
+}
+
+function buildCanonicalPackGroups(skills: ManagedSkill[]): {
+  groups: SkillSourceGroup[];
+  kindByKey: Map<string, string>;
+} {
+  const groups = new Map<string, SkillSourceGroup>();
+  const kindByKey = new Map<string, string>();
+
+  for (const skill of skills) {
+    const info = getCanonicalPackInfo(skill);
+    if (!kindByKey.has(info.key)) {
+      kindByKey.set(info.key, info.packKind);
+    }
+    const existing = groups.get(info.key);
+    if (existing) {
+      existing.count += 1;
+      existing.skills.push(skill);
+    } else {
+      groups.set(info.key, {
+        key: info.key,
+        label: info.label,
+        kind: info.sourceKind,
+        count: 1,
+        skills: [skill],
+      });
+    }
+  }
+
+  const sorted = Array.from(groups.values()).sort((a, b) => {
+    if (a.kind === "unknown" || b.kind === "unknown") {
+      return a.kind === b.kind ? 0 : a.kind === "unknown" ? 1 : -1;
+    }
+    return (
+      b.count - a.count ||
+      (a.label || a.key).localeCompare(b.label || b.key, undefined, {
+        sensitivity: "base",
+      })
+    );
+  });
+
+  return { groups: sorted, kindByKey };
 }
 
 const MAX_FALLBACK_CHAIN_HOPS = 32;
@@ -299,6 +433,7 @@ export function MySkills() {
     closeSkillDetail,
     projects,
     evaluationSummaries,
+    hermesUsageSignals = {},
   } = useApp();
   const evaluateAction = useEvaluateCardAction();
   const { forkAction, dialog: forkDialog } = useForkCardAction();
@@ -320,7 +455,14 @@ export function MySkills() {
   const [tagFilters, setTagFilters] = useState<Set<string>>(new Set());
   const [editedOnly, setEditedOnly] = useState(false); // sm-69q.24
   const [deploymentFilter, setDeploymentFilter] = useState<DeploymentFilterMode>("all");
+  const [evalGradeFilter, setEvalGradeFilter] = useState<EvalGradeFilter>("all");
+  const [watchFilter, setWatchFilter] = useState<WatchFilter>("all");
+  const [sortMode, setSortMode] = useState<SkillSortMode>("name");
   const [allTags, setAllTags] = useState<string[]>([]);
+  const [packSummariesByKey, setPackSummariesByKey] = useState<Record<string, PackSummaryDto>>({});
+  const [packNotesByKey, setPackNotesByKey] = useState<Record<string, string | null>>({});
+  const packDataReqRef = useRef(0);
+  const [packDeploySkillIds, setPackDeploySkillIds] = useState<string[] | null>(null);
   // Tag management from the filter bar (#233): right-click a tag pill to
   // rename (dialog) or delete (confirm). Left-click stays "filter only".
   const [tagMenu, setTagMenu] = useState<{ tag: string; x: number; y: number } | null>(null);
@@ -436,18 +578,92 @@ export function MySkills() {
       .catch(() => setConflictIds(new Set()));
   }, [skills]);
 
-  const refreshAllTags = async () => {
+  const refreshAllTags = useCallback(async () => {
     try {
       const tags = await api.getAllTags();
       setAllTags(tags);
     } catch {
       // not critical
     }
-  };
+  }, []);
 
   useEffect(() => {
-    refreshAllTags();
-  }, [skills]);
+    void refreshAllTags();
+  }, [skills, refreshAllTags]);
+
+  const refreshPackMetadata = useCallback(async () => {
+    const seq = ++packDataReqRef.current;
+    try {
+      const [packs, packNotes] = await Promise.all([
+        listSkillPacks().catch(() => []),
+        getCurationNotes("pack").catch(() => []),
+      ]);
+      if (packDataReqRef.current !== seq) return;
+
+      const summaryMap: Record<string, PackSummaryDto> = {};
+      if (Array.isArray(packs)) {
+        for (const pack of packs) {
+          summaryMap[pack.pack_key] = pack;
+        }
+      }
+      setPackSummariesByKey(summaryMap);
+
+      const noteMap: Record<string, string | null> = {};
+      if (Array.isArray(packNotes)) {
+        for (const record of packNotes) {
+          if (record.scope === "pack" && record.note.trim()) {
+            noteMap[record.target_key] = record.note;
+          }
+        }
+      }
+      if (Array.isArray(packs)) {
+        for (const pack of packs) {
+          if (pack.curation_note?.trim() && !(pack.pack_key in noteMap)) {
+            noteMap[pack.pack_key] = pack.curation_note;
+          }
+        }
+      }
+      setPackNotesByKey(noteMap);
+    } catch {
+      // Best-effort enrichment; pack headers still render from loaded skills.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!groupBySource) return;
+    void refreshPackMetadata();
+  }, [groupBySource, skills, refreshPackMetadata]);
+
+  useEffect(() => {
+    return onCurationNotesChanged((detail) => {
+      if (detail.scope !== "pack") return;
+      if (detail.targetKey && detail.note !== undefined) {
+        const key = detail.targetKey;
+        const nextNote = detail.note ? detail.note : null;
+        packDataReqRef.current += 1;
+        setPackNotesByKey((prev) => ({
+          ...prev,
+          [key]: nextNote,
+        }));
+        setPackSummariesByKey((prev) => {
+          const existing = prev[key];
+          if (!existing) return prev;
+          return {
+            ...prev,
+            [key]: { ...existing, curation_note: nextNote },
+          };
+        });
+        return;
+      }
+      if (groupBySource) {
+        void refreshPackMetadata();
+      }
+    });
+  }, [groupBySource, refreshPackMetadata]);
+
+  const handleTagsMigrated = useCallback(async () => {
+    await Promise.all([refreshManagedSkills(), refreshAllTags()]);
+  }, [refreshManagedSkills, refreshAllTags]);
 
   // Prune tag filters whose pill disappeared (e.g. its last skill was deleted),
   // otherwise a stale filter silently hides everything. An empty skill list
@@ -503,6 +719,8 @@ export function MySkills() {
     sourceSelection.size > 0 ||
     editedOnly ||
     deploymentFilter !== "all" ||
+    evalGradeFilter !== "all" ||
+    watchFilter !== "all" ||
     filterMode !== "all" ||
     membershipFilter !== "all";
   const clearFilters = () => {
@@ -511,6 +729,8 @@ export function MySkills() {
     setTagFilters(new Set());
     setEditedOnly(false);
     setDeploymentFilter("all");
+    setEvalGradeFilter("all");
+    setWatchFilter("all");
     setSourceSelection(new Set());
     setFilterMode("all");
     setMembershipFilter("all");
@@ -535,7 +755,7 @@ export function MySkills() {
     return displayNames;
   }, [skills]);
 
-  const { filtered, sourceOptions, preSelectionSourceGroups } = useMemo(() => {
+  const { filtered, sourceOptions, preSelectionSourceGroups, packKindByKey } = useMemo(() => {
     const result = skills.filter((skill) => {
       const displayName = skillDisplayNames.get(skill.id) || skill.name;
       const matchesSearch = skillSearchMatches(normalizedQuery, [
@@ -559,6 +779,25 @@ export function MySkills() {
 
       if (!matchesDeploymentFilter(skill, deploymentFilter)) return false;
 
+      if (evalGradeFilter !== "all") {
+        const summary = evaluationSummaries[skill.id];
+        const normalizedGrade = summary?.grade?.trim().toUpperCase() || null;
+        if (evalGradeFilter === "ungraded") {
+          // Verdict-only evaluations with `grade == null` count as ungraded.
+          if (normalizedGrade !== null) return false;
+        } else if (evalGradeFilter === "stale") {
+          if (!summary?.stale) return false;
+        } else if (normalizedGrade !== evalGradeFilter) {
+          return false;
+        }
+      }
+
+      if (watchFilter !== "all") {
+        const marker = watchedMarkers[skill.id];
+        if (watchFilter === "watched" && (marker?.watch_count ?? 0) === 0) return false;
+        if (watchFilter === "moved" && (marker?.moved_count ?? 0) === 0) return false;
+      }
+
       if (!viewedPreset) return true;
 
       const isDirect = directSkillIds.has(skill.id);
@@ -574,8 +813,36 @@ export function MySkills() {
       return true;
     });
 
-    // Sort direct skills first (preserving custom order), then inherited-only, then available.
-    if (viewedPreset) {
+    if (sortMode === "updated") {
+      result.sort((a, b) => {
+        if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at;
+        return compareSkillsByNameThenId(a, b);
+      });
+    } else if (sortMode === "grade") {
+      result.sort((a, b) => {
+        const sumA = evaluationSummaries[a.id];
+        const sumB = evaluationSummaries[b.id];
+        const rankDiff = evalGradeRank(sumB?.grade) - evalGradeRank(sumA?.grade);
+        if (rankDiff !== 0) return rankDiff;
+        const scoreDiff = (sumB?.score_value ?? -1) - (sumA?.score_value ?? -1);
+        if (scoreDiff !== 0) return scoreDiff;
+        return compareSkillsByNameThenId(a, b);
+      });
+    } else if (sortMode === "hermes_used") {
+      result.sort((a, b) => {
+        const usesA = hermesUsageSignals[a.id]?.use_count ?? 0;
+        const usesB = hermesUsageSignals[b.id]?.use_count ?? 0;
+        if (usesB !== usesA) return usesB - usesA;
+        return compareSkillsByNameThenId(a, b);
+      });
+    } else if (sortMode === "dormant_first") {
+      result.sort((a, b) => {
+        const rankDiff = dormantSortRank(a) - dormantSortRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        return compareSkillsByNameThenId(a, b);
+      });
+    } else if (viewedPreset) {
+      // Default sort preserves preset tiers and manual drag order when viewing a preset.
       result.sort((a, b) => {
         const aTier = directSkillIds.has(a.id)
           ? 0
@@ -597,38 +864,65 @@ export function MySkills() {
         }
         return a.name.localeCompare(b.name);
       });
+    } else {
+      result.sort(compareSkillsByNameThenId);
     }
 
     // Candidates, and the grouping to reuse below, come from the result
     // *before* the source selection is applied. Otherwise picking a source
     // would remove the others from the menu the user needs in order to switch
     // sources.
-    const groups = buildSourceGroups(result);
-    const candidates = sourceCandidates(result);
+    const { groups, kindByKey } = buildCanonicalPackGroups(result);
+    const candidates = groups.map(({ key, label, count }) => ({ key, label, count }));
 
     if (sourceSelection.size === 0) {
-      return { filtered: result, sourceOptions: candidates, preSelectionSourceGroups: groups };
+      return {
+        filtered: result,
+        sourceOptions: candidates,
+        preSelectionSourceGroups: groups,
+        packKindByKey: kindByKey,
+      };
     }
 
     return {
-      filtered: result.filter((skill) => sourceSelection.has(getSkillSourceInfo(skill).key)),
+      filtered: result.filter((skill) => sourceSelection.has(getCanonicalPackInfo(skill).key)),
       sourceOptions: candidates,
       preSelectionSourceGroups: groups,
+      packKindByKey: kindByKey,
     };
-  }, [skills, skillDisplayNames, normalizedQuery, channelFilters, tagFilters, editedOnly, deploymentFilter, localMarkers, sourceSelection, filterMode, membershipFilter, viewedPreset, directSkillIds, inheritedSkillMap, presetSkillOrder]);
+  }, [
+    skills,
+    skillDisplayNames,
+    normalizedQuery,
+    channelFilters,
+    tagFilters,
+    editedOnly,
+    deploymentFilter,
+    evalGradeFilter,
+    watchFilter,
+    sortMode,
+    evaluationSummaries,
+    watchedMarkers,
+    hermesUsageSignals,
+    localMarkers,
+    sourceSelection,
+    filterMode,
+    membershipFilter,
+    viewedPreset,
+    directSkillIds,
+    inheritedSkillMap,
+    presetSkillOrder,
+  ]);
   const editedCount = useMemo(() => countEdited(skills, localMarkers), [skills, localMarkers]);
   const deploymentCounts = useMemo(() => countSkillsByDeployment(skills), [skills]);
 
   // Without a source selection the groups from above already describe
-  // `filtered`; only a narrowing selection forces a rebuild. That rebuild must
-  // keep the labels of the pre-selection groups: path labels are
-  // disambiguated against the other paths, so a group rebuilt from the
-  // survivors alone would read `skills` again instead of `a/skills`.
+  // `filtered`; only a narrowing selection forces a rebuild.
   const sourceGroups = useMemo(() => {
     if (!groupBySource) return null;
     if (sourceSelection.size === 0) return preSelectionSourceGroups;
     const labels = new Map(preSelectionSourceGroups.map((group) => [group.key, group.label]));
-    return buildSourceGroups(filtered).map((group) => {
+    return buildCanonicalPackGroups(filtered).groups.map((group) => {
       const known = labels.get(group.key);
       return known === undefined ? group : { ...group, label: known };
     });
@@ -672,6 +966,8 @@ export function MySkills() {
       [...sourceSelection].sort(),
       editedOnly,
       deploymentFilter,
+      evalGradeFilter,
+      watchFilter,
       filterMode,
       membershipFilter,
       viewedPreset?.id ?? null,
@@ -680,8 +976,24 @@ export function MySkills() {
       !batchTagDialogOpen &&
       !batchSyncDialogOpen &&
       batchTargetDialogMode === null &&
+      packDeploySkillIds === null &&
       !batchDeleteConfirm,
   });
+
+  const selectSkillIds = useCallback(
+    (ids: readonly string[]) => {
+      if (ids.length === 0) return;
+      const desired = new Set(ids);
+      setIsMultiSelect(true);
+      for (const existingId of selectedIds) {
+        if (!desired.has(existingId)) toggleSelect(existingId);
+      }
+      for (const nextId of desired) {
+        if (!selectedIds.has(nextId)) toggleSelect(nextId);
+      }
+    },
+    [selectedIds, setIsMultiSelect, toggleSelect],
+  );
 
   // Selected skills with no row on screen: the skills of a Source collapsed
   // after they were picked, the ones select-all swept up while collapsed, and
@@ -734,9 +1046,9 @@ export function MySkills() {
     [filtered, viewedPreset]
   );
 
-  // Grouped order is source order, not the preset's order, so dragging would
-  // move a skill to a position the user cannot see.
-  const canDrag = !!viewedPreset && !groupBySource;
+  // Grouped or non-default sorted order differs from preset manual order, so
+  // drag-and-drop stays disabled whenever grouping or an alternate sort is active.
+  const canDrag = !!viewedPreset && !groupBySource && sortMode === "name";
 
   useEffect(() => onBackupStatusChanged(setGitStatus), []);
 
@@ -1016,10 +1328,24 @@ export function MySkills() {
         );
       }
       if (result.failed.length > 0) {
-        toast.error(t("mySkills.batchUpdateFailed", { count: result.failed.length }));
+        const details = formatBatchFailureSummary(result.failed);
+        toast.error(
+          details
+            ? t("mySkills.batchUpdateFailedDetail", {
+                count: result.failed.length,
+                details,
+              })
+            : t("mySkills.batchUpdateFailed", { count: result.failed.length }),
+        );
       }
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(
+        t("mySkills.batchUpdateFailedDetail", {
+          count: refreshableSkills.length,
+          details: reason,
+        }),
+      );
     } finally {
       await refreshManagedSkills();
       setBatchUpdating(false);
@@ -1070,10 +1396,24 @@ export function MySkills() {
         );
       }
       if (result.failed.length > 0) {
-        toast.error(t("mySkills.batchUpdateFailed", { count: result.failed.length }));
+        const details = formatBatchFailureSummary(result.failed);
+        toast.error(
+          details
+            ? t("mySkills.batchUpdateFailedDetail", {
+                count: result.failed.length,
+                details,
+              })
+            : t("mySkills.batchUpdateFailed", { count: result.failed.length }),
+        );
       }
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(
+        t("mySkills.batchUpdateFailedDetail", {
+          count: updatableSkills.length,
+          details: reason,
+        }),
+      );
     } finally {
       await refreshManagedSkills();
       setBatchUpdating(false);
@@ -1114,7 +1454,8 @@ export function MySkills() {
       await api.checkSkillUpdate(skill.id, true);
       await refreshManagedSkills();
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(t("mySkills.skillCheckFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setCheckingSkillId(null);
@@ -1171,7 +1512,8 @@ export function MySkills() {
       }
       await refreshManagedSkills();
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(t("mySkills.skillUpdateFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setUpdatingSkillId(null);
@@ -1206,7 +1548,8 @@ export function MySkills() {
       toast.success(t("mySkills.updateActions.relinked"));
       await refreshManagedSkills();
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(t("mySkills.relinkFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setUpdatingSkillId(null);
@@ -1220,7 +1563,8 @@ export function MySkills() {
       toast.success(t("mySkills.updateActions.detachedSource"));
       await refreshManagedSkills();
     } catch (error: unknown) {
-      toast.error(getErrorMessage(error, t("common.error")));
+      const reason = sanitizeErrorReason(getErrorMessage(error, t("common.error")));
+      toast.error(t("mySkills.detachFailed", { name: skill.name, reason }));
       await refreshManagedSkills();
     } finally {
       setUpdatingSkillId(null);
@@ -1438,7 +1782,16 @@ export function MySkills() {
       ? t("mySkills.updateActions.reimport")
       : t("mySkills.updateActions.update");
 
-  const statusBadge = (skill: ManagedSkill) => {
+  type SkillStatusBadge = {
+    label: string;
+    className: string;
+    title?: string;
+    isError?: boolean;
+    isUpdateBadge?: boolean;
+  };
+
+  const statusBadge = (skill: ManagedSkill): SkillStatusBadge | null => {
+    const errorDetail = skill.last_check_error?.trim() || null;
     if (skill.update_status === "update_available" && skill.pin?.pinned) {
       return {
         label: t("pin.badge"),
@@ -1449,40 +1802,114 @@ export function MySkills() {
       return {
         label: "Update",
         className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
+        isUpdateBadge: true,
       };
     }
     if (skill.update_status === "source_missing") {
       return {
         label: t("mySkills.updateStatus.sourceMissing"),
         className: "bg-red-500/10 text-red-600 dark:text-red-300",
+        title: errorDetail ?? undefined,
       };
     }
     if (skill.update_status === "error") {
       return {
         label: t("mySkills.updateStatus.error"),
         className: "bg-red-500/10 text-red-600 dark:text-red-300",
+        title: errorDetail ?? t("mySkills.updateStatus.error"),
+        isError: true,
       };
     }
     return null;
   };
 
   /** A source state (sm-2eo.4), with the pin beside it when there is one:
-   *  neither may hide the other (owner's decision, detail 2). */
-  const statusBadges = (skill: ManagedSkill) => {
-    const sourceState =
+   *  neither may hide the other (owner's decision, detail 2). Also attaches an
+   *  accessible error badge whenever `last_check_error` is non-empty (sm-566). */
+  const statusBadges = (skill: ManagedSkill): SkillStatusBadge[] => {
+    const errorDetail = skill.last_check_error?.trim() || null;
+    const sourceState: SkillStatusBadge | null =
       skill.update_status === "source_gone"
         ? { label: t("mySkills.updateStatus.sourceGone"), className: "bg-surface-active text-muted" }
         : skill.update_status === "source_unreachable"
           ? {
               label: t("mySkills.updateStatus.sourceUnreachable"),
               className: "bg-amber-500/12 text-amber-600 dark:text-amber-400",
+              title: errorDetail ?? undefined,
+              isError: Boolean(errorDetail),
             }
           : null;
+
+    const result: SkillStatusBadge[] = [];
     if (sourceState && skill.pin?.pinned) {
-      return [sourceState, { label: t("mySkills.updateStatus.pinned"), className: "bg-surface-hover text-muted" }];
+      result.push(sourceState, {
+        label: t("mySkills.updateStatus.pinned"),
+        className: "bg-surface-hover text-muted",
+      });
+    } else {
+      const badge = sourceState ?? statusBadge(skill);
+      if (badge) result.push(badge);
     }
-    const badge = sourceState ?? statusBadge(skill);
-    return badge ? [badge] : [];
+
+    if (errorDetail && !result.some((badge) => badge.isError)) {
+      result.push({
+        label: t("mySkills.updateStatus.error"),
+        className: "bg-red-500/10 text-red-600 dark:text-red-300",
+        title: errorDetail,
+        isError: true,
+      });
+    }
+
+    return result;
+  };
+
+  const renderDormancyStateBadge = (skill: ManagedSkill) => {
+    if (isSkillUndeployedInPreset(skill)) {
+      return (
+        <span
+          data-testid="skill-in-preset-badge"
+          className="inline-flex shrink-0 items-center rounded-full bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+        >
+          {t("deployments.inPresetBadge", { defaultValue: "In Preset" })}
+        </span>
+      );
+    }
+    if (isSkillDormant(skill)) {
+      return (
+        <span
+          data-testid="skill-dormant-badge"
+          className="inline-flex shrink-0 items-center rounded-full bg-surface-hover px-2 py-0.5 text-[11px] font-medium text-muted"
+        >
+          {t("deployments.dormantBadge", { defaultValue: "Dormant" })}
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const renderHermesUsagePill = (skill: ManagedSkill) => {
+    const usage = hermesUsageSignals[skill.id];
+    if (!usage || usage.use_count <= 0) return null;
+    const tooltip = t("mySkills.hermesUsageTooltip", {
+      uses: usage.use_count,
+      views: usage.view_count,
+      profiles: usage.profile_count,
+      defaultValue: "Hermes: {{uses}} uses · {{views}} views across {{profiles}} profile(s)",
+    });
+    return (
+      <span
+        data-testid={`skill-hermes-usage-${skill.id}`}
+        title={tooltip}
+        aria-label={tooltip}
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-violet-500/10 px-2 py-0.5 text-[11px] font-medium text-violet-700 tabular-nums dark:text-violet-300"
+      >
+        <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
+        {t("mySkills.hermesUsageBadge", {
+          count: usage.use_count,
+          defaultValue: "Hermes · {{count}}",
+        })}
+      </span>
+    );
   };
 
   const toggleDeploymentFilter = (mode: Exclude<DeploymentFilterMode, "all">) => {
@@ -1655,7 +2082,12 @@ export function MySkills() {
 
       </div>
 
-      <OrphanedFoldersNotice skills={skills} onAdopted={refreshManagedSkills} />
+      <OrphanedFoldersNotice
+        skills={skills}
+        onAdopted={async () => {
+          await refreshManagedSkills();
+        }}
+      />
 
       {viewedPreset && (
         <PresetCompositionHeader
@@ -1825,6 +2257,16 @@ export function MySkills() {
                     visible: true,
                   },
                   {
+                    mode: "undeployed_in_preset" as const,
+                    label: t("deployments.filters.undeployedInPreset", {
+                      defaultValue: "In Preset",
+                    }),
+                    count: deploymentCounts.undeployedInPreset,
+                    visible:
+                      deploymentCounts.undeployedInPreset > 0 ||
+                      deploymentFilter === "undeployed_in_preset",
+                  },
+                  {
                     mode: "dormant" as const,
                     label: t("deployments.filters.dormant", { defaultValue: "Dormant" }),
                     count: deploymentCounts.dormant,
@@ -1886,11 +2328,87 @@ export function MySkills() {
             </div>
           </>
         )}
+        <span aria-hidden="true" className="mx-0.5 h-3 w-px bg-border-subtle" />
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <select
+            data-testid="eval-grade-filter"
+            aria-label={t("mySkills.curationFilters.gradeLabel", {
+              defaultValue: "Filter by evaluation grade",
+            })}
+            value={evalGradeFilter}
+            onChange={(event) => setEvalGradeFilter(event.target.value as EvalGradeFilter)}
+            className="rounded-lg border border-border-subtle bg-surface px-2 py-0.5 text-[12px] font-medium text-secondary outline-none transition-colors hover:border-border focus:border-accent"
+          >
+            <option value="all">
+              {t("mySkills.curationFilters.allGrades", { defaultValue: "All Grades" })}
+            </option>
+            <option value="A">A</option>
+            <option value="B">B</option>
+            <option value="C">C</option>
+            <option value="D">D</option>
+            <option value="F">F</option>
+            <option value="ungraded">
+              {t("mySkills.curationFilters.ungraded", { defaultValue: "Ungraded" })}
+            </option>
+            <option value="stale">
+              {t("mySkills.curationFilters.stale", { defaultValue: "Stale" })}
+            </option>
+          </select>
+
+          <select
+            data-testid="watch-filter"
+            aria-label={t("mySkills.curationFilters.watchLabel", {
+              defaultValue: "Filter by watched upstream",
+            })}
+            value={watchFilter}
+            onChange={(event) => setWatchFilter(event.target.value as WatchFilter)}
+            className="rounded-lg border border-border-subtle bg-surface px-2 py-0.5 text-[12px] font-medium text-secondary outline-none transition-colors hover:border-border focus:border-accent"
+          >
+            <option value="all">
+              {t("mySkills.curationFilters.watchAll", { defaultValue: "All Watches" })}
+            </option>
+            <option value="watched">
+              {t("mySkills.curationFilters.watched", { defaultValue: "Watched" })}
+            </option>
+            <option value="moved">
+              {t("mySkills.curationFilters.upstreamMoved", { defaultValue: "Upstream Moved" })}
+            </option>
+          </select>
+
+          <div className="inline-flex items-center gap-1 rounded-lg border border-border-subtle bg-surface px-2 py-0.5">
+            <ArrowUpDown className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+            <select
+              data-testid="skill-sort-selector"
+              aria-label={t("mySkills.sort.label", { defaultValue: "Sort skills" })}
+              value={sortMode}
+              onChange={(event) => setSortMode(event.target.value as SkillSortMode)}
+              className="bg-transparent text-[12px] font-medium text-secondary outline-none"
+            >
+              <option value="name">
+                {t("mySkills.sort.name", { defaultValue: "Name" })}
+              </option>
+              <option value="updated">
+                {t("mySkills.sort.updated", { defaultValue: "Updated" })}
+              </option>
+              <option value="grade">
+                {t("mySkills.sort.grade", { defaultValue: "Grade" })}
+              </option>
+              <option value="hermes_used">
+                {t("mySkills.sort.hermesUsed", { defaultValue: "Hermes Most Used" })}
+              </option>
+              <option value="dormant_first">
+                {t("mySkills.sort.dormantFirst", { defaultValue: "Dormant First" })}
+              </option>
+            </select>
+          </div>
+        </div>
+
         {(allTags.length > 0 || hasUntaggedSkill) && (
-          <>
-            <span className="mx-0.5 h-3 w-px bg-border-subtle" />
-            <TagFilterPills
+          <div className="mt-1 w-full">
+            <FacetedTagFilterBar
               tags={allTags}
+              skills={skills}
               selected={tagFilters}
               onToggle={(tag) => setTagFilters(toggleFilter(tagFilters, tag))}
               onClear={() => setTagFilters(new Set())}
@@ -1902,9 +2420,9 @@ export function MySkills() {
                   y: Math.min(event.clientY, window.innerHeight - 90),
                 })
               }
-              className="gap-1"
+              onTagsMigrated={handleTagsMigrated}
             />
-          </>
+          </div>
         )}
       </div>
 
@@ -2019,47 +2537,60 @@ export function MySkills() {
           >
           {sourceRows.map((row) => {
             if (row.kind === "group") {
-              const label = row.group.label || t("mySkills.sourcePicker.unknownSource");
-              const header = (
-                <>
-                  {row.expanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">{label}</span>
-                  <span className="shrink-0 text-[11px] font-medium text-faint">
-                    {row.group.count}
-                  </span>
-                </>
-              );
-              const layout = cn(
-                "flex items-center gap-1.5 rounded-md px-1 py-1.5 text-left text-[12px] font-semibold text-muted",
-                viewMode === "grid" && "col-span-full"
-              );
-
-              // A search forces every source open, so folding is not available
-              // and a toggle would be a button that cannot do anything. It is a
-              // plain row until the query is cleared.
-              if (!row.collapsible) {
-                return (
-                  <div key={`group-${row.group.key}`} className={layout}>
-                    {header}
-                  </div>
-                );
-              }
+              const packSummary = packSummariesByKey[row.group.key] ?? null;
+              const packKind =
+                packSummary?.pack_kind ?? packKindByKey.get(row.group.key) ?? row.group.kind;
+              const packLabel =
+                packSummary?.pack_label ||
+                row.group.label ||
+                t("mySkills.sourcePicker.unknownSource");
+              const packNote = Object.prototype.hasOwnProperty.call(
+                packNotesByKey,
+                row.group.key,
+              )
+                ? packNotesByKey[row.group.key]
+                : (packSummary?.curation_note ?? null);
 
               return (
-                <button
+                <PackGroupHeader
                   key={`group-${row.group.key}`}
-                  onClick={() =>
+                  packKey={row.group.key}
+                  packLabel={packLabel}
+                  packKind={packKind}
+                  summary={packSummary}
+                  skills={row.group.skills}
+                  hermesUsageSignals={hermesUsageSignals}
+                  watchedMarkers={watchedMarkers}
+                  packNote={packNote}
+                  expanded={row.expanded}
+                  collapsible={row.collapsible}
+                  onToggleExpand={() =>
                     setGroupOpen((prev) => ({ ...prev, [row.group.key]: !row.expanded }))
                   }
-                  aria-expanded={row.expanded}
-                  className={cn(layout, "transition-colors hover:bg-surface-hover hover:text-secondary")}
-                >
-                  {header}
-                </button>
+                  onSelectPack={selectSkillIds}
+                  onSelectDormant={selectSkillIds}
+                  onDeployPack={(ids) => {
+                    if (ids.length === 0) return;
+                    setPackDeploySkillIds(ids);
+                    setBatchTargetDialogMode("deploy");
+                  }}
+                  onNoteSaved={(key, saved) => {
+                    const nextNote = saved ? saved : null;
+                    setPackNotesByKey((prev) => ({
+                      ...prev,
+                      [key]: nextNote,
+                    }));
+                    setPackSummariesByKey((prev) => {
+                      const existing = prev[key];
+                      if (!existing) return prev;
+                      return {
+                        ...prev,
+                        [key]: { ...existing, curation_note: nextNote },
+                      };
+                    });
+                  }}
+                  className={cn(viewMode === "grid" && "col-span-full")}
+                />
               );
             }
 
@@ -2074,11 +2605,23 @@ export function MySkills() {
               inheritedInfo?.via_chains?.[0]?.[0]?.name ??
               "";
             const badges = statusBadges(skill);
+            const hasListError =
+              skill.update_status === "error" || Boolean(skill.last_check_error?.trim());
+            const canRetryListCheck =
+              hasListError &&
+              skill.update_status !== "source_gone" &&
+              (skill.source_type === "git" ||
+                skill.source_type === "skillssh" ||
+                skill.source_type === "well-known" ||
+                Boolean(skill.source_ref?.trim()));
             const hasUpdate =
               skill.update_status === "update_available" && canRefresh(skill);
             // The header pill is hidden in multi-select, so the body badge has to
             // take over — otherwise the update state vanishes entirely.
             const showUpdatePill = hasUpdate && !isMultiSelect;
+            const visibleCardBadges = showUpdatePill
+              ? badges.filter((badge) => !badge.isUpdateBadge)
+              : badges;
             const isMissingLocalSource =
               skill.update_status === "source_missing"
               && (skill.source_type === "local" || skill.source_type === "import");
@@ -2229,11 +2772,13 @@ export function MySkills() {
                     <p className="text-[13px] leading-[18px] text-muted truncate">
                       {skill.description || "—"}
                     </p>
-                    {((badges.length > 0 && !showUpdatePill) || conflictIds.has(skill.id) || evaluationSummaries[skill.id] || localMarkers[skill.id] || !!watchedMarkers[skill.id]?.moved_count) && (
+                    {(visibleCardBadges.length > 0 || conflictIds.has(skill.id) || evaluationSummaries[skill.id] || localMarkers[skill.id] || !!watchedMarkers[skill.id]?.moved_count || (hermesUsageSignals[skill.id]?.use_count ?? 0) > 0 || isSkillUndeployedInPreset(skill) || isSkillDormant(skill)) && (
                       <div className="mt-2 flex flex-wrap items-center gap-1.5">
                         <EvaluationGradeBadge summary={evaluationSummaries[skill.id]} />
                         <LocalChangeMarker marker={localMarkers[skill.id]} />
                         <WatchedUpstreamMarker marker={watchedMarkers[skill.id]} />
+                        {renderHermesUsagePill(skill)}
+                        {renderDormancyStateBadge(skill)}
                         {conflictIds.has(skill.id) && (
                           <button
                             onClick={(e) => { e.stopPropagation(); navigate("/backup"); }}
@@ -2243,17 +2788,53 @@ export function MySkills() {
                             {t("mySkills.needsAttention")}
                           </button>
                         )}
-                        {!showUpdatePill && badges.map((badge) => (
+                        {visibleCardBadges.map((badge) => (
                           <span
                             key={badge.label}
+                            data-testid={badge.isError ? `skill-error-badge-${skill.id}` : undefined}
+                            role={badge.isError ? "status" : undefined}
+                            title={badge.title}
+                            aria-label={
+                              badge.isError && badge.title
+                                ? `${badge.label}: ${badge.title}`
+                                : undefined
+                            }
                             className={cn(
-                              "rounded-full px-2 py-0.5 text-[13px] font-medium",
+                              "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[12px] font-medium",
                               badge.className
                             )}
                           >
+                            {badge.isError && (
+                              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            )}
                             {badge.label}
                           </span>
                         ))}
+                        {canRetryListCheck && !isMultiSelect && (
+                          <button
+                            type="button"
+                            data-testid={`skill-error-retry-${skill.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCheckUpdate(skill);
+                            }}
+                            disabled={checkingSkillId === skill.id}
+                            title={t("mySkills.updateActions.retryCheck", {
+                              defaultValue: "Retry check",
+                            })}
+                            className="inline-flex items-center gap-1 rounded-full border border-border-subtle px-2 py-0.5 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={cn(
+                                "h-2.5 w-2.5",
+                                checkingSkillId === skill.id && "animate-spin",
+                              )}
+                            />
+                            {t("mySkills.updateActions.retryCheck", {
+                              defaultValue: "Retry",
+                            })}
+                          </button>
+                        )}
                         {isMissingLocalSource && (
                           <>
                             <button
@@ -2476,7 +3057,7 @@ export function MySkills() {
                       {t("mySkills.needsAttention")}
                     </button>
                   )}
-                  {hasUpdate && !isMultiSelect ? (
+                  {hasUpdate && !isMultiSelect && (
                     <button
                       onClick={(e) => { e.stopPropagation(); handleRefreshSkill(skill); }}
                       disabled={updatingSkillId === skill.id}
@@ -2486,20 +3067,59 @@ export function MySkills() {
                       <RotateCcw className={cn("h-2.5 w-2.5", updatingSkillId === skill.id && "animate-spin")} />
                       {t("mySkills.updateActions.update")}
                     </button>
-                  ) : badges.map((badge) => (
+                  )}
+                  {visibleCardBadges.map((badge) => (
                     <span
                       key={badge.label}
+                      data-testid={badge.isError ? `skill-error-badge-${skill.id}` : undefined}
+                      role={badge.isError ? "status" : undefined}
+                      title={badge.title}
+                      aria-label={
+                        badge.isError && badge.title
+                          ? `${badge.label}: ${badge.title}`
+                          : undefined
+                      }
                       className={cn(
-                        "rounded-full px-2 py-0.5 text-[12px] font-medium",
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[12px] font-medium",
                         badge.className
                       )}
                     >
+                      {badge.isError && (
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      )}
                       {badge.label}
                     </span>
                   ))}
+                  {canRetryListCheck && !isMultiSelect && (
+                    <button
+                      type="button"
+                      data-testid={`skill-error-retry-${skill.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleCheckUpdate(skill);
+                      }}
+                      disabled={checkingSkillId === skill.id}
+                      title={t("mySkills.updateActions.retryCheck", {
+                        defaultValue: "Retry check",
+                      })}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border-subtle px-2 py-0.5 text-[11px] font-medium text-secondary transition-colors hover:bg-surface-hover disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "h-2.5 w-2.5",
+                          checkingSkillId === skill.id && "animate-spin",
+                        )}
+                      />
+                      {t("mySkills.updateActions.retryCheck", {
+                        defaultValue: "Retry",
+                      })}
+                    </button>
+                  )}
                   <EvaluationGradeBadge summary={evaluationSummaries[skill.id]} />
                   <LocalChangeMarker marker={localMarkers[skill.id]} />
                   <WatchedUpstreamMarker marker={watchedMarkers[skill.id]} />
+                  {renderHermesUsagePill(skill)}
+                  {renderDormancyStateBadge(skill)}
                   {renderNonGlobalScopeBadges(skill)}
                   <SyncDots
                     skill={skill}
@@ -2618,6 +3238,10 @@ export function MySkills() {
         tools={tools}
         projects={projects}
         onProjectsChanged={refreshProjects}
+        allTags={allTags}
+        hermesUsage={
+          selectedSkill ? (hermesUsageSignals[selectedSkill.id] ?? null) : null
+        }
       />
 
       <HeldUpdateDialog
@@ -2764,8 +3388,15 @@ export function MySkills() {
       <BatchTargetDeployDialog
         open={batchTargetDialogMode !== null}
         initialMode={batchTargetDialogMode ?? "deploy"}
-        skills={skills.filter((s) => selectedIds.has(s.id))}
-        onClose={() => setBatchTargetDialogMode(null)}
+        skills={
+          packDeploySkillIds !== null
+            ? skills.filter((s) => packDeploySkillIds.includes(s.id))
+            : skills.filter((s) => selectedIds.has(s.id))
+        }
+        onClose={() => {
+          setBatchTargetDialogMode(null);
+          setPackDeploySkillIds(null);
+        }}
         onDeployed={() => {
           void refreshManagedSkills();
         }}

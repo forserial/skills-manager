@@ -99,7 +99,12 @@ export function useEvaluationRuns(skills: readonly ManagedSkill[]): EvaluationCo
   }, [refreshEvaluationSummaries]);
 
   const startEvaluation = useCallback(async (skillId: string, options?: EvaluateOptions) => {
-    dispatch({ type: "requested", skillId, at: Date.now() });
+    dispatch({
+      type: "requested",
+      skillId,
+      at: Date.now(),
+      agent: options?.agent ?? null,
+    });
     try {
       const runId = await api.startSkillEvaluation(skillId, options);
       dispatch({ type: "started", skillId, runId });

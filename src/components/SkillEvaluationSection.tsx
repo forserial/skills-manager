@@ -58,6 +58,27 @@ const expandedSkills = new Set<string>();
 const pillClass =
   "inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border-subtle bg-bg-secondary px-2 py-1 text-[12px] text-muted";
 
+function isAuthFailureMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("authentication_failed") ||
+    lower.includes("authentication failed") ||
+    lower.includes("not signed in") ||
+    lower.includes("not logged in") ||
+    lower.includes("claude auth login") ||
+    lower.includes("codex login") ||
+    lower.includes("401 unauthorized") ||
+    lower.includes("unauthorized") ||
+    lower.includes("credentials were rejected") ||
+    lower.includes("oauth")
+  );
+}
+
+function runnerSignInCommand(agentKey: string): string {
+  return agentKey === "codex" ? "codex login" : "claude auth login";
+}
+
 function StalePill({ title }: { title: string }) {
   const { t } = useTranslation();
   return (
@@ -105,6 +126,7 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
   const [configuredAgent, setConfiguredAgent] = useState<string | null>(null);
   const [configuredEvaluator, setConfiguredEvaluator] = useState<string | null>(null);
   const [agentChoice, setAgentChoice] = useState<string | null>(null);
+  const [lastSubmittedAgent, setLastSubmittedAgent] = useState<string | null>(null);
   const [evaluatorChoice, setEvaluatorChoice] = useState<string | null>(null);
   const [records, setRecords] = useState<EvaluationRecord[] | null>(null);
   const [historyFailed, setHistoryFailed] = useState(false);
@@ -173,9 +195,30 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
   const bySubject = runsBySubject(records);
   const latestSucceeded = bySubject.library;
   const lastRunFailed = !active && latest && latest.status !== "succeeded" ? latest : null;
+  const failedErrorText = !active && run?.error ? run.error : lastRunFailed?.error ?? null;
+  // Bind auth-failure attribution strictly to the originating runner (never the
+  // mutable dropdown selection) so switching runners never flips the error banner
+  // to blame the newly selected runner (`AGY-W10-W3-2`, `CODEX-W10-W3-6`).
+  const failedAgentKey =
+    !active && run?.error
+      ? (run.agent ??
+          lastSubmittedAgent ??
+          (run.evaluationId
+            ? records?.find((record) => record.id === run.evaluationId)?.agent
+            : null) ??
+          lastRunFailed?.agent ??
+          (failedErrorText?.toLowerCase().includes("codex") ? "codex" : "claude_code"))
+      : (lastRunFailed?.agent ?? "claude_code");
+  const showAuthRecovery = !active && isAuthFailureMessage(failedErrorText);
+  const alternateRunner =
+    runners?.find((runner) => runner.key !== failedAgentKey && Boolean(runner.binary)) ??
+    runners?.find((runner) => runner.key !== failedAgentKey) ??
+    null;
+  const alreadySwitchedAway = Boolean(agent && agent !== failedAgentKey);
 
   const handleEvaluate = (incoming = false) => {
     setExpanded(true);
+    setLastSubmittedAgent(agent || null);
     startEvaluation(skill.id, {
       agent: agent || null,
       evaluator: evaluator || null,
@@ -374,6 +417,48 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
                 error: lastRunFailed.error ?? "",
               })}
             </p>
+          )}
+
+          {showAuthRecovery && (
+            <div
+              role="alert"
+              data-testid="evaluation-auth-recovery"
+              className="space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2.5 text-[12px] text-amber-700 dark:text-amber-300"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">
+                    {t("evaluation.authRecoveryTitle", {
+                      defaultValue: "Runner authentication required",
+                    })}
+                  </p>
+                  <p className="break-words">
+                    {t("evaluation.authRecoveryBody", {
+                      defaultValue:
+                        "Run `{{command}}` in a terminal to sign in, or switch the evaluation runner to {{alternate}}.",
+                      command: runnerSignInCommand(failedAgentKey),
+                      alternate: alternateRunner?.display_name ?? "Codex CLI",
+                    })}
+                  </p>
+                </div>
+              </div>
+              {alternateRunner && !alreadySwitchedAway && (
+                <div>
+                  <button
+                    type="button"
+                    data-testid="evaluation-switch-runner-btn"
+                    onClick={() => setAgentChoice(alternateRunner.key)}
+                    className="rounded-md border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-primary transition-colors hover:bg-surface-hover"
+                  >
+                    {t("evaluation.switchRunner", {
+                      defaultValue: "Switch to {{runner}}",
+                      runner: alternateRunner.display_name,
+                    })}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {bySubject.incoming?.result && (

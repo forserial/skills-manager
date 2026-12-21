@@ -8,6 +8,18 @@ import { applyTextSize } from "../lib/textScale";
 import { toast } from "sonner";
 import { useEvaluationRuns, type EvaluationContextState } from "./useEvaluationRuns";
 import { onPresetBindingsChanged } from "../lib/presetStatus";
+import {
+  getHermesUsageSignals,
+  onCurationNotesChanged,
+  type HermesUsageSummary,
+} from "../lib/curationApi";
+
+function normalizeUsageSignals(raw: unknown): Record<string, HermesUsageSummary> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {};
+  }
+  return raw as Record<string, HermesUsageSummary>;
+}
 
 interface AppState extends EvaluationContextState {
   presets: Preset[];
@@ -18,6 +30,8 @@ interface AppState extends EvaluationContextState {
   tools: ToolInfo[];
   managedSkills: ManagedSkill[];
   projects: Project[];
+  /** Non-waking Hermes usage summaries keyed by skill id (loaded asynchronously). */
+  hermesUsageSignals: Record<string, HermesUsageSummary>;
   loading: boolean;
   appError: string | null;
   helpOpen: boolean;
@@ -29,8 +43,9 @@ interface AppState extends EvaluationContextState {
   refreshAppData: () => Promise<void>;
   refreshPresets: () => Promise<void>;
   refreshTools: () => Promise<void>;
-  refreshManagedSkills: () => Promise<void>;
+  refreshManagedSkills: () => Promise<boolean>;
   refreshProjects: () => Promise<void>;
+  refreshHermesUsageSignals: () => Promise<void>;
   setViewedPresetId: (id: string) => void;
   applyPresetToDefault: (id: string) => Promise<void>;
   clearAppError: () => void;
@@ -64,6 +79,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [managedSkills, setManagedSkills] = useState<ManagedSkill[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [hermesUsageSignals, setHermesUsageSignals] = useState<Record<string, HermesUsageSummary>>({});
   const [loading, setLoading] = useState(true);
   const [appError, setAppError] = useState<string | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -73,6 +89,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const appUpdateCheckedRef = useRef(false);
   const lastUpdateNotificationRef = useRef<string | null>(null);
   const lastActivePresetIdRef = useRef<string | null>(null);
+  const hermesUsageReqRef = useRef(0);
+  const skillsFetchSeqRef = useRef(0);
+  const skillsCommittedSeqRef = useRef(0);
+  const pendingSkillNotePatchesRef = useRef<
+    Map<string, { note: string | null; atSeq: number }>
+  >(new Map());
   const evaluation = useEvaluationRuns(managedSkills);
 
   const setTranslatedError = useCallback((key: string) => {
@@ -136,18 +158,67 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const refreshManagedSkills = useCallback(async () => {
+  // Load non-waking Hermes usage signals out-of-band so initial skill paint is never blocked.
+  const refreshHermesUsageSignals = useCallback(async () => {
+    const seq = ++hermesUsageReqRef.current;
+    try {
+      const raw = await getHermesUsageSignals();
+      if (hermesUsageReqRef.current !== seq) return;
+      setHermesUsageSignals(normalizeUsageSignals(raw));
+    } catch (e) {
+      if (hermesUsageReqRef.current !== seq) return;
+      console.error("Failed to load Hermes usage signals:", e);
+      setHermesUsageSignals({});
+    }
+  }, []);
+
+  const commitManagedSkillsSnapshot = useCallback(
+    (reqSeq: number, fetchedSkills: ManagedSkill[]): ManagedSkill[] | null => {
+      if (reqSeq < skillsCommittedSeqRef.current) {
+        return null;
+      }
+      skillsCommittedSeqRef.current = reqSeq;
+
+      const patches = pendingSkillNotePatchesRef.current;
+      for (const [skillId, patch] of patches.entries()) {
+        if (patch.atSeq <= reqSeq) {
+          patches.delete(skillId);
+        }
+      }
+
+      const mergedSkills =
+        patches.size === 0
+          ? fetchedSkills
+          : fetchedSkills.map((skill) => {
+              const patch = patches.get(skill.id);
+              return patch ? { ...skill, curation_note: patch.note } : skill;
+            });
+
+      setManagedSkills(mergedSkills);
+      return mergedSkills;
+    },
+    [],
+  );
+
+  const refreshManagedSkills = useCallback(async (): Promise<boolean> => {
+    const reqSeq = ++skillsFetchSeqRef.current;
+    let committed = false;
     try {
       const skills = await api.getManagedSkills();
-      setManagedSkills(skills);
-      setAppError(null);
+      const merged = commitManagedSkillsSnapshot(reqSeq, skills);
+      if (merged !== null) {
+        setAppError(null);
+      }
+      committed = skillsCommittedSeqRef.current >= reqSeq;
     } catch (e) {
       console.error("Failed to load managed skills:", e);
       setTranslatedError("common.skills");
+      committed = skillsCommittedSeqRef.current >= reqSeq;
     }
     // Managed skill changes affect project sync health badges
     refreshProjects();
-  }, [setTranslatedError, refreshProjects]);
+    return committed;
+  }, [commitManagedSkillsSnapshot, setTranslatedError, refreshProjects]);
 
   const refreshAppData = useCallback(async () => {
     setLoading(true);
@@ -213,6 +284,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void refreshPresets();
     });
   }, [refreshPresets]);
+
+  useEffect(() => {
+    void refreshHermesUsageSignals();
+  }, [managedSkills, refreshHermesUsageSignals]);
+
+  useEffect(() => {
+    return onCurationNotesChanged((detail) => {
+      if (detail.scope !== "skill") return;
+      if (detail.targetKey && detail.note !== undefined) {
+        const atSeq = ++skillsFetchSeqRef.current;
+        const nextNote = detail.note ?? null;
+        pendingSkillNotePatchesRef.current.set(detail.targetKey, {
+          note: nextNote,
+          atSeq,
+        });
+        setManagedSkills((prev) =>
+          prev.map((skill) =>
+            skill.id === detail.targetKey
+              ? { ...skill, curation_note: nextNote }
+              : skill,
+          ),
+        );
+      }
+      void refreshManagedSkills();
+    });
+  }, [refreshManagedSkills]);
 
   useEffect(() => {
     async function init() {
@@ -389,6 +486,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       (async () => {
         try {
           await api.checkAllSkillUpdates(false);
+          let reqSeq = ++skillsFetchSeqRef.current;
           let skills = await api.getManagedSkills();
 
           const autoUpdate = await api
@@ -404,6 +502,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               .map((s) => s.id);
             if (ids.length > 0) {
               const result = await api.batchUpdateSkills(ids);
+              reqSeq = ++skillsFetchSeqRef.current;
               skills = await api.getManagedSkills();
               if (result.refreshed > 0) {
                 toast.success(
@@ -429,14 +528,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
                   i18n.t("mySkills.autoUpdateFailed", {
                     count: result.failed.length,
                   }),
-                  { id: AUTO_UPDATE_FAILED_TOAST_ID }
+                  {
+                    id: AUTO_UPDATE_FAILED_TOAST_ID,
+                    description: result.failed.slice(0, 3).join("; "),
+                  }
                 );
               }
             }
           }
 
-          setManagedSkills(skills);
-          notifyUpdatableSkills(skills);
+          const committed = commitManagedSkillsSnapshot(reqSeq, skills);
+          if (committed) {
+            notifyUpdatableSkills(committed);
+          }
           api.setSettings("auto_update_last_run_at", new Date().toISOString())
             .catch(() => {});
         } catch (err) {
@@ -454,10 +558,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // tray "check for updates" action finishes.
   useEffect(() => {
     const unlistenPromise = listen("skills-auto-updated", async () => {
+      const reqSeq = ++skillsFetchSeqRef.current;
       try {
         const skills = await api.getManagedSkills();
-        setManagedSkills(skills);
-        notifyUpdatableSkills(skills);
+        const committed = commitManagedSkillsSnapshot(reqSeq, skills);
+        if (committed) {
+          notifyUpdatableSkills(committed);
+        }
       } catch (error) {
         console.error("Failed to refresh after skills-auto-updated:", error);
       }
@@ -469,7 +576,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           console.error("Failed to unlisten skills-auto-updated:", error);
         });
     };
-  }, [notifyUpdatableSkills]);
+  }, [commitManagedSkillsSnapshot, notifyUpdatableSkills]);
 
   return (
     <AppContext.Provider
@@ -480,6 +587,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         tools,
         managedSkills,
         projects,
+        hermesUsageSignals,
         loading,
         appError,
         helpOpen,
@@ -491,6 +599,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         refreshTools,
         refreshManagedSkills,
         refreshProjects,
+        refreshHermesUsageSignals,
         setViewedPresetId,
         applyPresetToDefault: handleApplyPresetToDefault,
         clearAppError: () => setAppError(null),

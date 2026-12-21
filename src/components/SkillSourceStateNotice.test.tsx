@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { keepSkillAsLocal, type ManagedSkill } from "../lib/tauri";
+import { checkSkillUpdate, keepSkillAsLocal, type ManagedSkill } from "../lib/tauri";
 import { SkillSourceStateNotice } from "./SkillSourceStateNotice";
 
 const { toast, refreshManagedSkills } = vi.hoisted(() => ({
@@ -11,10 +11,18 @@ const { toast, refreshManagedSkills } = vi.hoisted(() => ({
   refreshManagedSkills: vi.fn(async () => {}),
 }));
 
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) =>
+      typeof opts?.defaultValue === "string" ? opts.defaultValue : key,
+  }),
+}));
 vi.mock("sonner", () => ({ toast }));
 vi.mock("../context/AppContext", () => ({ useApp: () => ({ refreshManagedSkills }) }));
-vi.mock("../lib/tauri", () => ({ keepSkillAsLocal: vi.fn(async () => ({})) }));
+vi.mock("../lib/tauri", () => ({
+  keepSkillAsLocal: vi.fn(async () => ({})),
+  checkSkillUpdate: vi.fn(async () => ({})),
+}));
 
 const gitSkill: ManagedSkill = {
   id: "gone-id", name: "gone", description: null, source_type: "git",
@@ -23,6 +31,8 @@ const gitSkill: ManagedSkill = {
   update_status: "source_gone", last_checked_at: null, last_check_error: null,
   central_path: "/fixture/gone", enabled: true, created_at: 0, updated_at: 0, status: "ok",
   targets: [], preset_ids: [], tags: [],
+  pack_key: "repo:example.test/skills", pack_label: "skills", pack_kind: "repo",
+  curation_note: null, in_any_preset: false,
 };
 
 const fork = { git_url: "https://example.test/fork.git", subpath: "skills/gone", branch: "main" };
@@ -64,9 +74,65 @@ it("labels an upstream removal without offering it as an update", async () => {
   expect(container.textContent).not.toContain("mySkills.updateStatus.available");
 });
 
-it("says nothing for a skill in neither state", async () => {
-  await render({ ...gitSkill, update_status: "error", last_check_error: "boom", suggested_sources: [fork] });
+it("says nothing for a healthy skill without check errors", async () => {
+  await render({
+    ...gitSkill,
+    update_status: "up_to_date",
+    last_check_error: null,
+    suggested_sources: [fork],
+  });
   expect(container.textContent).toBe("");
+});
+
+it("surfaces actionable multi-cause last_check_error and Retry Check button for error status (sm-566)", async () => {
+  const multiCause =
+    "fetch failed: remote hung up; fallback shallow clone failed: connection reset";
+  await render({
+    ...gitSkill,
+    update_status: "error",
+    last_check_error: multiCause,
+    suggested_sources: [fork],
+  });
+  expect(container.querySelector('[data-testid="source-error-badge"]')?.textContent).toBe(
+    "Check failed",
+  );
+  expect(container.querySelector('[data-testid="source-state-error-detail"]')?.textContent).toBe(
+    multiCause,
+  );
+  expect(commands()).toEqual([]);
+
+  const retryBtn = container.querySelector<HTMLButtonElement>(
+    '[data-testid="source-state-retry-btn"]',
+  )!;
+  await act(async () => retryBtn.click());
+  expect(checkSkillUpdate).toHaveBeenCalledWith("gone-id", true);
+  expect(refreshManagedSkills).toHaveBeenCalled();
+});
+
+it("distinguishes failed updates from check failures and respects busy prop (sm-566)", async () => {
+  await render({
+    ...gitSkill,
+    update_status: "update_available",
+    last_check_error: "Update failed: local merge conflict in SKILL.md",
+  });
+  expect(container.querySelector('[data-testid="source-error-badge"]')?.textContent).toBe(
+    "Update failed",
+  );
+  expect(
+    container.querySelector('[data-testid="source-state-error-detail"]')?.textContent,
+  ).toContain("local merge conflict in SKILL.md");
+
+  await act(async () =>
+    root.render(
+      <SkillSourceStateNotice
+        skill={{ ...gitSkill, update_status: "error", last_check_error: "network error" }}
+        busy={true}
+      />,
+    ),
+  );
+  expect(
+    container.querySelector<HTMLButtonElement>('[data-testid="source-state-retry-btn"]')?.disabled,
+  ).toBe(true);
 });
 
 it("shows what an unreachable repository answered", async () => {

@@ -32,6 +32,11 @@ import {
   onPresetBindingsChanged,
   resolveBoundTargetRoute,
 } from "../../lib/presetStatus";
+import {
+  getCurationNotes,
+  onCurationNotesChanged,
+} from "../../lib/curationApi";
+import { CurationNoteEditor } from "../CurationNoteEditor";
 
 export type PresetMembershipFilter = "all" | "direct" | "inherited";
 
@@ -120,8 +125,14 @@ export function PresetCompositionHeader({
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [presetNoteState, setPresetNoteState] = useState<{
+    status: "loading" | "error" | "ready";
+    note: string | null;
+    error: string | null;
+  }>({ status: "loading", note: null, error: null });
 
   const reqSeqRef = useRef(0);
+  const noteReqSeqRef = useRef(0);
   const mutatingRef = useRef(false);
   const pickerRef = useRef<HTMLDivElement>(null);
   const onCompositionLoadedRef = useRef(onCompositionLoaded);
@@ -139,13 +150,67 @@ export function PresetCompositionHeader({
     reloadNonce,
   ].join("|");
 
-  // Immediately drop stale composition state when switching presets.
+  // Immediately drop stale composition and note state when switching presets.
   useEffect(() => {
     setDetail(null);
     onCompositionLoadedRef.current(null);
     setMutationError(null);
     setPickerOpen(false);
+    setPresetNoteState({ status: "loading", note: null, error: null });
   }, [presetId]);
+
+  const fetchPresetNote = useCallback(async (targetPresetId: string) => {
+    const seq = ++noteReqSeqRef.current;
+    setPresetNoteState({ status: "loading", note: null, error: null });
+    try {
+      const notes = await getCurationNotes("preset");
+      if (noteReqSeqRef.current !== seq) return;
+      if (!Array.isArray(notes)) {
+        setPresetNoteState({
+          status: "error",
+          note: null,
+          error: "Invalid curation note response",
+        });
+        return;
+      }
+      const match = notes.find(
+        (record) => record.scope === "preset" && record.target_key === targetPresetId,
+      );
+      setPresetNoteState({
+        status: "ready",
+        note: match?.note ?? null,
+        error: null,
+      });
+    } catch (err) {
+      if (noteReqSeqRef.current !== seq) return;
+      setPresetNoteState({
+        status: "error",
+        note: null,
+        error: getErrorMessage(err, "Failed to load note."),
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchPresetNote(presetId);
+  }, [presetId, fetchPresetNote]);
+
+  useEffect(() => {
+    return onCurationNotesChanged((eventDetail) => {
+      if (eventDetail.scope !== "preset") return;
+      if (eventDetail.targetKey && eventDetail.targetKey !== presetId) return;
+      if (eventDetail.targetKey === presetId && eventDetail.note !== undefined) {
+        noteReqSeqRef.current += 1;
+        setPresetNoteState({
+          status: "ready",
+          note: eventDetail.note,
+          error: null,
+        });
+        return;
+      }
+      void fetchPresetNote(presetId);
+    });
+  }, [presetId, fetchPresetNote]);
 
   const fetchComposition = useCallback(async (targetPresetId: string) => {
     const seq = ++reqSeqRef.current;
@@ -641,6 +706,51 @@ export function PresetCompositionHeader({
           </button>
         </div>
       )}
+
+      {/* Preset curation note — gated on 4-state read lifecycle (CODEX-W10-W3-2) */}
+      <div
+        data-testid="preset-curation-note-row"
+        className="border-t border-border-faint pt-2"
+      >
+        {presetNoteState.status === "loading" ? (
+          <div
+            data-testid="preset-curation-note-loading"
+            className="flex items-center gap-1.5 px-2 py-1 text-[12px] text-muted"
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            <span>{t("curationNote.loading", { defaultValue: "Loading note…" })}</span>
+          </div>
+        ) : presetNoteState.status === "error" ? (
+          <div
+            role="alert"
+            data-testid="preset-curation-note-error"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-2.5 py-1.5 text-[12px] text-red-600 dark:text-red-400"
+          >
+            <span className="min-w-0 break-words">
+              {presetNoteState.error ||
+                t("curationNote.loadFailed", { defaultValue: "Failed to load note." })}
+            </span>
+            <button
+              type="button"
+              data-testid="preset-curation-note-retry"
+              onClick={() => void fetchPresetNote(presetId)}
+              className="shrink-0 rounded-md border border-border-subtle bg-surface px-2 py-0.5 text-[12px] font-medium text-primary hover:bg-surface-hover"
+            >
+              {t("curationNote.retryLoad", { defaultValue: "Retry" })}
+            </button>
+          </div>
+        ) : (
+          <CurationNoteEditor
+            scope="preset"
+            targetKey={preset.id}
+            note={presetNoteState.note}
+            variant="inline"
+            onSaved={(saved) =>
+              setPresetNoteState({ status: "ready", note: saved, error: null })
+            }
+          />
+        )}
+      </div>
 
       {mutationError && (
         <div

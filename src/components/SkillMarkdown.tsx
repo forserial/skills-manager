@@ -1,10 +1,25 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { classifySkillMarkdownHref } from "../lib/relativeLink";
 import { cn } from "../utils";
 
 interface SkillMarkdownProps {
   content: string;
   className?: string;
+  /** Document path relative to the skill root for resolving relative links (default `"SKILL.md"`). */
+  currentFilePath?: string;
+  /**
+   * Optional predicate declaring whether a normalized relative path exists in
+   * the skill's enumerated file list. Unresolvable relative links are rendered
+   * non-navigable (`aria-disabled="true"`, no `href`).
+   */
+  canResolveRelativeLink?: (resolvedPath: string) => boolean;
+  /**
+   * Optional click handler for valid normalized relative skill links.
+   * Relative links never expose a native browser `href` so WebView navigation
+   * cannot hijack clicks or aux-clicks (`CODEX-W10-W3-3`).
+   */
+  onRelativeLinkClick?: (resolvedPath: string) => boolean;
 }
 
 // remark-gfm's autolink step compiles a regex with lookbehind on every render.
@@ -34,7 +49,13 @@ function stripMarkdownFrontmatter(content: string) {
   return rest.slice(closing.index + closing[0].length).trimStart();
 }
 
-export function SkillMarkdown({ content, className }: SkillMarkdownProps) {
+export function SkillMarkdown({
+  content,
+  className,
+  currentFilePath = "SKILL.md",
+  canResolveRelativeLink,
+  onRelativeLinkClick,
+}: SkillMarkdownProps) {
   const markdown = stripMarkdownFrontmatter(content);
 
   return (
@@ -63,17 +84,99 @@ export function SkillMarkdown({ content, className }: SkillMarkdownProps) {
           p: ({ className, ...props }) => (
             <p className={cn("mb-4 text-[13px] leading-6 text-secondary", className)} {...props} />
           ),
-          a: ({ className, href, ...props }) => {
-            const dangerous = /^(javascript|vbscript|data):/i;
-            const safeHref = href && !dangerous.test(href.trim()) ? href : undefined;
+          a: ({ className, href, onClick, children, ...props }) => {
+            const classified = classifySkillMarkdownHref(href, currentFilePath);
+
+            if (classified.kind === "external") {
+              return (
+                <a
+                  className={cn(
+                    "text-accent-light underline decoration-accent-border underline-offset-4",
+                    className,
+                  )}
+                  href={classified.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={onClick}
+                  {...props}
+                >
+                  {children}
+                </a>
+              );
+            }
+
+            if (classified.kind === "anchor") {
+              return (
+                <a
+                  className={cn(
+                    "text-accent-light underline decoration-accent-border underline-offset-4",
+                    className,
+                  )}
+                  href={`#${classified.anchor}`}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    onClick?.(event);
+                  }}
+                  {...props}
+                >
+                  {children}
+                </a>
+              );
+            }
+
+            if (
+              classified.kind === "relative" &&
+              onRelativeLinkClick &&
+              (!canResolveRelativeLink || canResolveRelativeLink(classified.path))
+            ) {
+              return (
+                <a
+                  role="link"
+                  tabIndex={0}
+                  data-skill-relative-path={classified.path}
+                  className={cn(
+                    "cursor-pointer text-accent-light underline decoration-accent-border underline-offset-4",
+                    className,
+                  )}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    onRelativeLinkClick(classified.path);
+                  }}
+                  onAuxClick={(event) => {
+                    event.preventDefault();
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      onRelativeLinkClick(classified.path);
+                    }
+                  }}
+                  {...props}
+                >
+                  {children}
+                </a>
+              );
+            }
+
+            // Blocked destinations (dangerous schemes, `//`, root-escaping `..`,
+            // or unenumerated relative paths) never receive a navigable `href`.
             return (
               <a
-                className={cn("text-accent-light underline decoration-accent-border underline-offset-4", className)}
-                href={safeHref}
-                target="_blank"
-                rel="noreferrer"
+                aria-disabled="true"
+                className={cn(
+                  "cursor-not-allowed text-muted underline decoration-border-subtle underline-offset-4",
+                  className,
+                )}
+                onClick={(event) => {
+                  event.preventDefault();
+                }}
+                onAuxClick={(event) => {
+                  event.preventDefault();
+                }}
                 {...props}
-              />
+              >
+                {children}
+              </a>
             );
           },
           ul: ({ className, ...props }) => (

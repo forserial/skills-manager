@@ -48,7 +48,29 @@ export interface ManagedSkill {
   /** Watched upstreams a skill whose source is gone could switch to
    *  (sm-2eo.4). Absent when there are none. */
   suggested_sources?: SourceSuggestion[];
+  /** Canonical derived source-pack key (Stage 2 Track 4, B-9). */
+  pack_key: string;
+  /** Human-readable canonical source-pack label (Stage 2 Track 4, B-9). */
+  pack_label: string;
+  /** Canonical source-pack kind (`repo` | `site` | `local_import` | `local_folder` | `unknown`). */
+  pack_kind: string;
+  /** Portable skill curation note from `.skills-manager/fork-curation-note.<id>.json` (B-14). */
+  curation_note: string | null;
+  /** True when the skill belongs to at least one valid preset (directly or via `preset_includes`, F19). */
+  in_any_preset: boolean;
 }
+
+/** Partial helper type for unit-test fixtures or fallback callers constructing synthetic skills. */
+export type PartialManagedSkillFixture = Omit<
+  ManagedSkill,
+  "pack_key" | "pack_label" | "pack_kind" | "curation_note" | "in_any_preset"
+> &
+  Partial<
+    Pick<
+      ManagedSkill,
+      "pack_key" | "pack_label" | "pack_kind" | "curation_note" | "in_any_preset"
+    >
+  >;
 
 /** A location `skills set-source` accepts, from a watched upstream. */
 export interface SourceSuggestion {
@@ -1010,3 +1032,14 @@ export * from "./changeNotesApi";
 // ── Merge on update (sm-69q.6) ──
 
 export * from "./mergeApi";
+
+// ── Skill files browser (upstream 4186e7f port, Stage 2 Track 4) ──
+
+export {
+  listSkillFiles,
+  readSkillFile,
+  revealSkillFolder,
+  type SkillFileContentDto,
+  type SkillFileContentKind,
+  type SkillFileDto,
+} from "./curationApi";

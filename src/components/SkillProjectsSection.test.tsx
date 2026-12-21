@@ -86,6 +86,11 @@ const baseSkill: ManagedSkill = {
   targets: [],
   preset_ids: [],
   tags: [],
+  pack_key: "local:lib",
+  pack_label: "lib",
+  pack_kind: "local_folder",
+  curation_note: null,
+  in_any_preset: false,
 };
 
 const projectA: Project = {

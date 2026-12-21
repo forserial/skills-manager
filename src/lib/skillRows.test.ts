@@ -26,6 +26,11 @@ const skill = (id: string): ManagedSkill => ({
   targets: [],
   preset_ids: [],
   tags: [],
+  pack_key: "unknown",
+  pack_label: "Unknown",
+  pack_kind: "unknown",
+  curation_note: null,
+  in_any_preset: false,
 });
 
 const group = (key: string, ids: string[]): SkillSourceGroup => ({
