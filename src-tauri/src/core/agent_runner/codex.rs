@@ -324,17 +324,49 @@ fn parse_sandbox_allowlist(value: &str) -> Option<&'static str> {
     }
 }
 
+/// Convert a byte offset inside `text` to 1-based `(line, column)` without
+/// copying or exposing any characters from `text`.
+fn byte_offset_to_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = byte_offset.min(text.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for (idx, ch) in text.char_indices() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
 /// Spec-compliant TOML extractor for top-level `model_provider`, top-level
 /// `model`, and `[windows].sandbox` / `windows.sandbox` (`CODEX-W10-W1-9`).
 ///
 /// Fails closed on syntax errors or non-string values for those keys so
 /// multiline or malformed provider settings can never silently fall back to
 /// the built-in OpenAI provider under `--ignore-user-config`.
+///
+/// Diagnostic safety: NEVER formats `toml::de::Error` with `Display`, which
+/// renders the offending source line and can leak secrets from `config.toml`
+/// into evaluation/audit diagnostics. Reports only 1-based line/column and key
+/// names.
 pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, String> {
     let table: toml::Table = toml::from_str(toml_text).map_err(|err| {
+        let location = match err.span() {
+            Some(span) => {
+                let (line, col) = byte_offset_to_line_col(toml_text, span.start);
+                format!(" at line {line}, column {col}")
+            }
+            None => String::new(),
+        };
         format!(
-            "Failed to parse Codex config.toml: {err}. Fix or unset CODEX_HOME before running \
-             isolated Codex evaluations."
+            "Invalid TOML syntax in Codex config.toml{location}. Fix or unset CODEX_HOME before \
+             running isolated Codex evaluations."
         )
     })?;
 
@@ -343,8 +375,8 @@ pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, Strin
     if let Some(value) = table.get("model_provider") {
         let Some(raw) = value.as_str() else {
             return Err(
-                "Codex config.toml sets a non-string `model_provider` value; refusing to launch \
-                 Codex under `--ignore-user-config`."
+                "Codex config.toml sets a non-string `model_provider` value (expected string); \
+                 refusing to launch Codex under `--ignore-user-config`."
                     .to_string(),
             );
         };
@@ -357,18 +389,19 @@ pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, Strin
     if let Some(value) = table.get("model") {
         let Some(raw) = value.as_str() else {
             return Err(
-                "Codex config.toml sets a non-string `model` value; refusing to launch Codex \
-                 under `--ignore-user-config`."
+                "Codex config.toml sets a non-string `model` value (expected string); refusing \
+                 to launch Codex under `--ignore-user-config`."
                     .to_string(),
             );
         };
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             if !is_safe_model_id(trimmed) {
-                return Err(format!(
-                    "Codex config.toml sets an invalid `model` value {trimmed:?}; refusing to \
-                     launch Codex under `--ignore-user-config`."
-                ));
+                return Err(
+                    "Codex config.toml sets an invalid `model` value; refusing to launch Codex \
+                     under `--ignore-user-config`."
+                        .to_string(),
+                );
             }
             cfg.model = Some(trimmed.to_string());
         }
@@ -377,16 +410,16 @@ pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, Strin
     if let Some(windows_val) = table.get("windows") {
         let Some(windows_table) = windows_val.as_table() else {
             return Err(
-                "Codex config.toml sets a non-table `windows` value; refusing to launch Codex \
-                 under `--ignore-user-config`."
+                "Codex config.toml sets a non-table `windows` value (expected table); refusing to \
+                 launch Codex under `--ignore-user-config`."
                     .to_string(),
             );
         };
         if let Some(sandbox_val) = windows_table.get("sandbox") {
             let Some(raw) = sandbox_val.as_str() else {
                 return Err(
-                    "Codex config.toml sets a non-string `windows.sandbox` value; refusing to \
-                     launch Codex under `--ignore-user-config`."
+                    "Codex config.toml sets a non-string `windows.sandbox` value (expected \
+                     string); refusing to launch Codex under `--ignore-user-config`."
                         .to_string(),
                 );
             };
@@ -1112,6 +1145,53 @@ command = "bar"
             .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
             .unwrap_err();
         assert!(err.contains("config.toml"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn toml_parse_and_type_errors_redact_raw_config_source_lines_and_secrets() {
+        let secret_syntax_toml = "model = \"gpt-5.4\"\napi_key = \"sk-SecretCanaryToken999\n";
+        let syntax_err = parse_codex_user_config(secret_syntax_toml).unwrap_err();
+        assert!(syntax_err.contains("line 2"), "{syntax_err}");
+        assert!(syntax_err.contains("column "), "{syntax_err}");
+        assert!(
+            !syntax_err.contains("sk-SecretCanaryToken999"),
+            "TOML syntax error must never leak raw secret values: {syntax_err}"
+        );
+        assert!(
+            !syntax_err.contains("api_key"),
+            "TOML syntax error must never echo raw source lines: {syntax_err}"
+        );
+
+        let bad_type_toml = "model_provider = 987654321\n";
+        let type_err = parse_codex_user_config(bad_type_toml).unwrap_err();
+        assert!(type_err.contains("model_provider"), "{type_err}");
+        assert!(type_err.contains("expected string"), "{type_err}");
+        assert!(
+            !type_err.contains("987654321"),
+            "type error must never echo raw config values: {type_err}"
+        );
+
+        let bad_model_toml = "model = \"bad secret token value\"\n";
+        let model_err = parse_codex_user_config(bad_model_toml).unwrap_err();
+        assert!(model_err.contains("`model`"), "{model_err}");
+        assert!(!model_err.contains("bad secret token value"), "{model_err}");
+
+        // Verify end-to-end through `CodexAdapter::build_command` as well.
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(codex_home.join("config.toml"), secret_syntax_toml).unwrap();
+        let _guard = TestCodexHomeGuard::path(codex_home);
+
+        let cmd_err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(cmd_err.contains("line 2"), "{cmd_err}");
+        assert!(!cmd_err.contains("sk-SecretCanaryToken999"), "{cmd_err}");
+        assert!(!cmd_err.contains("api_key"), "{cmd_err}");
         assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
     }
 

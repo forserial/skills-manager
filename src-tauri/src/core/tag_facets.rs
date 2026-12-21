@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use super::curation_notes;
 use super::packs;
 use super::skill_store::{SkillRecord, SkillStore};
-use super::sync_metadata::{self, SkillMetaFile, TagChange};
+use super::sync_metadata::{self, DeferredSkillTagDelta, SkillMetaFile};
 
 /// Known persisted tag facet categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -466,21 +466,6 @@ enum SkillTagDelta {
     Remove { tag: String },
 }
 
-#[derive(Debug, Clone)]
-enum OwnedTagChange {
-    Renamed { from: String, to: String },
-    Deleted(String),
-}
-
-impl OwnedTagChange {
-    fn as_tag_change(&self) -> TagChange<'_> {
-        match self {
-            Self::Renamed { from, to } => TagChange::Renamed { from, to },
-            Self::Deleted(tag) => TagChange::Deleted(tag),
-        }
-    }
-}
-
 struct IndexedSkillMetaFile {
     path: PathBuf,
     raw_bytes: Vec<u8>,
@@ -491,6 +476,12 @@ struct IndexedSkillMetaFile {
 struct SkillMetadataIndex {
     files_by_skill_id: HashMap<String, Vec<IndexedSkillMetaFile>>,
     disk_carriers_by_tag: HashMap<String, BTreeSet<String>>,
+    /// Lowercase filenames of ALL entries present in `.skills-manager/skills/`
+    /// (valid JSON, unreadable JSON, non-JSON, etc.) so newly allocated files
+    /// never overwrite a foreign-owned canonical filename (`CODEX-W10-W1-4`).
+    occupied_names_lower: HashSet<String>,
+    /// Lowercase filenames of unreadable `.json` files in `.skills-manager/skills/`.
+    unreadable_names_lower: HashSet<String>,
     unreadable_files: Vec<(PathBuf, String)>,
 }
 
@@ -512,16 +503,23 @@ fn scan_skill_metadata_dir_once(skills_meta_dir: &Path) -> Result<SkillMetadataI
         }
     };
 
-    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut json_paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            paths.push(path);
+        let entry = entry?;
+        let path = entry.path();
+        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
+            index.occupied_names_lower.insert(name);
+        }
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            json_paths.push(path);
         }
     }
-    paths.sort();
+    json_paths.sort();
 
-    for path in paths {
+    for path in json_paths {
         let meta_fs = fs::symlink_metadata(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         if curation_notes::is_symlink_or_reparse(&meta_fs) || !meta_fs.is_file() {
@@ -552,12 +550,71 @@ fn scan_skill_metadata_dir_once(skills_meta_dir: &Path) -> Result<SkillMetadataI
                     });
             }
             Err(err) => {
+                if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+                {
+                    index.unreadable_names_lower.insert(name);
+                }
                 index.unreadable_files.push((path, err.to_string()));
             }
         }
     }
 
     Ok(index)
+}
+
+/// Allocate a free destination path inside `.skills-manager/skills/` for a skill
+/// with no existing portable record, honoring `sync_metadata::RecordFiles`
+/// collision semantics (`<id>.json`, then `<id>-1.json`, `<id>-2.json`, ...)
+/// so a foreign-owned or occupied canonical filename is NEVER overwritten or
+/// unlinked on rollback (`CODEX-W10-W1-4`).
+fn allocate_free_skill_meta_path(
+    skills_meta_dir: &Path,
+    skill_id: &str,
+    occupied_lower: &mut HashSet<String>,
+    unreadable_lower: &HashSet<String>,
+) -> Result<PathBuf> {
+    let canonical_name = format!("{skill_id}.json");
+    let canonical_lower = canonical_name.to_ascii_lowercase();
+    if unreadable_lower.contains(&canonical_lower) {
+        bail!(
+            "Refusing tag migration: canonical metadata file {} is unreadable and may still be arriving",
+            skills_meta_dir.join(&canonical_name).display()
+        );
+    }
+
+    let mut suffix: usize = 0;
+    loop {
+        let candidate_name = if suffix == 0 {
+            canonical_name.clone()
+        } else {
+            format!("{skill_id}-{suffix}.json")
+        };
+        let candidate_lower = candidate_name.to_ascii_lowercase();
+        let candidate_path = skills_meta_dir.join(&candidate_name);
+
+        if occupied_lower.contains(&candidate_lower) {
+            suffix += 1;
+            continue;
+        }
+        match fs::symlink_metadata(&candidate_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                occupied_lower.insert(candidate_lower);
+                return Ok(candidate_path);
+            }
+            Ok(_) => {
+                occupied_lower.insert(candidate_lower);
+                suffix += 1;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to verify free metadata destination {}",
+                        candidate_path.display()
+                    )
+                });
+            }
+        }
+    }
 }
 
 fn apply_tag_deltas(existing_tags: &[String], deltas: &[SkillTagDelta]) -> Vec<String> {
@@ -667,8 +724,9 @@ pub fn apply_tag_facet_migration(
             .collect();
 
         // Single upfront scan of `.skills-manager/skills/*.json` used for drop
-        // authorization, multi-file snapshots, and direct O(affected) writes (`A7`, `C4`).
-        let meta_index = scan_skill_metadata_dir_once(&skills_meta_dir)?;
+        // authorization, collision-safe allocation, multi-file snapshots, and
+        // direct O(affected) writes (`A7`, `C4`).
+        let mut meta_index = scan_skill_metadata_dir_once(&skills_meta_dir)?;
 
         let original_tags_map = store.get_tags_map()?;
         let mut working_tags: BTreeMap<String, Vec<String>> = original_tags_map
@@ -682,7 +740,6 @@ pub fn apply_tag_facet_migration(
         let mut applied_actions = 0usize;
         let mut affected_skill_ids: BTreeSet<String> = BTreeSet::new();
         let mut deltas_by_skill: BTreeMap<String, Vec<SkillTagDelta>> = BTreeMap::new();
-        let mut global_changes: Vec<OwnedTagChange> = Vec::new();
 
         for item in &actions {
             let from = item.from_tag.trim();
@@ -725,10 +782,6 @@ pub fn apply_tag_facet_migration(
                     } else {
                         renamed_tags += 1;
                         applied_actions += 1;
-                        global_changes.push(OwnedTagChange::Renamed {
-                            from: from.to_string(),
-                            to: to.to_string(),
-                        });
                     }
                 }
                 TagFacetMigrationActionKind::DropRedundantSource
@@ -807,7 +860,6 @@ pub fn apply_tag_facet_migration(
                     }
                     deleted_tags += 1;
                     applied_actions += 1;
-                    global_changes.push(OwnedTagChange::Deleted(from.to_string()));
                 }
             }
         }
@@ -881,12 +933,25 @@ pub fn apply_tag_facet_migration(
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
                     let fresh_meta = sync_metadata::build_new_skill_meta(skill, tags)?;
-                    let canonical_path = skills_meta_dir.join(format!("{skill_id}.json"));
-                    rollback_snapshots.push((canonical_path.clone(), None));
-                    planned_writes.push((skill_id.clone(), canonical_path, fresh_meta));
+                    let dest_path = allocate_free_skill_meta_path(
+                        &skills_meta_dir,
+                        skill_id,
+                        &mut meta_index.occupied_names_lower,
+                        &meta_index.unreadable_names_lower,
+                    )?;
+                    rollback_snapshots.push((dest_path.clone(), None));
+                    planned_writes.push((skill_id.clone(), dest_path, fresh_meta));
                     needs_schema_file = true;
                 }
             }
+        }
+
+        // Snapshot `.skills-manager/schema.json` before mutating SQLite or disk
+        // whenever a fresh record write will publish `schema.json` (`CODEX-W10-W1-4`).
+        if needs_schema_file && !is_deferred {
+            let schema_path = sync_metadata::metadata_dir().join("schema.json");
+            let prior_schema = snapshot_regular_file(&schema_path)?;
+            rollback_snapshots.push((schema_path, prior_schema));
         }
 
         // 1. Atomic SQLite update across all affected skills.
@@ -910,16 +975,63 @@ pub fn apply_tag_facet_migration(
 
         // 2. Direct O(affected) metadata writes with zero extra directory scans.
         let publish_res = (|| -> Result<()> {
-            if is_deferred {
-                let tag_changes: Vec<TagChange<'_>> =
-                    global_changes.iter().map(OwnedTagChange::as_tag_change).collect();
-                sync_metadata::note_deferred_tag_changes_unlocked(&tag_changes)?;
-            } else if needs_schema_file {
+            if needs_schema_file && !is_deferred {
                 sync_metadata::ensure_schema_file_unlocked()?;
             }
             for (skill_id, path, updated_meta) in &planned_writes {
                 check_test_migration_write_fault(skill_id)?;
                 sync_metadata::atomic_write_json(path, updated_meta)?;
+            }
+            if is_deferred {
+                // Record strictly per-skill surgical deltas (keyed by skill_id +
+                // path_key) so deferred replay NEVER strips tags from an
+                // unapproved skill arriving later and preserves extra incoming
+                // tags on approved skills (`CODEX-W10-W1-3`).
+                let mut deferred_deltas: Vec<DeferredSkillTagDelta> = Vec::new();
+                for skill_id in &affected_list {
+                    let path_key = skills_by_id
+                        .get(skill_id)
+                        .and_then(|skill| sync_metadata::skill_path_key_for_skill(skill))
+                        .or_else(|| {
+                            meta_index
+                                .files_by_skill_id
+                                .get(skill_id)
+                                .and_then(|entries| entries.first())
+                                .map(|entry| entry.meta.path_key.clone())
+                                .filter(|pk| !pk.is_empty())
+                        });
+                    for delta in deltas_by_skill
+                        .get(skill_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                    {
+                        match delta {
+                            SkillTagDelta::Rename { from, to } => {
+                                deferred_deltas.push(DeferredSkillTagDelta::Renamed {
+                                    skill_id: skill_id.clone(),
+                                    path_key: path_key.clone(),
+                                    from: from.clone(),
+                                    to: to.clone(),
+                                });
+                            }
+                            SkillTagDelta::Remove { tag } => {
+                                deferred_deltas.push(DeferredSkillTagDelta::Deleted {
+                                    skill_id: skill_id.clone(),
+                                    path_key: path_key.clone(),
+                                    tag: tag.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let held_records: Vec<(String, Vec<String>)> = planned_writes
+                    .iter()
+                    .map(|(skill_id, _, meta)| (skill_id.clone(), meta.tags.clone()))
+                    .collect();
+                sync_metadata::note_deferred_skill_tag_deltas_unlocked(
+                    &deferred_deltas,
+                    &held_records,
+                )?;
             }
             Ok(())
         })();
@@ -1424,5 +1536,210 @@ mod tests {
         let after = repo.store.get_tags_map().unwrap();
         assert_eq!(after["s1"], vec!["domain:alpha".to_string()]);
         assert_eq!(after["s2"], vec!["domain:beta".to_string()]);
+    }
+
+    #[test]
+    fn deferred_migration_scopes_deltas_per_skill_across_replay_and_id_remapping() {
+        let repo = test_repo();
+        // Approved skill A carries redundant source tag `paperthin` and domain tag `alpha`.
+        insert_git_skill(
+            &repo.store,
+            "skill-a",
+            "https://github.com/lilmgenius/paperthin.git",
+            &["paperthin", "alpha"],
+        );
+        // Enter deferred mode (simulating pre-first-connect / pending sync).
+        crate::core::reindex_guard::record_reindex_deferred("awaiting first connect");
+
+        let plan = plan_tag_facet_migration(&repo.store, false).unwrap();
+        let report = apply_tag_facet_migration(&repo.store, Some(plan.actions), false).unwrap();
+        assert_eq!(report.deleted_tags, 1);
+        assert_eq!(report.renamed_tags, 1);
+        assert_eq!(
+            repo.store.get_tags_map().unwrap()["skill-a"],
+            vec!["domain:alpha".to_string()]
+        );
+
+        // Now simulate incoming remote snapshot arriving from another device:
+        // 1) Unapproved skill B arrives on disk carrying `paperthin` + `alpha`.
+        // 2) Approved skill A arrives with a remapped remote ID (`skill-a-remote`)
+        //    at the same folder (`path = "skill-a"`) carrying `paperthin`, `alpha`,
+        //    AND a brand-new incoming tag `"incoming:extra"`.
+        let skills_root = central_repo::skills_dir();
+        let skill_b_dir = skills_root.join("skill-b");
+        fs::create_dir_all(&skill_b_dir).unwrap();
+        fs::write(skill_b_dir.join("SKILL.md"), "---\nname: skill-b\n---\n").unwrap();
+
+        let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
+        fs::create_dir_all(&skills_meta_dir).unwrap();
+        sync_metadata::with_repo_lock("seed incoming snapshot", || {
+            sync_metadata::ensure_schema_file_unlocked()
+        })
+        .unwrap();
+
+        let local_a = repo.store.get_skill_by_id("skill-a").unwrap().unwrap();
+        let mut incoming_a = sync_metadata::build_new_skill_meta(
+            &local_a,
+            &[
+                "paperthin".to_string(),
+                "alpha".to_string(),
+                "incoming:extra".to_string(),
+            ],
+        )
+        .unwrap();
+        incoming_a.skill_id = "skill-a-remote".to_string();
+        sync_metadata::atomic_write_json(&skills_meta_dir.join("skill-a-remote.json"), &incoming_a)
+            .unwrap();
+
+        let mut incoming_b = incoming_a.clone();
+        incoming_b.skill_id = "skill-b".to_string();
+        incoming_b.name = Some("skill-b".to_string());
+        incoming_b.path = "skill-b".to_string();
+        incoming_b.path_key = sync_metadata::path_key("skill-b");
+        incoming_b.tags = vec!["alpha".to_string(), "paperthin".to_string()];
+        sync_metadata::atomic_write_json(&skills_meta_dir.join("skill-b.json"), &incoming_b)
+            .unwrap();
+
+        // Replay deferred edits through full reindex (`CODEX-W10-W1-3`).
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+
+        let tags_after = repo.store.get_tags_map().unwrap();
+        // Approved skill A (even after first-connect ID remap to `skill-a-remote`)
+        // dropped `paperthin`, renamed `alpha` -> `domain:alpha`, AND kept `"incoming:extra"`.
+        assert_eq!(
+            tags_after.get("skill-a-remote").unwrap(),
+            &vec!["domain:alpha".to_string(), "incoming:extra".to_string()]
+        );
+        // Unapproved arriving skill B MUST retain both `paperthin` and `alpha`!
+        assert_eq!(
+            tags_after.get("skill-b").unwrap(),
+            &vec!["alpha".to_string(), "paperthin".to_string()]
+        );
+    }
+
+    #[test]
+    fn fresh_record_allocation_preserves_foreign_canonical_file_and_journals_schema_json() {
+        // Sub-case 1: `schema.json` initially absent, foreign record occupies `skill-b.json`.
+        {
+            let repo = test_repo();
+            insert_git_skill(
+                &repo.store,
+                "skill-a",
+                "https://github.com/acme/a.git",
+                &["domain:keep"],
+            );
+            insert_git_skill(
+                &repo.store,
+                "skill-b",
+                "https://github.com/acme/b.git",
+                &["beta"],
+            );
+            insert_git_skill(
+                &repo.store,
+                "skill-c",
+                "https://github.com/acme/c.git",
+                &["gamma"],
+            );
+
+            let meta_dir = sync_metadata::metadata_dir();
+            let skills_meta_dir = meta_dir.join("skills");
+            let schema_path = meta_dir.join("schema.json");
+            fs::create_dir_all(&skills_meta_dir).unwrap();
+
+            // Place skill A's valid portable record at `skills/skill-b.json` (foreign-owned
+            // canonical filename for `skill-b`, which has no portable record of its own!).
+            let rec_a = repo.store.get_skill_by_id("skill-a").unwrap().unwrap();
+            let meta_a = sync_metadata::build_new_skill_meta(&rec_a, &["domain:keep".to_string()])
+                .unwrap();
+            let foreign_canonical = skills_meta_dir.join("skill-b.json");
+            sync_metadata::atomic_write_json(&foreign_canonical, &meta_a).unwrap();
+            let foreign_bytes = fs::read(&foreign_canonical).unwrap();
+            assert!(!schema_path.exists());
+
+            let plan = plan_tag_facet_migration(&repo.store, false).unwrap();
+
+            // 1a. Interrupted migration failing on skill-c (step 2, after writing skill-b-1.json
+            //     and schema.json): `skill-b.json` (A) MUST remain intact byte-for-byte,
+            //     `skill-b-1.json` MUST be unlinked, and `schema.json` MUST return to absent!
+            TEST_MIGRATION_WRITE_COUNTER.with(|c| c.set(0));
+            TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(Some(2)));
+            assert!(
+                apply_tag_facet_migration(&repo.store, Some(plan.actions.clone()), false).is_err()
+            );
+            TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(None));
+
+            assert_eq!(fs::read(&foreign_canonical).unwrap(), foreign_bytes);
+            assert!(!skills_meta_dir.join("skill-b-1.json").exists());
+            assert!(!skills_meta_dir.join("skill-c.json").exists());
+            assert!(
+                !schema_path.exists(),
+                "rollback must remove newly created schema.json when it was previously absent"
+            );
+
+            // 1b. Successful migration: `skill-b.json` (A) is preserved byte-for-byte,
+            //     `skill-b` is allocated to `skill-b-1.json`, and `schema.json` is written!
+            let report = apply_tag_facet_migration(&repo.store, Some(plan.actions), false).unwrap();
+            assert_eq!(report.renamed_tags, 2);
+            assert_eq!(fs::read(&foreign_canonical).unwrap(), foreign_bytes);
+            let b_meta: SkillMetaFile =
+                serde_json::from_slice(&fs::read(skills_meta_dir.join("skill-b-1.json")).unwrap())
+                    .unwrap();
+            assert_eq!(b_meta.skill_id, "skill-b");
+            assert_eq!(b_meta.tags, vec!["domain:beta".to_string()]);
+            assert!(schema_path.exists());
+        }
+
+        // Sub-case 2: `schema.json` initially populated with prior custom bytes -> rollback
+        // restores exact prior `schema.json` bytes AND preserves foreign `skill-b.json`!
+        {
+            let repo = test_repo();
+            insert_git_skill(
+                &repo.store,
+                "skill-a",
+                "https://github.com/acme/a.git",
+                &["domain:keep"],
+            );
+            insert_git_skill(
+                &repo.store,
+                "skill-b",
+                "https://github.com/acme/b.git",
+                &["beta"],
+            );
+            insert_git_skill(
+                &repo.store,
+                "skill-c",
+                "https://github.com/acme/c.git",
+                &["gamma"],
+            );
+
+            let meta_dir = sync_metadata::metadata_dir();
+            let skills_meta_dir = meta_dir.join("skills");
+            let schema_path = meta_dir.join("schema.json");
+            fs::create_dir_all(&skills_meta_dir).unwrap();
+
+            let prior_schema_bytes = b"{\"schema_version\":1,\"app_min_version\":\"1.9.0\",\"created_by\":\"prior-device\"}\n".to_vec();
+            fs::write(&schema_path, &prior_schema_bytes).unwrap();
+
+            let rec_a = repo.store.get_skill_by_id("skill-a").unwrap().unwrap();
+            let meta_a = sync_metadata::build_new_skill_meta(&rec_a, &["domain:keep".to_string()])
+                .unwrap();
+            let foreign_canonical = skills_meta_dir.join("skill-b.json");
+            sync_metadata::atomic_write_json(&foreign_canonical, &meta_a).unwrap();
+            let foreign_bytes = fs::read(&foreign_canonical).unwrap();
+
+            let plan = plan_tag_facet_migration(&repo.store, false).unwrap();
+            TEST_MIGRATION_WRITE_COUNTER.with(|c| c.set(0));
+            TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(Some(2)));
+            assert!(apply_tag_facet_migration(&repo.store, Some(plan.actions), false).is_err());
+            TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(None));
+
+            assert_eq!(fs::read(&foreign_canonical).unwrap(), foreign_bytes);
+            assert!(!skills_meta_dir.join("skill-b-1.json").exists());
+            assert_eq!(
+                fs::read(&schema_path).unwrap(),
+                prior_schema_bytes,
+                "rollback must restore pre-existing schema.json byte-for-byte"
+            );
+        }
     }
 }
