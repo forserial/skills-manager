@@ -5,6 +5,26 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.53.0] - 2026-12-21
+
+### 发布概览
+- 在现有 SQLite `v12` 架构下（`LATEST_VERSION = 12`，零数据库迁移）交付**规模化技能整理工作台**：按来源规范化派生技能包（`repo:*`、`site:*`、`local:import`、`local:folder`、`unknown`）及 fail-closed 的 `packs remove-dormant` 清理流程、分面标签筛选栏（`domain:*`、`workflow:*`、`origin:*` 与自定义 `facet:value` 前缀）与「整理标签…」迁移弹窗、存放在 `.skills-manager/` 下的 Git 同步便携整理备注（技能/技能包/预设）、真正的「闲置」与「在预设中」区分、评估等级与上游监听筛选，以及不唤醒 WSL 的 Hermes `.usage.json` 只读使用量聚合（「Hermes 最常用」排序）。
+- 新增**双栏 `SkillDetailPanel`**（`DetailSheet` + `DetailPaper` + 漫游焦点 `SegmentedTabs`），提供按需懒加载的 `Local` / `Diff` / `Source` / `Files` 标签页、基于目录枚举与不跟随链接锚定校验的安全文件浏览器（`list_skill_files`、`read_skill_file`、`reveal_skill_folder`）、实时重校验的 Markdown 相对链接跳转，以及顺序无关的增量式 `SkillTagEditor`。
+- 将隔离运行的 **`CodexAdapter`** 正式毕业为非实验性执行器（`--ignore-user-config --disable apps --ephemeral --ignore-rules`），补充按来源执行器区分的认证与错误恢复引导、可见的 `last_check_error` 诊断提示、凭据脱敏的 `{e:#}` 错误原因链、`/health` 中较新错误优先于旧暂缓记录的展示规则，并新增 `packs` / `notes` / `skills tag migrate-facets` / `skills watch list` / 紧凑版 `skills status` CLI 命令与 `+128` 组 100% 对等的中英文 i18n 词条。
+
+### 用户可见更新
+
+- **派生技能包与 Fail-Closed 闲置清理** — 在桌面端与 CLI 中使用统一的规范技能包归类（`repo:<host>/<owner>/<repo>`、`site:<domain>`、`local:import`、`local:folder`、`unknown`）。「我的 Skills」中的技能包分组头展示已部署、在预设中、闲置、错误、上游有更新及 Hermes 使用计数，并提供一键操作（选中整包、仅选闲置、部署整包…）。`packs remove-dormant` 在 `RepoLock` 下重新核验闲置状态、预设归属、版本锁定、v9+v12 项目/关联工作区投影与非活跃副本清单，并配合隔离备份安全移除未被引用的闲置技能。
+- **分面标签与「整理标签…」迁移助手** — `FacetedTagFilterBar` 将现有 `facet:value` 标签按「领域」、「流程」、「来源」、「自定义」与「未分类」分组筛选，底层继续保存在 `SkillMetaFile.tags` 中。支持预览的「整理标签…」弹窗（及 `skills tag migrate-facets`）在写入前展示冗余来源标签清理、前缀重命名与可选旧版配置标签清理方案，并在写入时以按 `path_key` 划分作用域的延后编辑检查点折叠机制原子落盘。
+- **便携整理备注、真实闲置区分、评估/监听筛选与 Hermes 使用信号** — 为技能（`.skills-manager/fork-curation-note.<id>.json`）、技能包（`fork-pack-note.<sha256_16>.json`）与预设（`fork-preset-note.<id>.json`）保存随 Git 备份跨设备同步的 Markdown 整理备注，与按文件差异备注 `fork-notes` 清晰分离。「我的 Skills」明确区分真正的「闲置」（零活跃部署且不属于任何直接或继承预设）与未部署但「在预设中」的技能；新增评估等级（`A`–`F`、`ungraded`、`stale`）和上游监听（`watched`、`watched-moved`）筛选；以只读非唤醒方式聚合 Hermes `.usage.json` 使用数据并支持「Hermes 最常用」排序。
+- **双栏技能详情与只读安全 `Files` 浏览器** — 将 `DetailSheet` 扩展为双栏布局（左侧 `DetailPaper` 主栏 + 右侧常驻整理与操作栏），顶部采用支持键盘漫游焦点的 `SegmentedTabs`。`Diff` 与 `Source` 标签页改为点击时按需加载，不再在打开详情时主动拉取远端。`Files` 标签页只读浏览技能目录内文件，对二进制和超过 256 KiB 的文件给出明确提示，提供「在文件夹中显示」快捷入口，并在点击 Markdown 相对链接时实时重新校验目标文件，明确区分文件缺失与目录枚举错误。`SkillTagEditor` 改为顺序无关的待提交集合增量模型，防止服务端排序回读或刷新失败覆盖刚保存的标签改动。
+- **Codex 评估执行器正式毕业、错误诊断与 CLI 扩展** — `CodexAdapter` 移出实验状态，以 `--ignore-user-config --disable apps --ephemeral --ignore-rules` 隔离运行（在 Windows 下按需透传 `windows.sandbox`、支持 `mise` shim 路径解析并对 TOML 诊断中的凭据脱敏）。`SkillEvaluationSection` 按触发该次评估的执行器给出认证与修复引导，「我的 Skills」与技能详情直接呈现 `last_check_error` 错误横幅和批量更新错误详情（`sm-566`）。CLI 新增 `packs`（`list`、`show`、`deploy`、`remove-dormant`）、`notes`（`list`、`get`、`set`、`clear`、`prune-packs`）、`skills tag migrate-facets`、全库范围的 `skills watch list`（`--all`、`--moved`）、扩展后的 `skills list`（`--pack`、`--grade`、`--dormant`、`--watched`、`--watched-moved`、`--facet`、`--sort`），以及默认仅显示已部署或活跃 Agent 并附带 `agents_omitted_count` 的紧凑版 `skills status`（支持 `--all-agents`）。
+
+### 开发者与治理更新
+- 整理核心、安全 `Files` 后端与 Agent Runner Phase 2（`sm-9ts.1`、`sm-ye2`、`sm-2m9`、`sm-cbk`、`sm-3b2`）：新增 `core::{packs, tag_facets, curation_notes, usage_signals}` 且保持零 SQLite 迁移（`LATEST_VERSION` 仍为 `12`），实现按 `path_key` 划分作用域的延后编辑检查点折叠与 `fork-curation-note.*` / `fork-pack-note.*` / `fork-preset-note.*` 的克隆迁移及孤儿清理；在 `commands::skills::{list_skill_files, read_skill_file, reveal_skill_folder}` 中实现基于目录枚举与不跟随链接锚定校验的安全文件读取（Unix 使用 `openat` + `libc::O_NOFOLLOW`，Windows 使用 `GetFinalPathNameByHandleW` + `PhysicalEntryId`）；使用真实采集的 `codex-cli 0.178.0` 夹具和凭据脱敏 TOML 诊断完成 `CodexAdapter` 毕业；在 `core::error` 中保留凭据脱敏的 `{e:#}` 完整原因链，并在 `/health` 中修正较新 `update_status=error` 不被旧 `fork-auto-hold` 遮蔽的优先级逻辑。
+- 整理工作台 Tauri IPC 与 CLI（`sm-9ts.2`）：在 `commands::curation` 中新增 8 个 Tauri IPC 命令（`list_skill_packs`、`get_hermes_usage_signals`、`get_curation_notes`、`set_curation_note`、`clear_curation_note`、`prune_unused_pack_curation_notes`、`preview_tag_facet_migration`、`apply_tag_facet_migration`），向 `ManagedSkillDto` 增量补充整理字段；实现 `cli::curation`（`packs`、`notes`、扩展 `skills list`、紧凑 `skills status`、`skills watch list`、`skills tag migrate-facets`），严格执行只读命令零落盘契约与内存态 v9+v12 部署投影合成，并同步更新 `skills/manage-skills/SKILL.md`。
+- 双栏详情 UI、整理工作台与跨平台 CI 修复（`sm-9ts.3`、`sm-566`）：交付双栏 `DetailSheet`、`DetailPaper`、`SegmentedTabs`、`SkillFilesBrowser`、`relativeLink.ts`、顺序无关 `SkillTagEditor`、`FacetedTagFilterBar`、`PackGroupHeader`、`CurationNoteEditor`、`PresetCompositionHeader` 备注、`MySkills` 技能包/闲置/评估/监听/Hermes 控件、`SkillSourceStateNotice` 与 `SkillEvaluationSection` 错误/认证恢复界面，补齐 100% 对等的 `+128` 组中英文 i18n 词条，并修复 `commands::curation` 的 macOS APFS `EILSEQ` 处理及 `commands::projects` 的别名父路径 / Windows 8.3 关联工作区根路径匹配问题。
+
 ## [1.52.0] - 2026-12-20
 
 ### 发布概览
