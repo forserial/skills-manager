@@ -302,7 +302,7 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
             return false;
         }
         let segments: Vec<&str> = path.split('/').collect();
-        return segments.len() >= 2
+        return !segments.is_empty()
             && segments
                 .iter()
                 .all(|seg| !seg.is_empty() && *seg != "." && *seg != "..");
@@ -311,11 +311,41 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
         if rest.is_empty()
             || rest.contains("://")
             || rest.contains('/')
+            || rest.contains(['?', '#', '@', '\\'])
             || rest.chars().any(char::is_whitespace)
         {
             return false;
         }
-        let Ok(parsed) = url::Url::parse(&format!("https://{rest}")) else {
+        // Split optional trailing `:<port>` without stripping `:80` or `:443`,
+        // because `parse_site_ref` preserves non-default ports for either scheme
+        // (`http://example.org:443` -> `site:example.org:443`,
+        // `https://example.org:80` -> `site:example.org:80`) (`CODEX-W10-W2-11`).
+        let (host_part, port_part) = if let Some(bracket_end) = rest.find(']') {
+            if !rest.starts_with('[') {
+                return false;
+            }
+            let after = &rest[bracket_end + 1..];
+            if after.is_empty() {
+                (rest, None)
+            } else if let Some(port_str) = after.strip_prefix(':') {
+                (&rest[..=bracket_end], Some(port_str))
+            } else {
+                return false;
+            }
+        } else if let Some((h, p)) = rest.rsplit_once(':') {
+            (h, Some(p))
+        } else {
+            (rest, None)
+        };
+        if let Some(port_str) = port_part {
+            let Ok(port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 || port.to_string() != port_str {
+                return false;
+            }
+        }
+        let Ok(parsed) = url::Url::parse(&format!("http://{host_part}")) else {
             return false;
         };
         if parsed.path() != "/"
@@ -323,17 +353,11 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
             || parsed.fragment().is_some()
             || !parsed.username().is_empty()
             || parsed.password().is_some()
+            || parsed.port().is_some()
         {
             return false;
         }
-        let Some(host) = parsed.host_str() else {
-            return false;
-        };
-        let canonical = match parsed.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        };
-        return canonical == rest;
+        return parsed.host_str() == Some(host_part);
     }
     if let Some(rest) = key.strip_prefix("path:") {
         return !rest.is_empty()
@@ -1122,10 +1146,14 @@ mod tests {
             "unknown",
             "local:import",
             "local:folder",
+            "repo:git.example.com/tools",
             "repo:github.com/acme/tools",
             "repo:gitlab.com/group/sub/repo",
             "site:example.com",
+            "site:example.org:443",
+            "site:example.org:80",
             "site:example.com:8443",
+            "site:[::1]",
             "site:[::1]:8443",
             "path:/home/user/skills",
             "path:C:/Users/dev/skills",
@@ -1147,11 +1175,12 @@ mod tests {
             "typo-label",
             "repo:github.com/acme/tools.git",
             "repo:GitHub.com/acme/tools",
-            "repo:github.com/acme",
+            "repo:github.com/",
             "repo:github.com/acme/tools?ref=main",
             "repo:github.com/acme/../tools",
             "site:example.com/path",
-            "site:example.com:443",
+            "site:example.com:0443",
+            "site:example.com:0",
             "site:EXAMPLE.COM",
             "site:https://example.com",
             "path:",
@@ -1163,6 +1192,51 @@ mod tests {
             assert!(
                 !is_canonical_pack_key(invalid),
                 "expected non-canonical pack key to be rejected: {invalid:?}"
+            );
+        }
+
+        // Every pack key produced by `derive_skill_pack` must round-trip through
+        // `is_canonical_pack_key` (`CODEX-W10-W2-11`).
+        let cases: &[(&str, Option<&str>)] = &[
+            ("git", Some("https://git.example.com/tools.git")),
+            ("git", Some("https://github.com/acme/tools.git")),
+            ("git", Some("https://gitlab.com/group/sub/tools.git")),
+            ("well-known", Some("http://example.org:443/skill")),
+            ("well-known", Some("https://example.org:80/skill")),
+            ("well-known", Some("https://example.org:0443/skill")),
+            ("well-known", Some("https://[::1]:8443/skill")),
+            ("import", Some("C:\\Users\\dev\\skills-pack")),
+            ("import", None),
+            ("local", None),
+            ("unknown", None),
+        ];
+        for (source_type, source_ref) in cases {
+            let rec = SkillRecord {
+                id: "s-rt".to_string(),
+                name: "rt".to_string(),
+                description: None,
+                source_type: (*source_type).to_string(),
+                source_ref: source_ref.map(str::to_string),
+                source_ref_resolved: source_ref.map(str::to_string),
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: "/lib/s-rt".to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "up_to_date".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            };
+            let derived = derive_skill_pack(&rec);
+            assert!(
+                is_canonical_pack_key(&derived.pack_key),
+                "derived pack_key {:?} from ({source_type:?}, {source_ref:?}) must pass is_canonical_pack_key",
+                derived.pack_key
             );
         }
     }

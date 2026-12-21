@@ -1329,6 +1329,7 @@ pub struct ReadOnlyProjectionsReport {
     pub projections: Vec<target_registry::SkillDeploymentProjection>,
     pub projects_v10_reconciled: bool,
     pub has_uninspected_offline_project_root: bool,
+    pub incomplete_project_evidence: bool,
     pub uninspected_project_ids: Vec<String>,
     pub scanned_project_roots: usize,
 }
@@ -1369,6 +1370,7 @@ pub fn load_authoritative_deployment_projections_read_only(
             projections,
             projects_v10_reconciled: true,
             has_uninspected_offline_project_root: false,
+            incomplete_project_evidence: false,
             uninspected_project_ids: Vec::new(),
             scanned_project_roots: 0,
         });
@@ -1380,6 +1382,7 @@ pub fn load_authoritative_deployment_projections_read_only(
             projections,
             projects_v10_reconciled: false,
             has_uninspected_offline_project_root: false,
+            incomplete_project_evidence: false,
             uninspected_project_ids: Vec::new(),
             scanned_project_roots: 0,
         });
@@ -1501,6 +1504,7 @@ pub fn load_authoritative_deployment_projections_read_only(
         projections,
         projects_v10_reconciled: false,
         has_uninspected_offline_project_root,
+        incomplete_project_evidence: has_uninspected_offline_project_root,
         uninspected_project_ids,
         scanned_project_roots,
     })

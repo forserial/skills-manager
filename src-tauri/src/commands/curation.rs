@@ -13,7 +13,6 @@ use tauri::State;
 use crate::commands::projects as projects_cmd;
 use crate::commands::skills as skills_cmd;
 use crate::core::audit_log::AuditDraft;
-use crate::core::content_hash;
 use crate::core::curation_notes::{
     self, CurationNoteRecord, CurationNoteScope, MAX_CURATION_NOTE_CHARS,
 };
@@ -62,6 +61,7 @@ pub struct PackRemoveDormantReport {
     pub ok: bool,
     pub pack_key: String,
     pub dry_run: bool,
+    pub incomplete_project_evidence: bool,
     pub would_remove: Vec<PackDormantCandidate>,
     pub removed: Vec<PackDormantCandidate>,
     pub skipped: Vec<PackSkippedMember>,
@@ -114,23 +114,22 @@ pub fn get_curation_notes_internal(
     Ok(notes)
 }
 
+/// Map typed tag-facet errors cleanly by concrete cause type rather than
+/// formatted-string substring heuristics (`AGY-W10-W2-6`).
 fn classify_tag_facet_error(err: anyhow::Error) -> AppError {
     let msg = format!("{err:#}");
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("busy")
-        || lower.contains("lock")
-        || lower.contains("symlink")
-        || lower.contains("reparse")
-        || lower.contains("permission")
-        || lower.contains("failed to read")
-        || lower.contains("failed to write")
-    {
-        AppError::io(msg)
-    } else if lower.contains("sqlite") || lower.contains("database") {
-        AppError::db(msg)
-    } else {
-        AppError::invalid_input(msg)
+    for cause in err.chain() {
+        if cause.is::<tag_facets::TagFacetValidationError>() {
+            return AppError::invalid_input(msg);
+        }
+        if cause.is::<rusqlite::Error>() {
+            return AppError::db(msg);
+        }
+        if cause.is::<tag_facets::TagFacetIoError>() || cause.is::<std::io::Error>() {
+            return AppError::io(msg);
+        }
     }
+    AppError::internal(msg)
 }
 
 pub fn set_curation_note_internal(
@@ -366,8 +365,100 @@ pub async fn apply_tag_facet_migration(
 std::thread_local! {
     static TEST_FAIL_DELETE_SKILL_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_FAIL_DEST_CLEANUP_SKILL_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_FAIL_FORK_CLEANUP_SKILL_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Complete no-follow directory tree inventory comparing `dest_dir` against
+/// `central_dir` (`CODEX-W10-W2-2`).
+///
+/// Unlike `content_hash::hash_directory` (which skips `.git`, `.gitignore`,
+/// empty directories, and non-regular entries), this helper walks EVERY entry
+/// without following symlinks and returns `Ok(true)` ONLY when:
+/// - Neither `dest_dir` nor any descendant contains symlinks, junctions,
+///   reparse points, or special non-regular/non-dir files;
+/// - The complete set of relative subdirectories (including `.git`, dotfiles,
+///   and empty dirs) is identical between `dest_dir` and `central_dir`;
+/// - The complete set of relative regular files (including `.gitignore`,
+///   `.git/HEAD`, and dotfiles) is identical and every file matches byte-for-byte.
+fn collect_full_tree_no_follow(
+    root: &Path,
+) -> anyhow::Result<Option<(std::collections::BTreeSet<String>, std::collections::BTreeMap<String, PathBuf>)>> {
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut files = std::collections::BTreeMap::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+
+    while let Some((current, rel_prefix)) = stack.pop() {
+        let entries = std::fs::read_dir(&current)?;
+        for entry_res in entries {
+            let entry = entry_res?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            let kind = sync_engine::entry_kind(&path).unwrap_or(EntryKind::Other);
+            if matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+                || meta.file_type().is_symlink()
+            {
+                return Ok(None);
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if meta.file_type().is_dir() {
+                dirs.insert(rel.clone());
+                stack.push((path, rel));
+            } else if meta.file_type().is_file() {
+                files.insert(rel, path);
+            } else {
+                // Special file (FIFO, socket, device, etc.) — never treat as disposable copy.
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some((dirs, files)))
+}
+
+fn verify_disposable_unmodified_copy_tree(dest_dir: &Path, central_dir: &Path) -> anyhow::Result<bool> {
+    let Some((dest_dirs, dest_files)) = collect_full_tree_no_follow(dest_dir)? else {
+        return Ok(false);
+    };
+    let Some((central_dirs, central_files)) = collect_full_tree_no_follow(central_dir)? else {
+        return Ok(false);
+    };
+    if dest_dirs != central_dirs || dest_files.len() != central_files.len() {
+        return Ok(false);
+    }
+    for (rel, dest_file) in &dest_files {
+        let Some(central_file) = central_files.get(rel) else {
+            return Ok(false);
+        };
+        let dest_meta = std::fs::symlink_metadata(dest_file)?;
+        let central_meta = std::fs::symlink_metadata(central_file)?;
+        if dest_meta.len() != central_meta.len() {
+            return Ok(false);
+        }
+        if std::fs::read(dest_file)? != std::fs::read(central_file)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn remove_verified_inactive_destination(dest: &VerifiedCleanDestination) -> anyhow::Result<()> {
+    match sync_engine::remove_recorded_target(&dest.path, &dest.mode) {
+        Ok(true) => Ok(()),
+        Ok(false) => anyhow::bail!(
+            "destination {} no longer matches recorded mode {:?}",
+            dest.path.display(),
+            dest.mode
+        ),
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -468,7 +559,6 @@ fn preflight_dormant_candidate_destinations(
         .as_deref()
         .and_then(skill_identity::physical_entry_id_non_waking)
         .or_else(|| skill_identity::physical_entry_id_non_waking(central_dir));
-    let mut cached_central_hash: Option<Option<String>> = None;
     let mut clean_destinations = Vec::new();
 
     for (dest_path, mode, status) in recorded {
@@ -557,18 +647,14 @@ fn preflight_dormant_candidate_destinations(
                     }
                 } else if is_dir {
                     if mode == "copy" {
-                        let central_hash = cached_central_hash.get_or_insert_with(|| {
-                            content_hash::hash_directory(central_dir).ok()
-                        });
-                        let dest_hash = content_hash::hash_directory(&dest_path).ok();
-                        match (central_hash.as_deref(), dest_hash.as_deref()) {
-                            (Some(ch), Some(dh)) if ch == dh => {
+                        match verify_disposable_unmodified_copy_tree(&dest_path, central_dir) {
+                            Ok(true) => {
                                 clean_destinations.push(VerifiedCleanDestination {
                                     path: dest_path,
                                     mode: "copy".to_string(),
                                 });
                             }
-                            _ => {
+                            Ok(false) | Err(_) => {
                                 return Ok(DestinationPreflightOutcome::Skip(
                                     "diverged_inactive_copy",
                                 ));
@@ -588,6 +674,7 @@ fn classify_pack_members_for_dormant_removal(
     store: &SkillStore,
     member_skills: &[SkillRecord],
     projections: &[SkillDeploymentProjection],
+    incomplete_project_evidence: bool,
 ) -> Result<(Vec<PreflightedDormantCandidate>, Vec<PackSkippedMember>, Vec<PackRemoveError>), AppError> {
     let mut deployments_by_skill: HashMap<&str, Vec<SkillDeploymentProjection>> = HashMap::new();
     for proj in projections {
@@ -631,6 +718,15 @@ fn classify_pack_members_for_dormant_removal(
                 skill_id: skill.id.clone(),
                 name: skill.name.clone(),
                 reason: "pinned".to_string(),
+            });
+            continue;
+        }
+        if incomplete_project_evidence {
+            // Unreconciled/offline/incomplete project root prevents proving true dormancy (`CODEX-W10-W2-1`, `AGY-W10-W2-1`).
+            skipped.push(PackSkippedMember {
+                skill_id: skill.id.clone(),
+                name: skill.name.clone(),
+                reason: "unverifiable_incomplete_project_scan".to_string(),
             });
             continue;
         }
@@ -702,6 +798,7 @@ pub fn remove_dormant_skills_in_pack_internal(
             resolved_pack_key,
             &all_skills,
             &proj_report.projections,
+            proj_report.incomplete_project_evidence,
         );
     }
 
@@ -750,6 +847,7 @@ pub fn remove_dormant_skills_in_pack_internal(
                     store,
                     &member_skills,
                     &proj_report.projections,
+                    false,
                 ) {
                     Ok(classified) => classified,
                     Err(err) => return Ok(Err(err)),
@@ -839,7 +937,30 @@ pub fn remove_dormant_skills_in_pack_internal(
                 });
 
                 for dest in &candidate.clean_destinations {
-                    sync_engine::remove_recorded_target_or_warn(&dest.path, &dest.mode);
+                    #[cfg(test)]
+                    let injected_dest_failure = TEST_FAIL_DEST_CLEANUP_SKILL_ID
+                        .with(|slot| slot.borrow().as_deref() == Some(skill.id.as_str()));
+                    #[cfg(not(test))]
+                    let injected_dest_failure = false;
+
+                    let dest_res = if injected_dest_failure {
+                        Err(anyhow::anyhow!(
+                            "injected destination unlink failure for {}",
+                            dest.path.display()
+                        ))
+                    } else {
+                        remove_verified_inactive_destination(dest)
+                    };
+                    if let Err(err) = dest_res {
+                        errors.push(PackRemoveError {
+                            skill_id: skill.id.clone(),
+                            name: skill.name.clone(),
+                            reason: format!(
+                                "post-commit destination cleanup failed for {}: {err:#}",
+                                dest.path.display()
+                            ),
+                        });
+                    }
                 }
 
                 #[cfg(test)]
@@ -900,7 +1021,16 @@ pub fn remove_dormant_skills_in_pack_internal(
                 &resolved_key,
             ) {
                 Ok(note) => note.is_some(),
-                Err(err) => return Ok(Err(AppError::io(format!("{err:#}")))),
+                Err(err) => {
+                    errors.push(PackRemoveError {
+                        skill_id: resolved_key.clone(),
+                        name: resolved_key.clone(),
+                        reason: format!("pack curation note unreadable: {err:#}"),
+                    });
+                    curation_notes::note_path_for(CurationNoteScope::Pack, &resolved_key)
+                        .ok()
+                        .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok())
+                }
             };
 
             skipped.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
@@ -908,6 +1038,7 @@ pub fn remove_dormant_skills_in_pack_internal(
                 ok: errors.is_empty(),
                 pack_key: resolved_key,
                 dry_run: false,
+                incomplete_project_evidence: false,
                 would_remove: Vec::new(),
                 removed,
                 skipped,
@@ -921,13 +1052,15 @@ pub fn remove_dormant_skills_in_pack_internal(
 }
 
 /// Read-only dry-run helper reusing caller-provided `(all_skills, projections)`
-/// so read-only CLI verbs perform at most one workspace scan (`AGY-W10-W2-1`,
+/// and scan completeness so read-only CLI verbs perform at most one workspace
+/// scan and never mark uncertain skills removable (`AGY-W10-W2-1`, `CODEX-W10-W2-1`,
 /// `AGY-W10-W2-7`, `CODEX-W10-W2-8`).
 pub fn remove_dormant_skills_in_pack_dry_run_with_snapshot(
     store: &SkillStore,
     resolved_pack_key: &str,
     all_skills: &[SkillRecord],
     projections: &[SkillDeploymentProjection],
+    incomplete_project_evidence: bool,
 ) -> Result<PackRemoveDormantReport, AppError> {
     let member_skills: Vec<SkillRecord> = all_skills
         .iter()
@@ -939,8 +1072,12 @@ pub fn remove_dormant_skills_in_pack_dry_run_with_snapshot(
             "Pack has no live skills: {resolved_pack_key}"
         )));
     }
-    let (candidates, skipped, errors) =
-        classify_pack_members_for_dormant_removal(store, &member_skills, projections)?;
+    let (candidates, skipped, mut errors) = classify_pack_members_for_dormant_removal(
+        store,
+        &member_skills,
+        projections,
+        incomplete_project_evidence,
+    )?;
     let would_remove: Vec<PackDormantCandidate> = candidates
         .into_iter()
         .map(|c| PackDormantCandidate {
@@ -948,15 +1085,28 @@ pub fn remove_dormant_skills_in_pack_dry_run_with_snapshot(
             name: c.skill.name,
         })
         .collect();
-    let pack_note_preserved =
-        curation_notes::get_curation_note(CurationNoteScope::Pack, resolved_pack_key)
-            .map_err(|err| AppError::io(format!("{err:#}")))?
-            .is_some();
+    let pack_note_preserved = match curation_notes::get_curation_note(
+        CurationNoteScope::Pack,
+        resolved_pack_key,
+    ) {
+        Ok(note) => note.is_some(),
+        Err(err) => {
+            errors.push(PackRemoveError {
+                skill_id: resolved_pack_key.to_string(),
+                name: resolved_pack_key.to_string(),
+                reason: format!("pack curation note unreadable: {err:#}"),
+            });
+            curation_notes::note_path_for(CurationNoteScope::Pack, resolved_pack_key)
+                .ok()
+                .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok())
+        }
+    };
 
     Ok(PackRemoveDormantReport {
         ok: errors.is_empty(),
         pack_key: resolved_pack_key.to_string(),
         dry_run: true,
+        incomplete_project_evidence,
         would_remove,
         removed: Vec::new(),
         skipped,
@@ -1325,11 +1475,19 @@ mod tests {
                 "must perform 0 probes inside offline disabled root; touched={touched:?}"
             );
 
-            // Dry-run preview protects both deployed skills and writes nothing.
+            // Dry-run preview carries `incomplete_project_evidence == true` and
+            // MUST NOT mark uncertain candidates removable (`CODEX-W10-W2-1`, `AGY-W10-W2-1`).
             let preview = remove_dormant_skills_in_pack_internal(&env.store, pack_key, true).unwrap();
-            assert_eq!(preview.would_remove.len(), 1);
-            assert_eq!(preview.would_remove[0].skill_id, "s-dormant");
-            assert_eq!(preview.skipped.len(), 2);
+            assert!(preview.incomplete_project_evidence);
+            assert!(
+                preview.would_remove.is_empty(),
+                "incomplete project scan must leave would_remove empty; got {:?}",
+                preview.would_remove
+            );
+            assert!(preview.skipped.iter().any(|s| {
+                s.skill_id == "s-dormant" && s.reason == "unverifiable_incomplete_project_scan"
+            }));
+            assert_eq!(preview.skipped.len(), 3);
 
             // Live removal MUST fail closed while an unreconciled offline root exists!
             let blocked =
@@ -1369,7 +1527,7 @@ mod tests {
             let dir = crate::core::central_repo::skills_dir().join(id);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("SKILL.md"), format!("---\nname: Review\n---\n{body}\n")).unwrap();
-            let hash = content_hash::hash_directory(&dir).unwrap();
+            let hash = crate::core::content_hash::hash_directory(&dir).unwrap();
             env.store
                 .insert_skill(&SkillRecord {
                     id: id.to_string(),
@@ -1675,5 +1833,296 @@ mod tests {
         let err_one =
             crate::commands::skills::managed_skill_by_id(&env.store, "s-preset-err").unwrap_err();
         assert_eq!(err_one.kind, ErrorKind::Database);
+    }
+
+    #[test]
+    fn post_r2_item_c_full_tree_copy_inventory_protects_dotgit_gitignore_and_surfaces_dest_unlink_error() {
+        let env = test_env();
+        let pack_url = "https://github.com/acme/item-c-pack.git";
+        let pack_key = "repo:github.com/acme/item-c-pack";
+
+        seed_skill(&env.store, "s-dotgit-copy", pack_url, &[]);
+        seed_skill(&env.store, "s-gitignore-copy", pack_url, &[]);
+        seed_skill(&env.store, "s-dest-fail-link", pack_url, &[]);
+
+        let inst_dir = env._tmp.path().join("inst-item-c");
+        fs::create_dir_all(&inst_dir).unwrap();
+        env.store
+            .upsert_deployment_target(&target_registry::DeploymentTargetRecord {
+                id: "instance:codex:itemc".to_string(),
+                kind: target_registry::TargetKind::AgentInstance,
+                agent_key: "codex".to_string(),
+                instance_key: Some("itemc".to_string()),
+                project_id: None,
+                display_name: "Codex ItemC".to_string(),
+                skills_dir: inst_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "test".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // (1) Disabled copy with IDENTICAL SKILL.md plus a destination-only `.git/HEAD`
+        //     (invisible to `content_hash::hash_directory`!).
+        let dotgit_dest = inst_dir.join("s-dotgit-copy");
+        fs::create_dir_all(dotgit_dest.join(".git")).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-dotgit-copy/SKILL.md"),
+            dotgit_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        fs::write(dotgit_dest.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-dotgit".to_string(),
+                skill_id: "s-dotgit-copy".to_string(),
+                target_id: "instance:codex:itemc".to_string(),
+                relative_path: "s-dotgit-copy".to_string(),
+                target_path: dotgit_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // (2) Disabled copy with IDENTICAL SKILL.md plus a destination-only `.gitignore`.
+        let gitignore_dest = inst_dir.join("s-gitignore-copy");
+        fs::create_dir_all(&gitignore_dest).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-gitignore-copy/SKILL.md"),
+            gitignore_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        fs::write(gitignore_dest.join(".gitignore"), "*.local\n").unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-gitignore".to_string(),
+                skill_id: "s-gitignore-copy".to_string(),
+                target_id: "instance:codex:itemc".to_string(),
+                relative_path: "s-gitignore-copy".to_string(),
+                target_path: gitignore_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // (3) Verified disabled link whose unlink fails via injected destination error.
+        let fail_link = inst_dir.join("s-dest-fail-link");
+        create_dir_link_for_test(
+            &crate::core::central_repo::skills_dir().join("s-dest-fail-link"),
+            &fail_link,
+        );
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-fail-link".to_string(),
+                skill_id: "s-dest-fail-link".to_string(),
+                target_id: "instance:codex:itemc".to_string(),
+                relative_path: "s-dest-fail-link".to_string(),
+                target_path: fail_link.to_string_lossy().to_string(),
+                mode: "symlink".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        sync_metadata::write_all_from_db(&env.store).unwrap();
+
+        // Preview MUST skip both `.git` and `.gitignore` copies as `diverged_inactive_copy`.
+        let preview = remove_dormant_skills_in_pack_internal(&env.store, pack_key, true).unwrap();
+        assert!(preview
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-dotgit-copy" && s.reason == "diverged_inactive_copy"));
+        assert!(preview
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-gitignore-copy" && s.reason == "diverged_inactive_copy"));
+        assert_eq!(preview.would_remove.len(), 1);
+        assert_eq!(preview.would_remove[0].skill_id, "s-dest-fail-link");
+
+        // Live apply with injected destination unlink failure on `s-dest-fail-link`:
+        // preserves `.git/HEAD` & `.gitignore`, retains `s-dest-fail-link` in `removed`,
+        // flushes portable metadata, and surfaces the destination error in `report.errors`.
+        TEST_FAIL_DEST_CLEANUP_SKILL_ID
+            .with(|slot| *slot.borrow_mut() = Some("s-dest-fail-link".to_string()));
+        let report = remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        TEST_FAIL_DEST_CLEANUP_SKILL_ID.with(|slot| *slot.borrow_mut() = None);
+
+        assert!(!report.ok);
+        assert!(dotgit_dest.join(".git/HEAD").exists());
+        assert!(gitignore_dest.join(".gitignore").exists());
+        assert!(env.store.get_skill_by_id("s-dotgit-copy").unwrap().is_some());
+        assert!(env.store.get_skill_by_id("s-gitignore-copy").unwrap().is_some());
+        assert!(report.removed.iter().any(|r| r.skill_id == "s-dest-fail-link"));
+        assert!(report.errors.iter().any(|e| {
+            e.skill_id == "s-dest-fail-link" && e.reason.contains("destination cleanup failed")
+        }));
+        sync_metadata::reindex_from_metadata(&env.store).unwrap();
+        assert!(env.store.get_skill_by_id("s-dest-fail-link").unwrap().is_none());
+    }
+
+    #[test]
+    fn post_r2_item_d_corrupt_pack_note_preserves_committed_removal_receipt_and_metadata_flush() {
+        let env = test_env();
+        let pack_url = "https://github.com/acme/item-d-pack.git";
+        let pack_key = "repo:github.com/acme/item-d-pack";
+
+        seed_skill(&env.store, "s-del-ok", pack_url, &[]);
+        sync_metadata::write_all_from_db(&env.store).unwrap();
+
+        // Corrupt the pack note file on disk before live dormant removal.
+        let note_path = curation_notes::note_path_for(CurationNoteScope::Pack, pack_key).unwrap();
+        fs::create_dir_all(note_path.parent().unwrap()).unwrap();
+        fs::write(&note_path, "{ corrupt pack note json").unwrap();
+
+        let report = remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(!report.ok, "corrupt pack note must surface report-level error");
+        assert!(
+            report.pack_note_preserved,
+            "existing pack-note file remains on disk and must be reported preserved"
+        );
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.removed[0].skill_id, "s-del-ok");
+        assert!(report
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("pack curation note unreadable")));
+
+        // Verify metadata flush still succeeded so reindex does NOT resurrect `s-del-ok`.
+        sync_metadata::reindex_from_metadata(&env.store).unwrap();
+        assert!(env.store.get_skill_by_id("s-del-ok").unwrap().is_none());
+    }
+
+    #[test]
+    fn post_r2_item_e_derive_skill_pack_round_trips_through_set_curation_note() {
+        let env = test_env();
+        let cases: &[(&str, &str)] = &[
+            ("git", "https://git.example.com/tools.git"),
+            ("git", "https://github.com/acme/tools.git"),
+            ("well-known", "http://example.org:443/skill"),
+            ("well-known", "https://example.org:80/skill"),
+            ("well-known", "https://example.org:0443/skill"),
+            ("well-known", "https://[::1]:8443/skill"),
+        ];
+        for (idx, (source_type, source_ref)) in cases.iter().enumerate() {
+            let rec = SkillRecord {
+                id: format!("s-rt-{idx}"),
+                name: format!("rt-{idx}"),
+                description: None,
+                source_type: (*source_type).to_string(),
+                source_ref: Some((*source_ref).to_string()),
+                source_ref_resolved: Some((*source_ref).to_string()),
+                source_subpath: None,
+                source_branch: None,
+                source_revision: None,
+                remote_revision: None,
+                central_path: "/lib/rt".to_string(),
+                content_hash: None,
+                enabled: true,
+                created_at: 1,
+                updated_at: 1,
+                status: "ok".to_string(),
+                update_status: "up_to_date".to_string(),
+                last_checked_at: None,
+                last_check_error: None,
+            };
+            let derived = packs::derive_skill_pack(&rec);
+            let saved = set_curation_note_internal(
+                &env.store,
+                "pack",
+                &derived.pack_key,
+                "Round-trip verified",
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "derived pack_key {:?} from ({source_type}, {source_ref}) must round-trip: {e}",
+                    derived.pack_key
+                )
+            });
+            assert_eq!(saved.target_key, derived.pack_key);
+        }
+    }
+
+    #[test]
+    fn post_r2_item_f_typed_tag_facet_error_classification_no_substring_heuristics() {
+        let env = test_env();
+        seed_skill(&env.store, "s-lock-tag", "https://github.com/acme/t.git", &["lock"]);
+
+        // (1) Validation error naming source tag `"lock"` with empty target -> `InvalidInput`
+        //     (NOT `Io` despite the substring `"lock"` in the error message!).
+        let bad_plan = TagFacetMigrationPlan {
+            actions: vec![tag_facets::TagFacetMigrationAction {
+                from_tag: "lock".to_string(),
+                to_tag: Some("".to_string()),
+                action: tag_facets::TagFacetMigrationActionKind::Rename,
+                reason: "bad".to_string(),
+                affected_skill_count: 1,
+                affected_skill_ids: vec!["s-lock-tag".to_string()],
+                expected_skill_ids: vec!["s-lock-tag".to_string()],
+            }],
+            total_tags_inspected: 1,
+            total_skills_affected: 1,
+            drop_profile_tags: false,
+        };
+        let val_err =
+            apply_tag_facet_migration_internal(&env.store, Some(bad_plan), false, false)
+                .unwrap_err();
+        assert_eq!(
+            val_err.kind,
+            ErrorKind::InvalidInput,
+            "rename of tag named 'lock' to '' must classify as InvalidInput, got {val_err:?}"
+        );
+
+        // (2) Linked `.skills-manager` metadata root -> `Io`.
+        let outside = env._tmp.path().join("outside-meta");
+        fs::create_dir_all(&outside).unwrap();
+        let meta_dir = sync_metadata::metadata_dir();
+        if meta_dir.exists() {
+            fs::remove_dir_all(&meta_dir).unwrap();
+        }
+        create_dir_link_for_test(&outside, &meta_dir);
+        let io_err =
+            apply_tag_facet_migration_internal(&env.store, None, false, false).unwrap_err();
+        assert_eq!(
+            io_err.kind,
+            ErrorKind::Io,
+            "linked .skills-manager must classify as Io, got {io_err:?}"
+        );
+        #[cfg(windows)]
+        junction::delete(&meta_dir).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&meta_dir).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+
+        // (3) Dropped `skill_tags` table -> `Database` (bare rusqlite "no such table").
+        env.store
+            .in_write_transaction(|conn| conn.execute_batch("DROP TABLE skill_tags;"))
+            .unwrap();
+        let db_err =
+            apply_tag_facet_migration_internal(&env.store, None, false, false).unwrap_err();
+        assert_eq!(
+            db_err.kind,
+            ErrorKind::Database,
+            "dropped skill_tags table must classify as Database, got {db_err:?}"
+        );
     }
 }

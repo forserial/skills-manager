@@ -1817,7 +1817,13 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .into_iter()
             .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
-            let listed = list_with_local_changes(store, summaries, modified, uncheckpointed)?;
+            let listed = list_with_local_changes_from_records(
+                store,
+                summaries,
+                &all_records,
+                modified,
+                uncheckpointed,
+            )?;
             let enriched = enrich_filter_and_sort_listed_skills_with_projections(
                 store,
                 listed,
@@ -3192,18 +3198,36 @@ fn enrich_filter_and_sort_listed_skills_with_projections(
     Ok(out)
 }
 
+#[cfg(test)]
 fn list_with_local_changes(
     store: &SkillStore,
     summaries: Vec<SkillSummary>,
     modified_only: bool,
     uncheckpointed_only: bool,
 ) -> anyhow::Result<Vec<ListedSkill>> {
+    let all_records = store.get_all_skills()?;
+    list_with_local_changes_from_records(
+        store,
+        summaries,
+        &all_records,
+        modified_only,
+        uncheckpointed_only,
+    )
+}
+
+fn list_with_local_changes_from_records(
+    store: &SkillStore,
+    summaries: Vec<SkillSummary>,
+    all_records: &[app_lib::core::skill_store::SkillRecord],
+    modified_only: bool,
+    uncheckpointed_only: bool,
+) -> anyhow::Result<Vec<ListedSkill>> {
     let wanted: std::collections::HashSet<&str> =
         summaries.iter().map(|s| s.id.as_str()).collect();
-    let records: Vec<_> = store
-        .get_all_skills()?
-        .into_iter()
+    let records: Vec<_> = all_records
+        .iter()
         .filter(|skill| wanted.contains(skill.id.as_str()))
+        .cloned()
         .collect();
     let changes = app_lib::core::baseline::local_changes_for(store, &records)?;
     Ok(join_local_changes_filtered(

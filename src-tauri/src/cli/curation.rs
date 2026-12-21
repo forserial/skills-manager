@@ -527,14 +527,16 @@ fn saturating_usage_total<'a>(
 struct ReadOnlyPackSnapshot {
     skills: Vec<SkillRecord>,
     projections: Vec<SkillDeploymentProjection>,
+    incomplete_project_evidence: bool,
     usage_map: HashMap<String, HermesUsageSummary>,
     pack_notes: HashMap<String, String>,
     summaries: Vec<PackSummaryDto>,
 }
 
 /// Capture one consistent read-only pack snapshot (skills, authoritative
-/// projections, Hermes usage, strict pack notes, and summaries) per CLI command
-/// (`AGY-W10-W2-1`, `AGY-W10-W2-7`, `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
+/// projections, scan completeness, Hermes usage, strict pack notes, and
+/// summaries) per CLI command (`AGY-W10-W2-1`, `AGY-W10-W2-7`,
+/// `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
 fn load_read_only_pack_snapshot(store: &SkillStore) -> Result<ReadOnlyPackSnapshot> {
     let skills = store.get_all_skills()?;
     let proj_report =
@@ -552,6 +554,7 @@ fn load_read_only_pack_snapshot(store: &SkillStore) -> Result<ReadOnlyPackSnapsh
     Ok(ReadOnlyPackSnapshot {
         skills,
         projections: proj_report.projections,
+        incomplete_project_evidence: proj_report.incomplete_project_evidence,
         usage_map,
         pack_notes,
         summaries,
@@ -760,6 +763,7 @@ fn run_pack_remove_dormant(
             &resolved_key,
             &snapshot.skills,
             &snapshot.projections,
+            snapshot.incomplete_project_evidence,
         )
         .map_err(map_app_err);
     }
@@ -2032,6 +2036,7 @@ mod tests {
             .unwrap();
 
         project_cmd::reset_read_only_project_scan_count();
+        app_lib::core::skill_store::reset_get_all_skills_call_count();
         crate::run_skills(
             SkillsArgs {
                 command: SkillsCommand::List {
@@ -2063,6 +2068,11 @@ mod tests {
             project_cmd::read_only_project_scan_count(),
             1,
             "skills list --scope project must scan unreconciled project roots exactly once"
+        );
+        assert_eq!(
+            app_lib::core::skill_store::get_all_skills_call_count(),
+            1,
+            "skills list must execute SkillStore::get_all_skills exactly once (Item G)"
         );
 
         project_cmd::reset_read_only_project_scan_count();
@@ -2125,7 +2135,31 @@ mod tests {
                 .note,
             "Active pack note"
         );
-        // Zero-skill canonical pack note resolves case-insensitively on `notes get` and `notes clear`.
+        // Zero-skill canonical pack notes (including single-segment hosted Git and
+        // `site:example.org:443`) round-trip through CLI `notes set pack` (`CODEX-W10-W2-11`),
+        // and resolve case-insensitively on `notes get` and `notes clear`.
+        for extra_key in ["repo:git.example.com/tools", "site:example.org:443"] {
+            run_notes(
+                NotesArgs {
+                    command: NotesCommand::Set {
+                        scope: "pack".to_string(),
+                        reference: extra_key.to_string(),
+                        text: "Canonical round-trip".to_string(),
+                        dry_run: false,
+                    },
+                },
+                &fx.store,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                curation_notes::get_curation_note(CurationNoteScope::Pack, extra_key)
+                    .unwrap()
+                    .unwrap()
+                    .note,
+                "Canonical round-trip"
+            );
+        }
         let retired_key = "repo:github.com/acme/retired-pack";
         run_notes(
             NotesArgs {
