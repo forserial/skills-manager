@@ -32,6 +32,11 @@ import {
   onPresetBindingsChanged,
   resolveBoundTargetRoute,
 } from "../../lib/presetStatus";
+import {
+  getCurationNotes,
+  onCurationNotesChanged,
+} from "../../lib/curationApi";
+import { CurationNoteEditor } from "../CurationNoteEditor";
 
 export type PresetMembershipFilter = "all" | "direct" | "inherited";
 
@@ -120,8 +125,10 @@ export function PresetCompositionHeader({
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [presetNote, setPresetNote] = useState<string | null>(null);
 
   const reqSeqRef = useRef(0);
+  const noteReqSeqRef = useRef(0);
   const mutatingRef = useRef(false);
   const pickerRef = useRef<HTMLDivElement>(null);
   const onCompositionLoadedRef = useRef(onCompositionLoaded);
@@ -139,13 +146,50 @@ export function PresetCompositionHeader({
     reloadNonce,
   ].join("|");
 
-  // Immediately drop stale composition state when switching presets.
+  // Immediately drop stale composition and note state when switching presets.
   useEffect(() => {
     setDetail(null);
     onCompositionLoadedRef.current(null);
     setMutationError(null);
     setPickerOpen(false);
+    setPresetNote(null);
   }, [presetId]);
+
+  const fetchPresetNote = useCallback(async (targetPresetId: string) => {
+    const seq = ++noteReqSeqRef.current;
+    try {
+      const notes = await getCurationNotes("preset");
+      if (noteReqSeqRef.current !== seq) return;
+      if (!Array.isArray(notes)) {
+        setPresetNote(null);
+        return;
+      }
+      const match = notes.find(
+        (record) => record.scope === "preset" && record.target_key === targetPresetId,
+      );
+      setPresetNote(match?.note ?? null);
+    } catch {
+      if (noteReqSeqRef.current !== seq) return;
+      setPresetNote(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchPresetNote(presetId);
+  }, [presetId, fetchPresetNote]);
+
+  useEffect(() => {
+    return onCurationNotesChanged((eventDetail) => {
+      if (eventDetail.scope !== "preset") return;
+      if (eventDetail.targetKey && eventDetail.targetKey !== presetId) return;
+      if (eventDetail.targetKey === presetId && eventDetail.note !== undefined) {
+        noteReqSeqRef.current += 1;
+        setPresetNote(eventDetail.note);
+        return;
+      }
+      void fetchPresetNote(presetId);
+    });
+  }, [presetId, fetchPresetNote]);
 
   const fetchComposition = useCallback(async (targetPresetId: string) => {
     const seq = ++reqSeqRef.current;
@@ -641,6 +685,20 @@ export function PresetCompositionHeader({
           </button>
         </div>
       )}
+
+      {/* Preset curation note */}
+      <div
+        data-testid="preset-curation-note-row"
+        className="border-t border-border-faint pt-2"
+      >
+        <CurationNoteEditor
+          scope="preset"
+          targetKey={preset.id}
+          note={presetNote}
+          variant="inline"
+          onSaved={setPresetNote}
+        />
+      </div>
 
       {mutationError && (
         <div

@@ -3,6 +3,7 @@ import { act } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mount, cleanup } from "../test-utils/mount";
 import type { ManagedSkill } from "../lib/tauri";
+import { dispatchCurationNotesChanged } from "../lib/curationApi";
 import { AppProvider, useApp } from "./AppContext";
 
 const mocks = vi.hoisted(() => ({
@@ -119,4 +120,107 @@ it("preserves a persisted non-first viewedPresetId while initial get_presets is 
   expect(node.querySelector('[data-testid="viewed-probe"]')?.textContent).toBe("preset-two:Two");
   expect(localStorage.getItem("skills-manager.viewedPresetId")).toBe("preset-two");
   localStorage.removeItem("skills-manager.viewedPresetId");
+});
+
+it("loads hermesUsageSignals asynchronously without blocking initial paint and degrades cleanly to {} on error", async () => {
+  let resolveUsage!: (value: Record<string, unknown>) => void;
+  mocks.invoke.mockImplementation((cmd: string) => {
+    if (cmd === "get_managed_skills") return Promise.resolve([gitSkill]);
+    if (cmd === "get_hermes_usage_signals") {
+      return new Promise((resolve) => {
+        resolveUsage = resolve;
+      });
+    }
+    if (cmd === "check_app_update") return Promise.resolve({ has_update: false });
+    if (cmd === "get_settings" || cmd === "get_active_preset") return Promise.resolve(null);
+    return Promise.resolve([]);
+  });
+
+  function Probe() {
+    const { loading, managedSkills, hermesUsageSignals, refreshHermesUsageSignals } = useApp();
+    return (
+      <div>
+        <span data-testid="loading">{String(loading)}</span>
+        <span data-testid="skills">{managedSkills.length}</span>
+        <span data-testid="uses">{hermesUsageSignals.alpha?.use_count ?? 0}</span>
+        <button type="button" data-testid="reload-usage" onClick={() => void refreshHermesUsageSignals()}>
+          reload
+        </button>
+      </div>
+    );
+  }
+
+  const node = mount(
+    <AppProvider>
+      <Probe />
+    </AppProvider>
+  );
+  await act(async () => {});
+
+  // Initial managed skills finished loading while Hermes usage signals are still pending.
+  expect(node.querySelector('[data-testid="loading"]')?.textContent).toBe("false");
+  expect(node.querySelector('[data-testid="skills"]')?.textContent).toBe("1");
+  expect(node.querySelector('[data-testid="uses"]')?.textContent).toBe("0");
+
+  await act(async () => {
+    resolveUsage({
+      alpha: {
+        use_count: 7,
+        view_count: 12,
+        last_used_at: "2026-12-20T00:00:00Z",
+        last_used_at_ms: 1766188800000,
+        profile_count: 2,
+        sources: ["default", "work"],
+      },
+    });
+  });
+  expect(node.querySelector('[data-testid="uses"]')?.textContent).toBe("7");
+
+  // Failure on refresh degrades gracefully to `{}` without crashing.
+  const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.invoke.mockImplementation((cmd: string) => {
+    if (cmd === "get_hermes_usage_signals") return Promise.reject(new Error("offline"));
+    return Promise.resolve([]);
+  });
+  await act(async () => {
+    node.querySelector<HTMLButtonElement>('[data-testid="reload-usage"]')!.click();
+  });
+  expect(node.querySelector('[data-testid="uses"]')?.textContent).toBe("0");
+  errSpy.mockRestore();
+});
+
+it("refreshes managedSkills on skill-scoped curation note changes and ignores pack/preset events", async () => {
+  mocks.invoke.mockImplementation(async (cmd: string) => {
+    if (cmd === "get_managed_skills") return [{ ...gitSkill, curation_note: "backend note" }];
+    if (cmd === "get_hermes_usage_signals") return {};
+    if (cmd === "check_app_update") return { has_update: false };
+    if (cmd === "get_settings" || cmd === "get_active_preset") return null;
+    return [];
+  });
+
+  function Probe() {
+    const { managedSkills } = useApp();
+    return <span data-testid="note">{managedSkills[0]?.curation_note ?? ""}</span>;
+  }
+
+  const node = mount(
+    <AppProvider>
+      <Probe />
+    </AppProvider>
+  );
+  await act(async () => {});
+
+  const before = calls("get_managed_skills");
+
+  await act(async () => {
+    dispatchCurationNotesChanged({ scope: "pack", targetKey: "repo:github.com/a/b", note: "pack" });
+    dispatchCurationNotesChanged({ scope: "preset", targetKey: "preset-1", note: "preset" });
+  });
+  expect(calls("get_managed_skills")).toBe(before);
+
+  await act(async () => {
+    dispatchCurationNotesChanged({ scope: "skill", targetKey: "alpha", note: "updated note" });
+  });
+  expect(calls("get_managed_skills")).toBe(before + 1);
+  expect(node.querySelector('[data-testid="note"]')?.textContent).toBe("backend note");
 });
