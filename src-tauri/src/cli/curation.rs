@@ -66,33 +66,48 @@ pub(crate) struct LibraryWatchedSkillReport {
 }
 
 /// Load latest evaluation summaries enriched with `verdict` and `agent` in one
-/// pass over evaluated skills only.
+/// SQLite query and at most one non-waking directory hash per evaluated skill
+/// (`CODEX-W10-W2-10`).
 pub(crate) fn load_listed_evaluations(
     store: &SkillStore,
 ) -> Result<HashMap<String, ListedEvaluationSummary>> {
-    let summaries = store.latest_evaluation_summaries()?;
+    let summaries = store.latest_enriched_evaluation_summaries()?;
     let mut map = HashMap::with_capacity(summaries.len());
     for summary in summaries {
-        let record = store.get_evaluation(&summary.evaluation_id).ok().flatten();
-        let verdict = record
-            .as_ref()
-            .and_then(|r| r.result.as_ref())
-            .map(|res| res.verdict.clone());
-        let agent = record.map(|r| r.agent);
         map.insert(
             summary.skill_id,
             ListedEvaluationSummary {
                 grade: summary.grade,
                 score_value: summary.score_value,
                 score_max: summary.score_max,
-                verdict,
+                verdict: summary.verdict,
                 stale: summary.stale,
                 evaluated_at: summary.finished_at,
-                agent,
+                agent: summary.agent,
             },
         );
     }
     Ok(map)
+}
+
+/// Load the latest successful library evaluation for ONE skill in a single SQL
+/// query with at most one non-waking directory hash of that skill's directory
+/// (`CODEX-W10-W2-10`).
+pub(crate) fn load_listed_evaluation_for_skill(
+    store: &SkillStore,
+    skill_id: &str,
+) -> Result<Option<ListedEvaluationSummary>> {
+    Ok(store
+        .latest_enriched_evaluation_for_skill(skill_id)?
+        .map(|summary| ListedEvaluationSummary {
+            grade: summary.grade,
+            score_value: summary.score_value,
+            score_max: summary.score_max,
+            verdict: summary.verdict,
+            stale: summary.stale,
+            evaluated_at: summary.finished_at,
+            agent: summary.agent,
+        }))
 }
 
 /// Build a compact watch summary for one skill without hitting the network.
@@ -196,7 +211,11 @@ pub(crate) fn matches_grade_filter(
     normalized_filter: &str,
 ) -> bool {
     match normalized_filter {
-        "ungraded" => eval.is_none(),
+        "ungraded" => eval.is_none_or(|e| {
+            e.grade
+                .as_deref()
+                .is_none_or(|g| g.trim().is_empty())
+        }),
         "stale" => eval.is_some_and(|e| e.stale),
         letter => eval
             .and_then(|e| e.grade.as_deref())
@@ -495,24 +514,65 @@ fn resolve_pack_from_summaries(
     ))))
 }
 
+fn saturating_usage_total<'a>(
+    skill_ids: impl IntoIterator<Item = &'a str>,
+    usage_map: &HashMap<String, HermesUsageSummary>,
+) -> u64 {
+    skill_ids
+        .into_iter()
+        .filter_map(|id| usage_map.get(id))
+        .fold(0u64, |acc, u| acc.saturating_add(u.use_count))
+}
+
+struct ReadOnlyPackSnapshot {
+    skills: Vec<SkillRecord>,
+    projections: Vec<SkillDeploymentProjection>,
+    usage_map: HashMap<String, HermesUsageSummary>,
+    pack_notes: HashMap<String, String>,
+    summaries: Vec<PackSummaryDto>,
+}
+
+/// Capture one consistent read-only pack snapshot (skills, authoritative
+/// projections, Hermes usage, strict pack notes, and summaries) per CLI command
+/// (`AGY-W10-W2-1`, `AGY-W10-W2-7`, `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
+fn load_read_only_pack_snapshot(store: &SkillStore) -> Result<ReadOnlyPackSnapshot> {
+    let skills = store.get_all_skills()?;
+    let proj_report =
+        project_cmd::load_authoritative_deployment_projections_read_only(store, &skills)
+            .map_err(map_app_err)?;
+    let usage_map = usage_signals::collect_hermes_usage_for_skills(store, &skills);
+    let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+    let summaries = packs::summarize_packs_with_projections(
+        store,
+        &skills,
+        &proj_report.projections,
+        Some(&usage_map),
+        Some(&pack_notes),
+    )?;
+    Ok(ReadOnlyPackSnapshot {
+        skills,
+        projections: proj_report.projections,
+        usage_map,
+        pack_notes,
+        summaries,
+    })
+}
+
 pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Result<()> {
     match args.command {
         PacksCommand::List { dormant_only } => {
-            let skills = store.get_all_skills()?;
-            let usage_map = usage_signals::collect_hermes_usage_for_skills(store, &skills);
-            let mut summaries = packs::summarize_packs(store)?;
+            let mut snapshot = load_read_only_pack_snapshot(store)?;
             if dormant_only {
-                summaries.retain(|p| p.dormant_count > 0);
+                snapshot.summaries.retain(|p| p.dormant_count > 0);
             }
-            let rows: Vec<PackListRow> = summaries
+            let rows: Vec<PackListRow> = snapshot
+                .summaries
                 .into_iter()
                 .map(|summary| {
-                    let hermes_use_count: u64 = summary
-                        .skill_ids
-                        .iter()
-                        .filter_map(|id| usage_map.get(id))
-                        .map(|u| u.use_count)
-                        .sum();
+                    let hermes_use_count = saturating_usage_total(
+                        summary.skill_ids.iter().map(String::as_str),
+                        &snapshot.usage_map,
+                    );
                     PackListRow {
                         summary,
                         hermes_use_count,
@@ -523,15 +583,16 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
             Ok(())
         }
         PacksCommand::Show { pack_key } => {
-            let skills = store.get_all_skills()?;
-            let summaries = packs::summarize_packs(store)?;
-            let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
-            let (resolved_key, summary_opt) =
-                resolve_pack_from_summaries(&summaries, &pack_notes, &pack_key)?;
+            let snapshot = load_read_only_pack_snapshot(store)?;
+            let (resolved_key, summary_opt) = resolve_pack_from_summaries(
+                &snapshot.summaries,
+                &snapshot.pack_notes,
+                &pack_key,
+            )?;
 
             let Some(summary) = summary_opt else {
                 // Zero-skill pack that still carries a preserved `fork-pack-note`.
-                let note = pack_notes.get(&resolved_key).cloned();
+                let note = snapshot.pack_notes.get(&resolved_key).cloned();
                 let empty_summary = PackSummaryDto {
                     pack_key: resolved_key.clone(),
                     pack_label: resolved_key,
@@ -559,10 +620,9 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
                 return Ok(());
             };
 
-            let projections = store.list_all_skill_deployment_projections()?;
             let mut deployments_by_skill: HashMap<String, Vec<SkillDeploymentProjection>> =
                 HashMap::new();
-            for proj in projections {
+            for proj in snapshot.projections {
                 deployments_by_skill
                     .entry(proj.skill_id.clone())
                     .or_default()
@@ -570,11 +630,11 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
             }
             let in_any_preset = packs::compute_skills_in_any_preset(store)?;
             let eval_map = load_listed_evaluations(store)?;
-            let usage_map = usage_signals::collect_hermes_usage_for_skills(store, &skills);
             let skill_notes = load_skill_curation_notes_map();
             let member_set: HashSet<&str> = summary.skill_ids.iter().map(String::as_str).collect();
 
-            let mut members: Vec<PackMemberDto> = skills
+            let mut members: Vec<PackMemberDto> = snapshot
+                .skills
                 .into_iter()
                 .filter(|s| member_set.contains(s.id.as_str()))
                 .map(|skill| {
@@ -591,7 +651,7 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
                     let pinned = pinning::holds_for(&skill.id, &skill.source_type);
                     PackMemberDto {
                         grade: eval_map.get(&skill.id).and_then(|e| e.grade.clone()),
-                        hermes_usage: usage_map.get(&skill.id).cloned(),
+                        hermes_usage: snapshot.usage_map.get(&skill.id).cloned(),
                         curation_note: skill_notes.get(&skill.id).cloned(),
                         id: skill.id,
                         name: skill.name,
@@ -612,8 +672,7 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
             let hermes_use_count: u64 = members
                 .iter()
                 .filter_map(|m| m.hermes_usage.as_ref())
-                .map(|u| u.use_count)
-                .sum();
+                .fold(0u64, |acc, u| acc.saturating_add(u.use_count));
 
             print_json(
                 &PackShowReport {
@@ -634,10 +693,12 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
             dry_run,
         } => {
             let mode_override = normalize_pack_deploy_mode(mode)?;
-            let summaries = packs::summarize_packs(store)?;
-            let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
-            let (resolved_key, summary_opt) =
-                resolve_pack_from_summaries(&summaries, &pack_notes, &pack_key)?;
+            let snapshot = load_read_only_pack_snapshot(store)?;
+            let (resolved_key, summary_opt) = resolve_pack_from_summaries(
+                &snapshot.summaries,
+                &snapshot.pack_notes,
+                &pack_key,
+            )?;
             let Some(summary) = summary_opt.filter(|s| !s.skill_ids.is_empty()) else {
                 return Err(map_app_err(AppError::not_found(format!(
                     "Pack has no live skills to deploy: {resolved_key}"
@@ -685,8 +746,35 @@ fn run_pack_remove_dormant(
     pack_key: &str,
     dry_run: bool,
 ) -> Result<curation_cmd::PackRemoveDormantReport> {
-    let summaries = packs::summarize_packs(store)?;
+    if dry_run {
+        let snapshot = load_read_only_pack_snapshot(store)?;
+        let (resolved_key, summary_opt) =
+            resolve_pack_from_summaries(&snapshot.summaries, &snapshot.pack_notes, pack_key)?;
+        if summary_opt.as_ref().is_none_or(|s| s.skill_ids.is_empty()) {
+            return Err(map_app_err(AppError::not_found(format!(
+                "Pack has no live skills: {resolved_key}"
+            ))));
+        }
+        return curation_cmd::remove_dormant_skills_in_pack_dry_run_with_snapshot(
+            store,
+            &resolved_key,
+            &snapshot.skills,
+            &snapshot.projections,
+        )
+        .map_err(map_app_err);
+    }
+
+    let skills = store.get_all_skills()?;
     let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+    let summaries = packs::summarize_packs_from_inputs(
+        &skills,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &pack_notes,
+    );
     let (resolved_key, summary_opt) =
         resolve_pack_from_summaries(&summaries, &pack_notes, pack_key)?;
     if summary_opt.as_ref().is_none_or(|s| s.skill_ids.is_empty()) {
@@ -694,14 +782,8 @@ fn run_pack_remove_dormant(
             "Pack has no live skills: {resolved_key}"
         ))));
     }
-    let pack_note_preserved = pack_notes.contains_key(&resolved_key);
-    curation_cmd::remove_dormant_skills_in_pack_internal(
-        store,
-        &resolved_key,
-        pack_note_preserved,
-        dry_run,
-    )
-    .map_err(map_app_err)
+    curation_cmd::remove_dormant_skills_in_pack_internal(store, &resolved_key, false)
+        .map_err(map_app_err)
 }
 
 // ── `notes` top-level CLI command group (`B-14`) ──────────────────────────
@@ -787,11 +869,92 @@ struct NoteClearReport {
     removed: bool,
 }
 
+fn resolve_pack_note_target_key(
+    store: &SkillStore,
+    reference: &str,
+    match_existing_notes: bool,
+) -> Result<String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("note target reference cannot be empty");
+    }
+
+    let skills = store.get_all_skills()?;
+    let mut live_packs: Vec<(String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for skill in &skills {
+        let id = packs::derive_skill_pack(skill);
+        if seen.insert(id.pack_key.clone()) {
+            live_packs.push((id.pack_key, id.pack_label));
+        }
+    }
+
+    // 1. Exact live pack_key match.
+    if live_packs.iter().any(|(k, _)| k == trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
+    // 2. Exact existing pack-note key match (supports reading/clearing 0-skill or legacy notes).
+    let existing_note_keys: Vec<String> = if match_existing_notes {
+        curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?
+            .into_keys()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if existing_note_keys.iter().any(|k| k == trimmed) {
+        return Ok(trimmed.to_string());
+    }
+
+    // 3. Unique case-insensitive live pack_key or pack_label match.
+    let lower = trimmed.to_ascii_lowercase();
+    let ci_key: Vec<&String> = live_packs
+        .iter()
+        .filter(|(k, _)| k.to_ascii_lowercase() == lower)
+        .map(|(k, _)| k)
+        .collect();
+    if ci_key.len() == 1 {
+        return Ok(ci_key[0].clone());
+    }
+    let ci_label: Vec<&String> = live_packs
+        .iter()
+        .filter(|(_, lbl)| lbl.to_ascii_lowercase() == lower)
+        .map(|(k, _)| k)
+        .collect();
+    if ci_label.len() == 1 {
+        return Ok(ci_label[0].clone());
+    }
+    if ci_label.len() > 1 {
+        bail!(
+            "pack reference {trimmed:?} is ambiguous ({}); pass the full canonical pack_key",
+            ci_label.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    // 4. Unique case-insensitive match among existing saved pack notes (for get/clear).
+    let ci_note: Vec<&String> = existing_note_keys
+        .iter()
+        .filter(|k| k.to_ascii_lowercase() == lower)
+        .collect();
+    if ci_note.len() == 1 {
+        return Ok(ci_note[0].clone());
+    }
+
+    // 5. Otherwise require strict canonical pack_key syntax (allows 0-skill canonical pack
+    //    notes while rejecting raw URLs and mistyped labels like `"Acem Tools"`).
+    if packs::is_canonical_pack_key(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    Err(map_app_err(AppError::invalid_input(format!(
+        "Pack note reference {trimmed:?} did not match any live pack and is not a canonical pack key (expected repo:<host>/<owner>/<repo>, site:<host>, path:<dir>, local:import, local:folder, or unknown)"
+    ))))
+}
+
 fn resolve_note_target_key(
     store: &SkillStore,
     scope: CurationNoteScope,
     reference: &str,
-    allow_unlisted_pack: bool,
+    match_existing_pack_notes: bool,
 ) -> Result<String> {
     let trimmed = reference.trim();
     if trimmed.is_empty() {
@@ -801,12 +964,7 @@ fn resolve_note_target_key(
         CurationNoteScope::Skill => Ok(resolve_skill(store, trimmed)?.id),
         CurationNoteScope::Preset => Ok(resolve_scenario(store, trimmed)?.id),
         CurationNoteScope::Pack => {
-            let skills = store.get_all_skills()?;
-            let resolved = resolve_pack_filter_key(&skills, trimmed)?;
-            if !allow_unlisted_pack {
-                return Ok(resolved);
-            }
-            Ok(resolved)
+            resolve_pack_note_target_key(store, trimmed, match_existing_pack_notes)
         }
     }
 }
@@ -821,7 +979,7 @@ pub(crate) fn run_notes(args: NotesArgs, store: &SkillStore, json: bool) -> Resu
         }
         NotesCommand::Get { scope, reference } => {
             let parsed_scope = CurationNoteScope::parse(&scope)?;
-            let target_key = resolve_note_target_key(store, parsed_scope, &reference, false)?;
+            let target_key = resolve_note_target_key(store, parsed_scope, &reference, true)?;
             let record = curation_notes::get_curation_note(parsed_scope, &target_key)?;
             print_json(
                 &NoteGetReport {
@@ -841,7 +999,7 @@ pub(crate) fn run_notes(args: NotesArgs, store: &SkillStore, json: bool) -> Resu
             dry_run,
         } => {
             let parsed_scope = CurationNoteScope::parse(&scope)?;
-            let target_key = resolve_note_target_key(store, parsed_scope, &reference, true)?;
+            let target_key = resolve_note_target_key(store, parsed_scope, &reference, false)?;
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 bail!("curation note text cannot be empty; use `notes clear` to remove it");
@@ -896,7 +1054,7 @@ pub(crate) fn run_notes(args: NotesArgs, store: &SkillStore, json: bool) -> Resu
             dry_run,
         } => {
             let parsed_scope = CurationNoteScope::parse(&scope)?;
-            let target_key = resolve_note_target_key(store, parsed_scope, &reference, false)?;
+            let target_key = resolve_note_target_key(store, parsed_scope, &reference, true)?;
             let existing = curation_notes::get_curation_note(parsed_scope, &target_key)?;
             if dry_run {
                 print_json(
@@ -1083,16 +1241,30 @@ mod tests {
             );
         }
 
-        // Verify packs show / packs deploy --dry-run / packs remove-dormant --dry-run / skills status
-        // also select read-only store, while mutating variants do NOT.
+        // Execute `skills status`, `packs show`, `packs deploy --dry-run`, and
+        // `packs remove-dormant --dry-run` end-to-end against the uninitialized root:
+        // they cleanly fail NotFound on an empty library while creating ZERO artifacts
+        // inside `fresh_root` or `external_base` (`CODEX-W10-W2-12`).
         for ro_argv in [
-            vec!["skills-manager-cli", "skills", "status", "demo"],
-            vec!["skills-manager-cli", "packs", "show", "repo:github.com/acme/demo"],
-            vec!["skills-manager-cli", "packs", "deploy", "repo:github.com/acme/demo", "--target", "shared", "--dry-run"],
-            vec!["skills-manager-cli", "packs", "remove-dormant", "repo:github.com/acme/demo", "--dry-run"],
+            vec!["skills-manager-cli", "--json", "--skills-root", &root_str, "skills", "status", "demo"],
+            vec!["skills-manager-cli", "--json", "--skills-root", &root_str, "packs", "show", "repo:github.com/acme/demo"],
+            vec!["skills-manager-cli", "--json", "--skills-root", &root_str, "packs", "deploy", "repo:github.com/acme/demo", "--target", "shared", "--dry-run"],
+            vec!["skills-manager-cli", "--json", "--skills-root", &root_str, "packs", "remove-dormant", "repo:github.com/acme/demo", "--dry-run"],
         ] {
             let cli = Cli::try_parse_from(ro_argv.clone()).unwrap();
             assert!(crate::uses_read_only_cli_store(&cli.command), "{ro_argv:?}");
+            assert!(
+                crate::run(cli).is_err(),
+                "expected clean NotFound on empty library for {ro_argv:?}"
+            );
+            assert!(
+                !fresh_root.exists(),
+                "read-only/dry-run command {ro_argv:?} must not create skills root"
+            );
+            assert!(
+                !external_base.exists(),
+                "read-only/dry-run command {ro_argv:?} must not create external base/DB/WAL dir"
+            );
         }
         for rw_argv in [
             vec!["skills-manager-cli", "skills", "tag", "migrate-facets"],
@@ -1692,5 +1864,319 @@ mod tests {
         assert_eq!(moved_rows.len(), 1);
         assert_eq!(moved_rows[0].skill_id, "s-moved");
         assert_eq!(moved_rows[0].watches.len(), 1);
+    }
+
+    #[test]
+    fn w10_w2_r1_ungraded_verdict_only_saturating_usage_single_scan_uniform_migrate_json_and_pack_notes() {
+        let fx = setup_cli_fixture();
+        let pack_url = "https://github.com/acme/curation-r1.git";
+        let pack_key = "repo:github.com/acme/curation-r1";
+
+        let s_graded = seed_cli_skill(&fx, "s-graded", "Graded", pack_url, &["curation-r1"], 100);
+        let s_verdict_only = seed_cli_skill(
+            &fx,
+            "s-verdict-only",
+            "VerdictOnly",
+            pack_url,
+            &["curation-r1", "acumatica"],
+            200,
+        );
+        let s_never = seed_cli_skill(&fx, "s-never", "NeverEval", pack_url, &[], 300);
+
+        // (1) `--grade ungraded` includes verdict-only (`grade: None`) AND never-evaluated skills
+        //     while excluding letter-graded `"A"` (`CODEX-W10-W2-14`).
+        fx.store
+            .insert_evaluation(&EvaluationRecord {
+                id: "ev-a".to_string(),
+                skill_id: s_graded.id.clone(),
+                skill_content_hash: s_graded.content_hash.clone(),
+                evaluator: "skill-judge".to_string(),
+                evaluator_content_hash: None,
+                agent: "codex".to_string(),
+                model: None,
+                status: EvaluationStatus::Succeeded,
+                started_at: 10,
+                finished_at: 20,
+                duration_ms: 10,
+                cost_usd: None,
+                result: Some(EvaluationResult {
+                    schema_version: 1,
+                    verdict: "Great".to_string(),
+                    grade: Some("A".to_string()),
+                    score: Some(Score {
+                        value: 95.0,
+                        max: 100.0,
+                    }),
+                    dimensions: Vec::new(),
+                    findings: Vec::new(),
+                    report_markdown: "Great".to_string(),
+                    extra: Default::default(),
+                }),
+                report_md: None,
+                error: None,
+                stale: false,
+                source_revision: None,
+                baseline_revision: None,
+                subject: EvaluationSubject::Library,
+                upstream_revision: None,
+            })
+            .unwrap();
+        fx.store
+            .insert_evaluation(&EvaluationRecord {
+                id: "ev-verdict-only".to_string(),
+                skill_id: s_verdict_only.id.clone(),
+                skill_content_hash: s_verdict_only.content_hash.clone(),
+                evaluator: "skill-judge".to_string(),
+                evaluator_content_hash: None,
+                agent: "claude_code".to_string(),
+                model: None,
+                status: EvaluationStatus::Succeeded,
+                started_at: 10,
+                finished_at: 20,
+                duration_ms: 10,
+                cost_usd: None,
+                result: Some(EvaluationResult {
+                    schema_version: 1,
+                    verdict: "Pass without letter grade".to_string(),
+                    grade: None,
+                    score: None,
+                    dimensions: Vec::new(),
+                    findings: Vec::new(),
+                    report_markdown: "Pass".to_string(),
+                    extra: Default::default(),
+                }),
+                report_md: None,
+                error: None,
+                stale: false,
+                source_revision: None,
+                baseline_revision: None,
+                subject: EvaluationSubject::Library,
+                upstream_revision: None,
+            })
+            .unwrap();
+
+        let all_records = fx.store.get_all_skills().unwrap();
+        let ungraded = crate::enrich_filter_and_sort_listed_skills(
+            &fx.store,
+            crate::list_with_local_changes(
+                &fx.store,
+                crate::list_skills(&fx.store).unwrap(),
+                false,
+                false,
+            )
+            .unwrap(),
+            &all_records,
+            false,
+            None,
+            Some("ungraded"),
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let ungraded_ids: Vec<&str> = ungraded.iter().map(|u| u.skill.id.as_str()).collect();
+        assert!(ungraded_ids.contains(&s_verdict_only.id.as_str()));
+        assert!(ungraded_ids.contains(&s_never.id.as_str()));
+        assert!(!ungraded_ids.contains(&s_graded.id.as_str()));
+
+        // (2) Saturating addition on pack Hermes usage totals (`CODEX-W10-W2-7`).
+        let mut huge_usage = HashMap::new();
+        huge_usage.insert(
+            "s-a".to_string(),
+            HermesUsageSummary {
+                use_count: u64::MAX,
+                view_count: 0,
+                last_used_at: None,
+                last_used_at_ms: None,
+                profile_count: 1,
+                sources: vec!["default".to_string()],
+            },
+        );
+        huge_usage.insert(
+            "s-b".to_string(),
+            HermesUsageSummary {
+                use_count: 1,
+                view_count: 0,
+                last_used_at: None,
+                last_used_at_ms: None,
+                profile_count: 1,
+                sources: vec!["default".to_string()],
+            },
+        );
+        assert_eq!(saturating_usage_total(["s-a", "s-b"], &huge_usage), u64::MAX);
+
+        // (3) Single-snapshot project scan count (`AGY-W10-W2-7`, `CODEX-W10-W2-8`):
+        //     `skills list --scope project` and `packs show` each scan an unreconciled
+        //     project root at most ONCE per command!
+        let proj_root = fx.tmp.path().join("single-scan-proj");
+        let link_dest = proj_root.join(".claude/skills/s-graded");
+        fs::create_dir_all(link_dest.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        junction::create(&fx.skills_dir.join("s-graded"), &link_dest).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fx.skills_dir.join("s-graded"), &link_dest).unwrap();
+        fx.store
+            .insert_project(&app_lib::core::skill_store::ProjectRecord {
+                id: "p-single-scan".to_string(),
+                name: "SingleScan".to_string(),
+                path: proj_root.to_string_lossy().to_string(),
+                workspace_type: "project".to_string(),
+                linked_agent_key: None,
+                linked_agent_name: None,
+                disabled_path: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        project_cmd::reset_read_only_project_scan_count();
+        crate::run_skills(
+            SkillsArgs {
+                command: SkillsCommand::List {
+                    query: None,
+                    tags: Vec::new(),
+                    preset: None,
+                    deployed_to: None,
+                    scope: SkillScopeArg::Project,
+                    untagged: false,
+                    no_preset: false,
+                    source: None,
+                    modified: false,
+                    pinned: false,
+                    uncheckpointed: false,
+                    dormant: false,
+                    pack: None,
+                    grade: None,
+                    watched: false,
+                    watched_moved: false,
+                    facet: None,
+                    sort: None,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            project_cmd::read_only_project_scan_count(),
+            1,
+            "skills list --scope project must scan unreconciled project roots exactly once"
+        );
+
+        project_cmd::reset_read_only_project_scan_count();
+        run_packs(
+            PacksArgs {
+                command: PacksCommand::Show {
+                    pack_key: pack_key.to_string(),
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            project_cmd::read_only_project_scan_count(),
+            1,
+            "packs show must scan unreconciled project roots exactly once"
+        );
+
+        // (4) CLI `notes set/get/clear pack` canonical key enforcement (`AGY-W10-W2-3`,
+        //     `CODEX-W10-W2-11`): rejects raw URLs & mistyped labels even on `--dry-run`,
+        //     accepts unique live label & canonical 0-skill pack key, and resolves saved
+        //     0-skill pack notes case-insensitively on get/clear.
+        for bad in ["https://github.com/acme/curation-r1", "Acem Tools", "typo-label"] {
+            assert!(
+                run_notes(
+                    NotesArgs {
+                        command: NotesCommand::Set {
+                            scope: "pack".to_string(),
+                            reference: bad.to_string(),
+                            text: "Rejected".to_string(),
+                            dry_run: true,
+                        },
+                    },
+                    &fx.store,
+                    true,
+                )
+                .is_err(),
+                "notes set pack --dry-run must reject non-canonical {bad:?}"
+            );
+        }
+        // Unique live pack label resolves to canonical `pack_key`.
+        run_notes(
+            NotesArgs {
+                command: NotesCommand::Set {
+                    scope: "pack".to_string(),
+                    reference: "acme/curation-r1".to_string(),
+                    text: "Active pack note".to_string(),
+                    dry_run: false,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            curation_notes::get_curation_note(CurationNoteScope::Pack, pack_key)
+                .unwrap()
+                .unwrap()
+                .note,
+            "Active pack note"
+        );
+        // Zero-skill canonical pack note resolves case-insensitively on `notes get` and `notes clear`.
+        let retired_key = "repo:github.com/acme/retired-pack";
+        run_notes(
+            NotesArgs {
+                command: NotesCommand::Set {
+                    scope: "pack".to_string(),
+                    reference: retired_key.to_string(),
+                    text: "Retired reason".to_string(),
+                    dry_run: false,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        run_notes(
+            NotesArgs {
+                command: NotesCommand::Get {
+                    scope: "pack".to_string(),
+                    reference: "REPO:GITHUB.COM/ACME/RETIRED-PACK".to_string(),
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        run_notes(
+            NotesArgs {
+                command: NotesCommand::Clear {
+                    scope: "pack".to_string(),
+                    reference: "REPO:GITHUB.COM/ACME/RETIRED-PACK".to_string(),
+                    dry_run: false,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert!(
+            curation_notes::get_curation_note(CurationNoteScope::Pack, retired_key)
+                .unwrap()
+                .is_none()
+        );
+
+        // (5) `skills tag migrate-facets --dry-run` returns uniform `TagFacetMigrationReport`
+        //     with `dry_run: true` matching apply's schema (`AGY-W10-W2-5`).
+        let dry_report =
+            curation_cmd::apply_tag_facet_migration_internal(&fx.store, None, false, true).unwrap();
+        let dry_json = serde_json::to_value(&dry_report).unwrap();
+        assert_eq!(dry_json["dry_run"], serde_json::json!(true));
+        assert!(dry_json["applied_actions"].as_u64().unwrap() >= 1);
+        assert!(dry_json["actions"].is_array());
+        assert!(dry_json["affected_skill_ids"].is_array());
     }
 }

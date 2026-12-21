@@ -686,7 +686,7 @@ pub fn get_managed_skills_internal(store: &SkillStore) -> Result<Vec<ManagedSkil
     );
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
     let in_any_preset_ids =
-        crate::core::packs::compute_skills_in_any_preset(store).unwrap_or_default();
+        crate::core::packs::compute_skills_in_any_preset(store).map_err(AppError::db)?;
     let curation_notes_map = load_skill_curation_notes_best_effort();
     let count = skills.len();
     let dtos: Vec<ManagedSkillDto> = skills
@@ -743,7 +743,7 @@ pub async fn get_skills_for_preset(
         );
         let tags_map = store.get_tags_map().map_err(AppError::db)?;
         let in_any_preset_ids =
-            crate::core::packs::compute_skills_in_any_preset(&store).unwrap_or_default();
+            crate::core::packs::compute_skills_in_any_preset(&store).map_err(AppError::db)?;
         let curation_notes_map = load_skill_curation_notes_best_effort();
 
         Ok(skills
@@ -3224,8 +3224,8 @@ pub fn managed_skill_by_id(
         .collect();
     let tags_map = store.get_tags_map().map_err(AppError::db)?;
     let in_any_preset = crate::core::packs::compute_skills_in_any_preset(store)
-        .map(|set| set.contains(&skill.id))
-        .unwrap_or(false);
+        .map_err(AppError::db)?
+        .contains(&skill.id);
     let curation_note = match crate::core::curation_notes::get_curation_note(
         crate::core::curation_notes::CurationNoteScope::Skill,
         &skill.id,

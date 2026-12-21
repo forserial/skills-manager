@@ -267,6 +267,84 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
     })
 }
 
+/// Return `true` iff `key` matches a canonical pack key syntax emitted by
+/// [`derive_skill_pack`]:
+/// - `"unknown"`, `"local:import"`, `"local:folder"`
+/// - `"repo:<lowercase-host>/<lowercase-owner>/<lowercase-repo...>"`
+/// - `"site:<canonical-host[:port]>"` (validated via WHATWG `url::Url`)
+/// - `"path:<normalized-non-empty-path>"`
+///
+/// Rejects raw URLs (`https://...`), bare `owner/repo` / `host/owner/repo`,
+/// and mistyped human labels (`"Acem Tools"`).
+pub fn is_canonical_pack_key(key: &str) -> bool {
+    if key.is_empty() || key.trim() != key || key.chars().any(char::is_control) {
+        return false;
+    }
+    if matches!(key, "unknown" | "local:import" | "local:folder") {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix("repo:") {
+        let Some((host, path)) = rest.split_once('/') else {
+            return false;
+        };
+        if !is_valid_host_token(host) || host != host.to_ascii_lowercase() {
+            return false;
+        }
+        if path.is_empty()
+            || path != path.to_ascii_lowercase()
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.contains("://")
+            || path.contains(['?', '#', '\\'])
+            || path.chars().any(char::is_whitespace)
+            || path.ends_with(".git")
+        {
+            return false;
+        }
+        let segments: Vec<&str> = path.split('/').collect();
+        return segments.len() >= 2
+            && segments
+                .iter()
+                .all(|seg| !seg.is_empty() && *seg != "." && *seg != "..");
+    }
+    if let Some(rest) = key.strip_prefix("site:") {
+        if rest.is_empty()
+            || rest.contains("://")
+            || rest.contains('/')
+            || rest.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        let Ok(parsed) = url::Url::parse(&format!("https://{rest}")) else {
+            return false;
+        };
+        if parsed.path() != "/"
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return false;
+        }
+        let Some(host) = parsed.host_str() else {
+            return false;
+        };
+        let canonical = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        return canonical == rest;
+    }
+    if let Some(rest) = key.strip_prefix("path:") {
+        return !rest.is_empty()
+            && rest.trim() == rest
+            && !rest.contains("://")
+            && !rest.contains('\\')
+            && !rest.ends_with('/');
+    }
+    false
+}
+
 /// Derive the canonical pack identity for a managed skill.
 pub fn derive_skill_pack(skill: &SkillRecord) -> PackIdentity {
     let raw_ref = skill.source_ref.as_deref().map(str::trim).unwrap_or("");
@@ -581,16 +659,23 @@ pub fn summarize_packs_from_inputs(
     summaries
 }
 
-/// Load all required library signals from `store` and return sorted pack summaries.
-pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
-    let skills = store.get_all_skills()?;
-    let projections = store.list_all_skill_deployment_projections()?;
+/// Summarize packs using caller-provided `skills`, authoritative `projections`,
+/// and optional precomputed `hermes_usage` and `pack_notes` so callers reuse one
+/// consistent snapshot without redundant DB or filesystem scans (`AGY-W10-W2-1`,
+/// `AGY-W10-W2-7`, `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
+pub fn summarize_packs_with_projections(
+    store: &SkillStore,
+    skills: &[SkillRecord],
+    projections: &[SkillDeploymentProjection],
+    preloaded_hermes_usage: Option<&HashMap<String, usage_signals::HermesUsageSummary>>,
+    preloaded_pack_notes: Option<&HashMap<String, String>>,
+) -> Result<Vec<PackSummaryDto>> {
     let mut deployments_by_skill: HashMap<String, Vec<SkillDeploymentProjection>> = HashMap::new();
     for proj in projections {
         deployments_by_skill
             .entry(proj.skill_id.clone())
             .or_default()
-            .push(proj);
+            .push(proj.clone());
     }
 
     let skills_in_any_preset = compute_skills_in_any_preset(store)?;
@@ -604,23 +689,44 @@ pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
         .filter(|m| m.moved_count > 0)
         .map(|m| m.skill_id)
         .collect();
-    let hermes_used_skill_ids: HashSet<String> =
-        usage_signals::collect_hermes_usage_for_skills(store, &skills)
-            .into_iter()
-            .filter(|(_, summary)| summary.use_count > 0)
-            .map(|(skill_id, _)| skill_id)
-            .collect();
-    let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+    let owned_usage;
+    let usage_ref = match preloaded_hermes_usage {
+        Some(map) => map,
+        None => {
+            owned_usage = usage_signals::collect_hermes_usage_for_skills(store, skills);
+            &owned_usage
+        }
+    };
+    let hermes_used_skill_ids: HashSet<String> = usage_ref
+        .iter()
+        .filter(|(_, summary)| summary.use_count > 0)
+        .map(|(skill_id, _)| skill_id.clone())
+        .collect();
+    let owned_pack_notes;
+    let pack_notes_ref = match preloaded_pack_notes {
+        Some(notes) => notes,
+        None => {
+            owned_pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+            &owned_pack_notes
+        }
+    };
 
     Ok(summarize_packs_from_inputs(
-        &skills,
+        skills,
         &deployments_by_skill,
         &skills_in_any_preset,
         &evaluated_skill_ids,
         &watched_moved_skill_ids,
         &hermes_used_skill_ids,
-        &pack_notes,
+        pack_notes_ref,
     ))
+}
+
+/// Load all required library signals from `store` and return sorted pack summaries.
+pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
+    let skills = store.get_all_skills()?;
+    let projections = store.list_all_skill_deployment_projections()?;
+    summarize_packs_with_projections(store, &skills, &projections, None, None)
 }
 
 #[cfg(test)]
@@ -1008,5 +1114,56 @@ mod tests {
             })
             .unwrap();
         assert!(summarize_packs(&repo.store).is_err());
+    }
+
+    #[test]
+    fn r1_canonical_pack_key_validator_accepts_canonical_and_rejects_raw_urls_and_typos() {
+        for valid in [
+            "unknown",
+            "local:import",
+            "local:folder",
+            "repo:github.com/acme/tools",
+            "repo:gitlab.com/group/sub/repo",
+            "site:example.com",
+            "site:example.com:8443",
+            "site:[::1]:8443",
+            "path:/home/user/skills",
+            "path:C:/Users/dev/skills",
+        ] {
+            assert!(
+                is_canonical_pack_key(valid),
+                "expected canonical pack key to be accepted: {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "https://github.com/acme/tools",
+            "http://example.com",
+            "github.com/acme/tools",
+            "acme/tools",
+            "Acem Tools",
+            "typo-label",
+            "repo:github.com/acme/tools.git",
+            "repo:GitHub.com/acme/tools",
+            "repo:github.com/acme",
+            "repo:github.com/acme/tools?ref=main",
+            "repo:github.com/acme/../tools",
+            "site:example.com/path",
+            "site:example.com:443",
+            "site:EXAMPLE.COM",
+            "site:https://example.com",
+            "path:",
+            "path:https://example.com/a",
+            "path:/trailing/slash/",
+            "path:C:\\windows\\slashes",
+            "repo:github.com/acme/tools\n",
+        ] {
+            assert!(
+                !is_canonical_pack_key(invalid),
+                "expected non-canonical pack key to be rejected: {invalid:?}"
+            );
+        }
     }
 }

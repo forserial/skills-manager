@@ -1791,13 +1791,20 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
                 .map(curation_cli::validate_facet_filter)
                 .transpose()?;
             let all_records = store.get_all_skills()?;
+            let proj_report = project_cmd::load_authoritative_deployment_projections_read_only(
+                store,
+                &all_records,
+            )
+            .map_err(map_app_err)?;
             let pack_filter = pack
                 .as_deref()
                 .map(|raw| curation_cli::resolve_pack_filter_key(&all_records, raw))
                 .transpose()?;
 
-            let summaries: Vec<SkillSummary> = list_skills_filtered_with_scope(
+            let summaries: Vec<SkillSummary> = list_skills_filtered_with_scope_and_snapshot(
                 store,
+                &all_records,
+                &proj_report.projections,
                 query.as_deref(),
                 &tags,
                 preset.as_deref(),
@@ -1811,10 +1818,11 @@ fn run_skills(args: SkillsArgs, store: &SkillStore, json: bool) -> anyhow::Resul
             .filter(|skill| !pinned || pinning::holds_for(&skill.id, &skill.source_type))
             .collect();
             let listed = list_with_local_changes(store, summaries, modified, uncheckpointed)?;
-            let enriched = enrich_filter_and_sort_listed_skills(
+            let enriched = enrich_filter_and_sort_listed_skills_with_projections(
                 store,
                 listed,
                 &all_records,
+                &proj_report.projections,
                 dormant,
                 pack_filter.as_deref(),
                 grade_filter.as_deref(),
@@ -2225,15 +2233,18 @@ fn watched_check(skill_id: &str, proxy_url: Option<&str>) -> WatchedCheck {
     }
 }
 
-fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
+fn list_skills_from_records(
+    store: &SkillStore,
+    skills: &[app_lib::core::skill_store::SkillRecord],
+) -> anyhow::Result<Vec<SkillSummary>> {
     let tags_map = store.get_tags_map()?;
     let targets = store.get_all_targets()?;
     let scenarios = store.get_all_scenarios()?;
     let scenario_lookup: std::collections::HashMap<String, String> =
         scenarios.into_iter().map(|s| (s.id, s.name)).collect();
 
-    let mut items = Vec::new();
-    for skill in store.get_all_skills()? {
+    let mut items = Vec::with_capacity(skills.len());
+    for skill in skills {
         let preset_ids = store.get_scenarios_for_skill(&skill.id)?;
         let preset_names = preset_ids
             .iter()
@@ -2261,6 +2272,12 @@ fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
         });
     }
     Ok(items)
+}
+
+#[cfg(test)]
+fn list_skills(store: &SkillStore) -> anyhow::Result<Vec<SkillSummary>> {
+    let skills = store.get_all_skills()?;
+    list_skills_from_records(store, &skills)
 }
 
 enum DeployedToFilter {
@@ -2556,9 +2573,47 @@ fn list_skills_filtered(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn list_skills_filtered_with_scope(
     store: &SkillStore,
+    query: Option<&str>,
+    tags: &[String],
+    preset_ref: Option<&str>,
+    deployed_to: Option<&str>,
+    scope: SkillScopeArg,
+    untagged: bool,
+    no_preset: bool,
+    source: Option<&str>,
+) -> anyhow::Result<Vec<SkillSummary>> {
+    let all_records = store.get_all_skills()?;
+    let projections = if deployed_to.is_some() || scope != SkillScopeArg::All {
+        project_cmd::load_authoritative_deployment_projections_read_only(store, &all_records)
+            .map_err(map_app_err)?
+            .projections
+    } else {
+        Vec::new()
+    };
+    list_skills_filtered_with_scope_and_snapshot(
+        store,
+        &all_records,
+        &projections,
+        query,
+        tags,
+        preset_ref,
+        deployed_to,
+        scope,
+        untagged,
+        no_preset,
+        source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_skills_filtered_with_scope_and_snapshot(
+    store: &SkillStore,
+    all_records: &[app_lib::core::skill_store::SkillRecord],
+    projections: &[app_lib::core::target_registry::SkillDeploymentProjection],
     query: Option<&str>,
     tags: &[String],
     preset_ref: Option<&str>,
@@ -2576,16 +2631,9 @@ fn list_skills_filtered_with_scope(
     let deployed_filter = deployed_to
         .map(|agent| resolve_deployed_to_filter(store, agent))
         .transpose()?;
-    let projections = if deployed_filter.is_some() || scope != SkillScopeArg::All {
-        Some(list_all_skill_deployment_projections_read_only(store)?)
-    } else {
-        None
-    };
     let unified_deployed_skill_ids: Option<std::collections::HashSet<String>> =
         deployed_filter.as_ref().map(|filter| {
             projections
-                .as_deref()
-                .unwrap_or(&[])
                 .iter()
                 .filter(|proj| deployment_matches_filter(proj, filter))
                 .map(|proj| proj.skill_id.clone())
@@ -2597,8 +2645,6 @@ fn list_skills_filtered_with_scope(
         } else {
             Some(
                 projections
-                    .as_deref()
-                    .unwrap_or(&[])
                     .iter()
                     .filter(|proj| proj.is_effectively_enabled() && proj.status == "ok")
                     .filter(|proj| match scope {
@@ -2629,7 +2675,7 @@ fn list_skills_filtered_with_scope(
         .map(str::to_string)
         .collect();
 
-    Ok(list_skills(store)?
+    Ok(list_skills_from_records(store, all_records)?
         .into_iter()
         .filter(|skill| {
             query.as_ref().map_or(true, |needle| {
@@ -2783,364 +2829,35 @@ fn build_skill_summary_read_only(
 }
 
 /// Strictly non-mutating deployment projection view for passive `skills show`
-/// and `skills status` (`CODEX-W8-W2-12`).
-///
-/// Reads persisted unified deployment projections from SQLite and, when the
-/// one-time `projects_v10_reconciled` backfill has not yet been written (e.g.
-/// on an unmigrated read-only v10 snapshot), synthesizes project/linked-workspace
-/// deployment projections purely in memory without writing to SQLite or waking
-/// stopped WSL roots.
+/// and `skills status`, backed by the single authoritative read-only projection
+/// builder (`CODEX-W8-W2-12`, `CODEX-W10-W2-4`, `CODEX-W10-W2-5`).
 fn list_skill_deployments_read_only(
     store: &SkillStore,
     skill: &app_lib::core::skill_store::SkillRecord,
 ) -> anyhow::Result<Vec<cmd::SkillDeploymentDto>> {
-    use app_lib::core::{project_scanner, skill_identity, target_registry};
-
-    let mut projections: Vec<cmd::SkillDeploymentDto> = store
-        .list_skill_deployment_projections_for_skill(&skill.id)?
+    let reconciled = store
+        .get_setting("projects_v10_reconciled")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if reconciled {
+        return Ok(store
+            .list_skill_deployment_projections_for_skill(&skill.id)?
+            .into_iter()
+            .map(cmd::SkillDeploymentDto::from)
+            .collect());
+    }
+    let all_skills = store.get_all_skills()?;
+    let report =
+        project_cmd::load_authoritative_deployment_projections_read_only(store, &all_skills)
+            .map_err(map_app_err)?;
+    Ok(report
+        .projections
         .into_iter()
+        .filter(|proj| proj.skill_id == skill.id)
         .map(cmd::SkillDeploymentDto::from)
-        .collect();
-
-    let reconciled = store
-        .get_setting("projects_v10_reconciled")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
-    if reconciled {
-        return Ok(projections);
-    }
-
-    let projects = store.get_all_projects().unwrap_or_default();
-    if projects.is_empty() {
-        return Ok(projections);
-    }
-
-    let skill_dir = Path::new(&skill.central_path);
-    let skill_slug = skill_identity::folder_slug_from_path(&skill.central_path, &skill.name);
-    let mut grouped_configs: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for adapter in tool_adapters::all_tool_adapters(store) {
-        let rel_dir = adapter.project_relative_skills_dir().to_string();
-        if rel_dir.is_empty() {
-            continue;
-        }
-        if let Some((_, agents)) = grouped_configs
-            .iter_mut()
-            .find(|(dir, _)| *dir == rel_dir)
-        {
-            agents.push((adapter.key, adapter.display_name));
-        } else {
-            grouped_configs.push((rel_dir, vec![(adapter.key, adapter.display_name)]));
-        }
-    }
-    let configs: Vec<project_scanner::AgentSkillConfig> = grouped_configs
-        .into_iter()
-        .filter_map(|(relative_skills_dir, agents)| {
-            let (key, first_display_name) = agents.first()?.clone();
-            let display_name = if agents.len() == 1 {
-                first_display_name
-            } else {
-                agents
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            };
-            Some(project_scanner::AgentSkillConfig {
-                key,
-                display_name,
-                relative_skills_dir,
-            })
-        })
-        .collect();
-
-    for project in &projects {
-        if skill_identity::is_offline_or_stopped_wsl_path(&project.path).is_some() {
-            continue;
-        }
-        let project_path = Path::new(&project.path);
-        let (target_kind, scanned) = if project.workspace_type == "linked" {
-            let agent_key = project
-                .linked_agent_key
-                .as_deref()
-                .unwrap_or("linked_workspace");
-            let agent_name = project
-                .linked_agent_name
-                .as_deref()
-                .unwrap_or(agent_key);
-            (
-                "linked_workspace",
-                project_scanner::scan_linked_workspace(
-                    project_path,
-                    project.disabled_path.as_deref().map(Path::new),
-                    agent_key,
-                    agent_name,
-                    false,
-                )
-                .skills,
-            )
-        } else {
-            (
-                "project_dir",
-                project_scanner::scan_project_workspace(project_path, &configs).skills,
-            )
-        };
-
-        for item in scanned {
-            let item_path = Path::new(&item.path);
-            let entry_kind = app_lib::core::sync_engine::entry_kind(item_path).ok();
-            let is_link = matches!(
-                entry_kind,
-                Some(
-                    app_lib::core::sync_engine::EntryKind::Symlink
-                        | app_lib::core::sync_engine::EntryKind::Junction
-                )
-            );
-            let matches_skill = item.dir_name.eq_ignore_ascii_case(&skill_slug)
-                || item.name.eq_ignore_ascii_case(&skill.name)
-                || (is_link
-                    && skill_identity::same_physical_dir_root_non_waking(item_path, skill_dir));
-            if !matches_skill {
-                continue;
-            }
-            let rel_skills_dir = configs
-                .iter()
-                .find(|c| c.key == item.agent)
-                .map(|c| c.relative_skills_dir.as_str())
-                .unwrap_or(&item.agent);
-            let target_id = if target_kind == "linked_workspace" {
-                format!("linked:{}", project.id)
-            } else {
-                target_registry::project_dir_target_id(&project.id, rel_skills_dir)
-            };
-            let rel_path = if item.relative_path.trim().is_empty() {
-                item.dir_name.clone()
-            } else {
-                item.relative_path.clone()
-            };
-            let already_present = projections.iter().any(|existing| {
-                existing.target_id == target_id
-                    && existing.relative_path.eq_ignore_ascii_case(&rel_path)
-            });
-            if already_present {
-                continue;
-            }
-            projections.push(cmd::SkillDeploymentDto {
-                id: format!("ro:{target_id}:{rel_path}"),
-                target_id,
-                target_kind: target_kind.to_string(),
-                agent_key: item.agent.clone(),
-                instance_key: None,
-                display_name: format!("{} ({})", project.name, item.agent_display_name),
-                project_id: Some(project.id.clone()),
-                project_name: Some(project.name.clone()),
-                relative_path: rel_path,
-                target_path: item.path.clone(),
-                mode: if is_link {
-                    "symlink".to_string()
-                } else {
-                    "copy".to_string()
-                },
-                enabled: item.enabled,
-                target_enabled: true,
-                effectively_enabled: item.enabled,
-                status: "ok".to_string(),
-                synced_at: None,
-            });
-        }
-    }
-
-    Ok(projections)
-}
-
-/// Strictly read-only library-wide counterpart to `list_skill_deployments_read_only`.
-///
-/// Returns persisted unified deployment projections from SQLite and, when the
-/// one-time `projects_v10_reconciled` backfill has not yet been written (e.g.
-/// on a read-only v9-upgraded snapshot), synthesizes project/linked-workspace
-/// `SkillDeploymentProjection` rows purely in memory without writing to SQLite
-/// or waking stopped WSL roots.
-fn list_all_skill_deployment_projections_read_only(
-    store: &SkillStore,
-) -> anyhow::Result<Vec<app_lib::core::target_registry::SkillDeploymentProjection>> {
-    use app_lib::core::{project_scanner, skill_identity, target_registry};
-
-    let mut projections = store.list_all_skill_deployment_projections()?;
-    let reconciled = store
-        .get_setting("projects_v10_reconciled")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
-    if reconciled {
-        return Ok(projections);
-    }
-
-    let projects = store.get_all_projects().unwrap_or_default();
-    if projects.is_empty() {
-        return Ok(projections);
-    }
-
-    let skills = store.get_all_skills()?;
-    if skills.is_empty() {
-        return Ok(projections);
-    }
-    let skill_matchers: Vec<(&app_lib::core::skill_store::SkillRecord, PathBuf, String)> = skills
-        .iter()
-        .map(|s| {
-            let dir = PathBuf::from(&s.central_path);
-            let slug = skill_identity::folder_slug_from_path(&s.central_path, &s.name);
-            (s, dir, slug)
-        })
-        .collect();
-
-    let mut grouped_configs: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    for adapter in tool_adapters::all_tool_adapters(store) {
-        let rel_dir = adapter.project_relative_skills_dir().to_string();
-        if rel_dir.is_empty() {
-            continue;
-        }
-        if let Some((_, agents)) = grouped_configs
-            .iter_mut()
-            .find(|(dir, _)| *dir == rel_dir)
-        {
-            agents.push((adapter.key, adapter.display_name));
-        } else {
-            grouped_configs.push((rel_dir, vec![(adapter.key, adapter.display_name)]));
-        }
-    }
-    let configs: Vec<project_scanner::AgentSkillConfig> = grouped_configs
-        .into_iter()
-        .filter_map(|(relative_skills_dir, agents)| {
-            let (key, first_display_name) = agents.first()?.clone();
-            let display_name = if agents.len() == 1 {
-                first_display_name
-            } else {
-                agents
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect::<Vec<_>>()
-                    .join(" / ")
-            };
-            Some(project_scanner::AgentSkillConfig {
-                key,
-                display_name,
-                relative_skills_dir,
-            })
-        })
-        .collect();
-
-    for project in &projects {
-        if skill_identity::is_offline_or_stopped_wsl_path(&project.path).is_some() {
-            continue;
-        }
-        let project_path = Path::new(&project.path);
-        let (target_kind, scanned) = if project.workspace_type == "linked" {
-            let agent_key = project
-                .linked_agent_key
-                .as_deref()
-                .unwrap_or("linked_workspace");
-            let agent_name = project
-                .linked_agent_name
-                .as_deref()
-                .unwrap_or(agent_key);
-            (
-                target_registry::TargetKind::LinkedWorkspace,
-                project_scanner::scan_linked_workspace(
-                    project_path,
-                    project.disabled_path.as_deref().map(Path::new),
-                    agent_key,
-                    agent_name,
-                    false,
-                )
-                .skills,
-            )
-        } else {
-            (
-                target_registry::TargetKind::ProjectDir,
-                project_scanner::scan_project_workspace(project_path, &configs).skills,
-            )
-        };
-
-        for item in scanned {
-            let item_path = Path::new(&item.path);
-            let entry_kind = app_lib::core::sync_engine::entry_kind(item_path).ok();
-            let is_link = matches!(
-                entry_kind,
-                Some(
-                    app_lib::core::sync_engine::EntryKind::Symlink
-                        | app_lib::core::sync_engine::EntryKind::Junction
-                )
-            );
-            let rel_skills_dir = configs
-                .iter()
-                .find(|c| c.key == item.agent)
-                .map(|c| c.relative_skills_dir.as_str())
-                .unwrap_or(&item.agent);
-            let target_id = if target_kind == target_registry::TargetKind::LinkedWorkspace {
-                format!("linked:{}", project.id)
-            } else {
-                target_registry::project_dir_target_id(&project.id, rel_skills_dir)
-            };
-            let target_skills_dir = if target_kind == target_registry::TargetKind::LinkedWorkspace {
-                project.path.clone()
-            } else {
-                project_path
-                    .join(rel_skills_dir)
-                    .to_string_lossy()
-                    .to_string()
-            };
-            let rel_path = if item.relative_path.trim().is_empty() {
-                item.dir_name.clone()
-            } else {
-                item.relative_path.clone()
-            };
-
-            for (skill, skill_dir, skill_slug) in &skill_matchers {
-                let matches_skill = item.dir_name.eq_ignore_ascii_case(skill_slug)
-                    || item.name.eq_ignore_ascii_case(&skill.name)
-                    || (is_link
-                        && skill_identity::same_physical_dir_root_non_waking(item_path, skill_dir));
-                if !matches_skill {
-                    continue;
-                }
-                let already_present = projections.iter().any(|existing| {
-                    existing.skill_id == skill.id
-                        && existing.target_id == target_id
-                        && existing.relative_path.eq_ignore_ascii_case(&rel_path)
-                });
-                if already_present {
-                    continue;
-                }
-                projections.push(target_registry::SkillDeploymentProjection {
-                    id: format!("ro:{}:{target_id}:{rel_path}", skill.id),
-                    skill_id: skill.id.clone(),
-                    target_id: target_id.clone(),
-                    target_kind,
-                    agent_key: item.agent.clone(),
-                    instance_key: None,
-                    display_name: format!("{} ({})", project.name, item.agent_display_name),
-                    project_id: Some(project.id.clone()),
-                    project_name: Some(project.name.clone()),
-                    relative_path: rel_path.clone(),
-                    target_path: item.path.clone(),
-                    mode: if is_link {
-                        "symlink".to_string()
-                    } else {
-                        "copy".to_string()
-                    },
-                    enabled: item.enabled,
-                    target_enabled: true,
-                    target_skills_dir: target_skills_dir.clone(),
-                    status: "ok".to_string(),
-                    synced_at: None,
-                });
-            }
-        }
-    }
-
-    Ok(projections)
+        .collect())
 }
 
 fn show_skill(store: &SkillStore, reference: &str) -> anyhow::Result<SkillDetail> {
@@ -3244,9 +2961,9 @@ fn skill_status_with_options(
             None
         }
     };
-    let evaluation_summary = curation_cli::load_listed_evaluations(store)
+    let evaluation_summary = curation_cli::load_listed_evaluation_for_skill(store, &skill.id)
         .ok()
-        .and_then(|mut map| map.remove(&skill.id));
+        .flatten();
     let watch = curation_cli::build_watch_summary(&skill.id);
     let hermes_usage =
         app_lib::core::usage_signals::collect_hermes_usage_for_skills(store, std::slice::from_ref(&skill))
@@ -3304,6 +3021,7 @@ struct ListedSkill {
     hermes_usage: Option<app_lib::core::usage_signals::HermesUsageSummary>,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn enrich_filter_and_sort_listed_skills(
     store: &SkillStore,
@@ -3317,19 +3035,53 @@ fn enrich_filter_and_sort_listed_skills(
     facet_filter: Option<&curation_cli::FacetFilter>,
     sort: Option<curation_cli::SkillListSortArg>,
 ) -> anyhow::Result<Vec<ListedSkill>> {
+    let projections =
+        project_cmd::load_authoritative_deployment_projections_read_only(store, all_records)
+            .map_err(map_app_err)?
+            .projections;
+    enrich_filter_and_sort_listed_skills_with_projections(
+        store,
+        listed,
+        all_records,
+        &projections,
+        dormant_only,
+        pack_filter,
+        grade_filter,
+        watched_only,
+        watched_moved_only,
+        facet_filter,
+        sort,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_filter_and_sort_listed_skills_with_projections(
+    store: &SkillStore,
+    listed: Vec<ListedSkill>,
+    all_records: &[app_lib::core::skill_store::SkillRecord],
+    projections: &[app_lib::core::target_registry::SkillDeploymentProjection],
+    dormant_only: bool,
+    pack_filter: Option<&str>,
+    grade_filter: Option<&str>,
+    watched_only: bool,
+    watched_moved_only: bool,
+    facet_filter: Option<&curation_cli::FacetFilter>,
+    sort: Option<curation_cli::SkillListSortArg>,
+) -> anyhow::Result<Vec<ListedSkill>> {
     use app_lib::core::packs;
     use std::collections::HashMap;
 
     let records_by_id: HashMap<&str, &app_lib::core::skill_store::SkillRecord> =
         all_records.iter().map(|r| (r.id.as_str(), r)).collect();
-    let projections = list_all_skill_deployment_projections_read_only(store)?;
-    let mut deployments_by_skill: HashMap<String, Vec<app_lib::core::target_registry::SkillDeploymentProjection>> =
-        HashMap::new();
+    let mut deployments_by_skill: HashMap<
+        String,
+        Vec<app_lib::core::target_registry::SkillDeploymentProjection>,
+    > = HashMap::new();
     for proj in projections {
         deployments_by_skill
             .entry(proj.skill_id.clone())
             .or_default()
-            .push(proj);
+            .push(proj.clone());
     }
     let in_any_preset_ids = packs::compute_skills_in_any_preset(store)?;
     let mut eval_map = curation_cli::load_listed_evaluations(store)?;
@@ -6741,19 +6493,14 @@ fn run_tag(args: TagArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> 
             drop_profile_tags,
             dry_run,
         } => {
-            if dry_run {
-                let plan = app_lib::core::tag_facets::plan_tag_facet_migration(
-                    store,
-                    drop_profile_tags,
-                )?;
-                print_json(&plan, json);
-            } else {
-                let report = app_lib::core::tag_facets::plan_and_apply_tag_facet_migration(
-                    store,
-                    drop_profile_tags,
-                )?;
-                print_json(&report, json);
-            }
+            let report = app_lib::commands::curation::apply_tag_facet_migration_internal(
+                store,
+                None,
+                drop_profile_tags,
+                dry_run,
+            )
+            .map_err(map_app_err)?;
+            print_json(&report, json);
         }
     }
     Ok(())

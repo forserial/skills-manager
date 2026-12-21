@@ -151,15 +151,47 @@ pub fn scan_project_workspace(
     let boot_id = process_boot_id().to_string();
     let observed_gen = next_scan_generation();
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
-    if std::fs::read_dir(project_path).is_err() {
-        return WorkspaceScanReport {
-            root_accessible: false,
-            process_boot_id: boot_id,
-            observed_gen,
-            observed_at_ms,
-            ..Default::default()
-        };
+    let entries = match std::fs::read_dir(project_path) {
+        Ok(entries) => entries,
+        Err(_) => {
+            return WorkspaceScanReport {
+                root_accessible: false,
+                process_boot_id: boot_id,
+                observed_gen,
+                observed_at_ms,
+                ..Default::default()
+            };
+        }
+    };
+    let mut top_level_entries: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        #[cfg(windows)]
+        top_level_entries.insert(name.to_ascii_lowercase());
+        #[cfg(not(windows))]
+        top_level_entries.insert(name);
     }
+
+    let has_top_level = |rel: &str| -> bool {
+        let Some(first) = rel
+            .trim_start_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .find(|s| !s.is_empty() && *s != ".")
+        else {
+            return true;
+        };
+        if first == ".." {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            top_level_entries.contains(&first.to_ascii_lowercase())
+        }
+        #[cfg(not(windows))]
+        {
+            top_level_entries.contains(first)
+        }
+    };
 
     let mut report = WorkspaceScanReport {
         root_accessible: true,
@@ -170,27 +202,36 @@ pub fn scan_project_workspace(
     };
 
     for config in agent_configs {
+        let disabled_rel = format!("{}-disabled", &config.relative_skills_dir);
         let skills_dir = project_path.join(&config.relative_skills_dir);
-        let disabled_dir = project_path.join(format!("{}-disabled", &config.relative_skills_dir));
+        let disabled_dir = project_path.join(&disabled_rel);
 
-        let enabled_err = read_skills_from_dir_detailed(
-            &skills_dir,
-            true,
-            &config.key,
-            &config.display_name,
-            &mut report.skills,
-            &mut report.dangling_links,
-            true,
-        );
-        let disabled_err = read_skills_from_dir_detailed(
-            &disabled_dir,
-            false,
-            &config.key,
-            &config.display_name,
-            &mut report.skills,
-            &mut report.dangling_links,
-            true,
-        );
+        let enabled_err = if has_top_level(&config.relative_skills_dir) {
+            read_skills_from_dir_detailed(
+                &skills_dir,
+                true,
+                &config.key,
+                &config.display_name,
+                &mut report.skills,
+                &mut report.dangling_links,
+                true,
+            )
+        } else {
+            None
+        };
+        let disabled_err = if has_top_level(&disabled_rel) {
+            read_skills_from_dir_detailed(
+                &disabled_dir,
+                false,
+                &config.key,
+                &config.display_name,
+                &mut report.skills,
+                &mut report.dangling_links,
+                true,
+            )
+        } else {
+            None
+        };
         let error = enabled_err.or(disabled_err);
         report.dir_reports.push(DirScanReport {
             agent: config.key.clone(),
@@ -200,6 +241,46 @@ pub fn scan_project_workspace(
         });
     }
 
+    report
+        .skills
+        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    report
+}
+
+/// Scan one linked-workspace directory (enabled OR disabled) independently so
+/// callers can guard each root non-wakingly before probing (`CODEX-W10-W2-5`).
+pub fn scan_linked_workspace_single_root(
+    root: &Path,
+    enabled: bool,
+    agent_key: &str,
+    agent_display_name: &str,
+    recursive: bool,
+) -> WorkspaceScanReport {
+    let boot_id = process_boot_id().to_string();
+    let observed_gen = next_scan_generation();
+    let observed_at_ms = chrono::Utc::now().timestamp_millis();
+    let mut report = WorkspaceScanReport {
+        root_accessible: true,
+        process_boot_id: boot_id,
+        observed_gen,
+        observed_at_ms,
+        ..Default::default()
+    };
+    let error = read_skills_from_dir_detailed(
+        root,
+        enabled,
+        agent_key,
+        agent_display_name,
+        &mut report.skills,
+        &mut report.dangling_links,
+        recursive,
+    );
+    report.dir_reports.push(DirScanReport {
+        agent: agent_key.to_string(),
+        relative_skills_dir: root.to_string_lossy().to_string(),
+        complete: error.is_none(),
+        error,
+    });
     report
         .skills
         .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -321,6 +402,15 @@ fn read_skills_from_dir_detailed(
     dangling_links: &mut Vec<DanglingSkillEntry>,
     recursive: bool,
 ) -> Option<String> {
+    match crate::core::skill_identity::resolve_path_non_waking(dir, true, false) {
+        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+            return Some(reason);
+        }
+        crate::core::skill_identity::NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            return Some(format!("symlink loop or hop limit exceeded: {}", dir.display()));
+        }
+        _ => {}
+    }
     let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,

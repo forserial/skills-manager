@@ -362,9 +362,10 @@ device's content) or `untracked` (a local skill: no upstream, no baseline).
 Treat `baseline_suspect` like `baseline_unknown`.
 
 ```bash
-"$SM" --json skills status <skill>              # compact: deployed or installed+enabled agents + agents_omitted_count
-"$SM" --json skills status <skill> --all-agents # full agent table (agents_omitted_count: 0)     # baseline {revision, origin, recorded_at, file_count};
-                                       # local_changes {state, baseline_revision, files: [{path, state}]}
+"$SM" --json skills status <skill>              # compact: deployed or installed+enabled agents + agents_omitted_count;
+                                                # baseline {revision, origin, recorded_at, file_count};
+                                                # local_changes {state, baseline_revision, files: [{path, state}]}
+"$SM" --json skills status <skill> --all-agents # full agent table (agents_omitted_count: 0)
 "$SM" --json skills list --modified    # only edited skills; rows gain local_change_count,
                                        # baseline_known and local_state
 "$SM" --json skills diff <skill> --local   # the library copy against its baseline, file by file
@@ -815,7 +816,7 @@ Canonical **packs** group library skills by normalized source (`repo:<host>/<own
 # Inspect, deploy, and clean up canonical packs
 "$SM" --json packs list [--dormant-only]
 "$SM" --json packs show <pack-key>
-"$SM" --json packs deploy <pack-key> --target <target-ref>... [--mode auto|symlink|junction|copy] [--dry-run]
+"$SM" --json packs deploy <pack-key> --target <target-ref>... [--mode auto|symlink|junction|copy] [--category <rel-dir>] [--force-overwrite-diverged] [--dry-run]
 "$SM" --json packs remove-dormant <pack-key> [--dry-run]   # skips deployed, in-preset, and pinned skills; preserves fork-pack-note
 
 # Portable curation notes (1..=4000 chars)
@@ -826,7 +827,7 @@ Canonical **packs** group library skills by normalized source (`repo:<host>/<own
 "$SM" --json notes prune-packs [--dry-run]                 # remove pack notes whose pack has 0 live skills
 ```
 
-Always pass `--dry-run` first for `packs deploy`, `packs remove-dormant`, `notes prune-packs`, and `skills tag migrate-facets` — every read-only and `--dry-run` verb opens the store read-only with zero disk or SQLite mutations.
+Always pass `--dry-run` first for `packs deploy`, `packs remove-dormant`, `notes prune-packs`, and `skills tag migrate-facets` — the library inspection verbs (`skills list/status/show/identity`, `skills watch list` without `--check`, `targets list/effective-load`, `presets list/tree/drift/suggest-bindings`, `packs list/show`, `notes list/get`) and `--dry-run` previews open the selected library read-only with zero writes to it (non-library commands such as `repo status` use the standard app base initializer).
 
 Evaluate: `skills evaluate <skill> [--evaluator skill-judge] [--agent claude_code|codex] [--model <m>]` runs a paid agent review (about $1, a few minutes; ask first), and `skills evaluations <skill>` lists stored runs newest first with `stale: true` once the skill changed. When using `--agent codex`, Skills Manager runs `codex exec` with `--ephemeral --ignore-rules --ignore-user-config --disable apps` so user MCP servers, plugins, and hooks stay isolated; it forwards an OpenAI top-level `model` from `$CODEX_HOME/config.toml` when `--model` is omitted (and `[windows] sandbox` on Windows), and fails closed if `$CODEX_HOME/config.toml` sets a non-default custom `model_provider` (which cannot be loaded under `--ignore-user-config`).
 
