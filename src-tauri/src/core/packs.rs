@@ -169,9 +169,17 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     };
 
     let mut path = strip_git_subpath(strip_slashes(raw_path));
-    while path.to_ascii_lowercase().ends_with(".git") {
+    // Match shipped Wave 1 (`ef0c07e1`) and frontend `src/lib/skillSource.ts:66`:
+    // strip a trailing `.git` suffix case-insensitively at most once so
+    // `.../tools.git` (`repo:github.com/team/tools`) and `.../tools.git.git`
+    // (`repo:github.com/team/tools.git`) remain distinct canonical pack keys.
+    // Reject paths whose terminal repo segment was literally `.git` (e.g.
+    // `git@github.com:team/.git` -> empty segment after trailing `/`).
+    if path.to_ascii_lowercase().ends_with(".git") {
         path.truncate(path.len() - 4);
-        path = strip_slashes(&path).to_string();
+        if path.ends_with('/') {
+            return None;
+        }
     }
     let path = strip_slashes(&path).to_ascii_lowercase();
     if path.is_empty() {
@@ -314,7 +322,6 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
             || path.contains("://")
             || path.contains(['?', '#', '\\'])
             || path.chars().any(char::is_whitespace)
-            || path.ends_with(".git")
         {
             return false;
         }
@@ -1181,6 +1188,8 @@ mod tests {
             "local:folder",
             "repo:git.example.com/tools",
             "repo:github.com/acme/tools",
+            "repo:github.com/team/tools.git",
+            "repo:github.com/team/.git",
             "repo:gitlab.com/group/sub/repo",
             "site:example.com",
             "site:example.org:0",
@@ -1208,7 +1217,7 @@ mod tests {
             "acme/tools",
             "Acem Tools",
             "typo-label",
-            "repo:github.com/acme/tools.git",
+            "repo:github.com/acme/tools.GIT",
             "repo:GitHub.com/acme/tools",
             "repo:github.com/",
             "repo:github.com/acme/tools?ref=main",
@@ -1231,10 +1240,51 @@ mod tests {
         }
 
         // Every pack key produced by `derive_skill_pack` must round-trip through
-        // `is_canonical_pack_key` (`CODEX-W10-W2-11`).
+        // `is_canonical_pack_key` (`CODEX-W10-W2-11`), preserving shipped Wave 1
+        // and frontend `skillSource.ts:66` single `.git` suffix parity.
+        let make_rec = |source_type: &str, source_ref: Option<&str>| SkillRecord {
+            id: "s-rt".to_string(),
+            name: "rt".to_string(),
+            description: None,
+            source_type: source_type.to_string(),
+            source_ref: source_ref.map(str::to_string),
+            source_ref_resolved: source_ref.map(str::to_string),
+            source_subpath: None,
+            source_branch: None,
+            source_revision: None,
+            remote_revision: None,
+            central_path: "/lib/s-rt".to_string(),
+            content_hash: None,
+            enabled: true,
+            created_at: 1,
+            updated_at: 1,
+            status: "ok".to_string(),
+            update_status: "up_to_date".to_string(),
+            last_checked_at: None,
+            last_check_error: None,
+        };
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://github.com/team/tools.git"))).pack_key,
+            "repo:github.com/team/tools"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("https://github.com/team/tools.git.git")))
+                .pack_key,
+            "repo:github.com/team/tools.git"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("git@github.com:team/.git"))).pack_key,
+            "unknown"
+        );
+        assert_eq!(
+            derive_skill_pack(&make_rec("git", Some("git@github.com:team/.git.git"))).pack_key,
+            "repo:github.com/team/.git"
+        );
+
         let cases: &[(&str, Option<&str>)] = &[
             ("git", Some("https://git.example.com/tools.git")),
             ("git", Some("https://github.com/team/tools.git.git")),
+            ("git", Some("git@github.com:team/.git")),
             ("git", Some("git@github.com:team/.git.git")),
             ("git", Some("https://github.com/acme/tools.git")),
             ("git", Some("https://gitlab.com/group/sub/tools.git")),
@@ -1251,27 +1301,7 @@ mod tests {
             ("unknown", None),
         ];
         for (source_type, source_ref) in cases {
-            let rec = SkillRecord {
-                id: "s-rt".to_string(),
-                name: "rt".to_string(),
-                description: None,
-                source_type: (*source_type).to_string(),
-                source_ref: source_ref.map(str::to_string),
-                source_ref_resolved: source_ref.map(str::to_string),
-                source_subpath: None,
-                source_branch: None,
-                source_revision: None,
-                remote_revision: None,
-                central_path: "/lib/s-rt".to_string(),
-                content_hash: None,
-                enabled: true,
-                created_at: 1,
-                updated_at: 1,
-                status: "ok".to_string(),
-                update_status: "up_to_date".to_string(),
-                last_checked_at: None,
-                last_check_error: None,
-            };
+            let rec = make_rec(source_type, *source_ref);
             let derived = derive_skill_pack(&rec);
             assert!(
                 is_canonical_pack_key(&derived.pack_key),

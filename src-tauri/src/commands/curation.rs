@@ -373,6 +373,9 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_MUTATE_DEST_BEFORE_CLEANUP: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_REPLACE_FILE_AT_UNLINK_BOUNDARY: std::cell::RefCell<
+        Option<Box<dyn FnOnce(&Path)>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 const COPY_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
@@ -381,7 +384,7 @@ const COPY_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 struct VerifiedCopyFileWitness {
     physical_id: Option<skill_identity::PhysicalEntryId>,
     len: u64,
-    is_executable: bool,
+    exec_mask: u32,
     sha256: [u8; 32],
 }
 
@@ -392,16 +395,16 @@ struct VerifiedInactiveCopyPlan {
     dirs_bottom_up: Vec<PathBuf>,
 }
 
-fn is_file_executable(meta: &std::fs::Metadata) -> bool {
+fn file_exec_mask(meta: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.permissions().mode() & 0o111
     }
     #[cfg(not(unix))]
     {
         let _ = meta;
-        false
+        0
     }
 }
 
@@ -482,8 +485,8 @@ fn compare_regular_files_streaming(
         return Ok(None);
     };
 
-    let dest_exec = is_file_executable(&dest_meta);
-    let central_exec = is_file_executable(&central_meta);
+    let dest_exec = file_exec_mask(&dest_meta);
+    let central_exec = file_exec_mask(&central_meta);
     if dest_meta.len() != central_meta.len() || dest_exec != central_exec {
         return Ok(None);
     }
@@ -515,7 +518,7 @@ fn compare_regular_files_streaming(
     Ok(Some(VerifiedCopyFileWitness {
         physical_id,
         len: total_read,
-        is_executable: dest_exec,
+        exec_mask: dest_exec,
         sha256: hasher.finalize().into(),
     }))
 }
@@ -566,7 +569,7 @@ fn verify_file_matches_witness(path: &Path, witness: &VerifiedCopyFileWitness) -
     let Some((mut file, meta)) = curation_notes::open_regular_file_no_follow_io(path)? else {
         return Ok(false);
     };
-    if meta.len() != witness.len || is_file_executable(&meta) != witness.is_executable {
+    if meta.len() != witness.len || file_exec_mask(&meta) != witness.exec_mask {
         return Ok(false);
     }
     if witness.physical_id != skill_identity::physical_entry_id_from_file(&file) {
@@ -585,6 +588,98 @@ fn verify_file_matches_witness(path: &Path, witness: &VerifiedCopyFileWitness) -
     }
     let digest: [u8; 32] = hasher.finalize().into();
     Ok(total_read == witness.len && digest == witness.sha256)
+}
+
+fn next_quarantine_sibling_path(parent: &Path) -> anyhow::Result<PathBuf> {
+    for _ in 0..8 {
+        let candidate = parent.join(format!(".sm-retire-{}", uuid::Uuid::new_v4().simple()));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!(
+        "could not allocate unique quarantine filename inside {}",
+        parent.display()
+    );
+}
+
+fn restore_quarantined_entry_if_slot_absent(quarantine_path: &Path, original_path: &Path) {
+    if matches!(
+        std::fs::symlink_metadata(original_path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    ) {
+        let _ = std::fs::rename(quarantine_path, original_path);
+    }
+}
+
+/// Atomically take `full_path` into a private sibling quarantine name, re-verify
+/// the quarantined entry itself against `witness`, and unlink ONLY when verified.
+/// Any interleaving replacement swapped at `full_path` before `rename` fails the
+/// quarantine check and is restored without unlinking (`CODEX-W10-W2-2`).
+fn dispose_verified_file_via_quarantine(
+    full_path: &Path,
+    witness: &VerifiedCopyFileWitness,
+) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(full_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+    if !verify_file_matches_witness(full_path, witness)? {
+        anyhow::bail!(
+            "inactive copy file {} changed after preflight; preserving modified destination",
+            full_path.display()
+        );
+    }
+
+    #[cfg(test)]
+    {
+        let hook = TEST_REPLACE_FILE_AT_UNLINK_BOUNDARY.with(|slot| slot.borrow_mut().take());
+        if let Some(mutate) = hook {
+            mutate(full_path);
+        }
+    }
+
+    let parent = full_path.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "inactive copy file {} has no parent directory",
+            full_path.display()
+        )
+    })?;
+    let quarantine_path = next_quarantine_sibling_path(parent)?;
+    match std::fs::rename(full_path, &quarantine_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+
+    let verified = match std::fs::symlink_metadata(&quarantine_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+            verify_file_matches_witness(&quarantine_path, witness)
+        }
+        Ok(_) => Ok(false),
+        Err(err) => Err(err.into()),
+    };
+
+    match verified {
+        Ok(true) => {
+            std::fs::remove_file(&quarantine_path)?;
+            Ok(())
+        }
+        Ok(false) => {
+            restore_quarantined_entry_if_slot_absent(&quarantine_path, full_path);
+            anyhow::bail!(
+                "inactive copy file {} changed at removal boundary; preserving unverified replacement",
+                full_path.display()
+            );
+        }
+        Err(err) => {
+            restore_quarantined_entry_if_slot_absent(&quarantine_path, full_path);
+            Err(err)
+        }
+    }
 }
 
 fn remove_verified_inactive_copy_plan(plan: &VerifiedInactiveCopyPlan) -> anyhow::Result<()> {
@@ -647,23 +742,13 @@ fn remove_verified_inactive_copy_plan(plan: &VerifiedInactiveCopyPlan) -> anyhow
         }
     }
 
-    // Phase 2: Re-verify each file witness immediately before `remove_file`, then
-    // remove subdirectories bottom-up and root with non-recursive `remove_dir`
-    // so any concurrent post-Phase-1 write still fails closed and stays preserved.
+    // Phase 2: Take each inventoried file via atomic sibling quarantine, verify
+    // the quarantined entry itself against `witness` before unlinking (restoring
+    // any boundary replacement untouched), then remove directories bottom-up
+    // with non-recursive `remove_dir`.
     for (rel_path, witness) in &plan.files {
         let full_path = plan.root.join(rel_path);
-        match std::fs::symlink_metadata(&full_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-            Ok(_) => {}
-        }
-        if !verify_file_matches_witness(&full_path, witness)? {
-            anyhow::bail!(
-                "inactive copy file {} changed after preflight; preserving modified destination",
-                full_path.display()
-            );
-        }
-        std::fs::remove_file(&full_path)?;
+        dispose_verified_file_via_quarantine(&full_path, witness)?;
     }
 
     for rel_dir in &plan.dirs_bottom_up {
@@ -2334,25 +2419,82 @@ mod tests {
             assert_eq!(saved.target_key, derived.pack_key);
         }
 
-        // Verify 0-skill pack note persists after last skill in a `.git.git` pack is removed.
+        // Shipped Wave 1 (`ef0c07e1`) and frontend `src/lib/skillSource.ts:66` parity:
+        // `.../tools.git` and `.../tools.git.git` MUST produce two distinct canonical
+        // pack keys (`repo:github.com/team/tools` vs `repo:github.com/team/tools.git`),
+        // and a pre-existing portable pack note written under the `.git`-suffixed key
+        // must attach strictly to the `tools.git.git` pack and survive last-skill removal.
+        seed_skill(
+            &env.store,
+            "s-single-git",
+            "https://github.com/team/tools.git",
+            &[],
+        );
         seed_skill(
             &env.store,
             "s-double-git",
             "https://github.com/team/tools.git.git",
             &[],
         );
-        let double_git_key = "repo:github.com/team/tools";
-        set_curation_note_internal(&env.store, "pack", double_git_key, "Keep note after removal")
-            .unwrap();
+        let single_git_key = "repo:github.com/team/tools";
+        let double_git_key = "repo:github.com/team/tools.git";
+        assert_eq!(
+            packs::derive_skill_pack(
+                &env.store.get_skill_by_id("s-single-git").unwrap().unwrap()
+            )
+            .pack_key,
+            single_git_key
+        );
+        assert_eq!(
+            packs::derive_skill_pack(
+                &env.store.get_skill_by_id("s-double-git").unwrap().unwrap()
+            )
+            .pack_key,
+            double_git_key
+        );
+
+        // Pre-existing portable note written directly under `repo:github.com/team/tools.git`
+        // (matching Wave 1 data) attaches strictly to the `tools.git.git` pack.
+        curation_notes::set_curation_note(
+            CurationNoteScope::Pack,
+            double_git_key,
+            "Pre-existing Wave 1 double-git note",
+        )
+        .unwrap();
+        let summaries = packs::summarize_packs(&env.store).unwrap();
+        let single_pack = summaries
+            .iter()
+            .find(|p| p.pack_key == single_git_key)
+            .expect("single .git pack present");
+        let double_pack = summaries
+            .iter()
+            .find(|p| p.pack_key == double_git_key)
+            .expect("double .git.git pack present");
+        assert_eq!(single_pack.total_count, 1);
+        assert_eq!(double_pack.total_count, 1);
+        assert_eq!(
+            double_pack.curation_note.as_deref(),
+            Some("Pre-existing Wave 1 double-git note")
+        );
+        assert!(
+            single_pack.curation_note.as_deref() != Some("Pre-existing Wave 1 double-git note"),
+            "double-git pack note must not collide with single-git pack"
+        );
+
+        // Removing the last skill in `tools.git.git` touches ONLY `s-double-git`,
+        // preserves `s-single-git`, and retains the 0-skill pack note.
         let rem = remove_dormant_skills_in_pack_internal(&env.store, double_git_key, false).unwrap();
         assert!(rem.ok);
+        assert_eq!(rem.removed.len(), 1);
+        assert_eq!(rem.removed[0].skill_id, "s-double-git");
+        assert!(env.store.get_skill_by_id("s-single-git").unwrap().is_some());
         assert!(rem.pack_note_preserved);
         assert_eq!(
             curation_notes::get_curation_note(CurationNoteScope::Pack, double_git_key)
                 .unwrap()
                 .unwrap()
                 .note,
-            "Keep note after removal"
+            "Pre-existing Wave 1 double-git note"
         );
     }
 
@@ -2386,8 +2528,31 @@ mod tests {
             "last-byte-differing 210 KiB file must fail streaming verification"
         );
 
+        // 1b. Cross-platform witness check verifies exact `exec_mask` equality
+        //     (`0o111` vs `0o100` vs `0` cannot collapse to a boolean).
+        let witness_dir = env._tmp.path().join("witness-mask");
+        fs::create_dir_all(&witness_dir).unwrap();
+        let witness_file = witness_dir.join("run.sh");
+        fs::write(&witness_file, b"#!/bin/sh\necho ok\n").unwrap();
+        let base_witness = compare_regular_files_streaming(&witness_file, &witness_file)
+            .unwrap()
+            .expect("identical file witness");
+        assert!(verify_file_matches_witness(&witness_file, &base_witness).unwrap());
+        let mut altered_exec_witness = base_witness.clone();
+        altered_exec_witness.exec_mask = base_witness.exec_mask ^ 0o100;
+        assert!(
+            !verify_file_matches_witness(&witness_file, &altered_exec_witness).unwrap(),
+            "exec_mask differing by owner-exec bit must fail verification"
+        );
+        altered_exec_witness.exec_mask = base_witness.exec_mask ^ 0o011;
+        assert!(
+            !verify_file_matches_witness(&witness_file, &altered_exec_witness).unwrap(),
+            "exec_mask differing by group/other-exec bits (0o111 vs 0o100) must fail verification"
+        );
+
         // 2. Native OsString/PathBuf keys distinguish literal U+FFFD from other names
-        //    (and on Unix, non-UTF-8 OsStr bytes + chmod 0644 -> 0755 executable bit).
+        //    (and on Unix, non-UTF-8 OsStr bytes + full `mode & 0o111` mask:
+        //    both 0644 vs 0755 and 0755 vs 0700).
         let native_c = env._tmp.path().join("native-central");
         let native_d = env._tmp.path().join("native-dest");
         fs::create_dir_all(&native_c).unwrap();
@@ -2421,6 +2586,89 @@ mod tests {
                     .is_none(),
                 "chmod 0644 -> 0755 executable-mode change must block disposable copy removal"
             );
+
+            // Full `mode & 0o111` check: 0755 (`0o111`) vs 0700 (`0o100`) must also
+            // block disposal on BOTH preview and live removal!
+            fs::set_permissions(exec_c.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(exec_d.join("run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                verify_disposable_unmodified_copy_tree(&exec_d, &exec_c)
+                    .unwrap()
+                    .is_none(),
+                "chmod 0755 -> 0700 (0o111 vs 0o100) must block disposable copy removal"
+            );
+
+            // End-to-end preview + live removal check for 0755 vs 0700.
+            let perm_pack_url = "https://github.com/acme/item-c-exec-mask.git";
+            let perm_pack_key = "repo:github.com/acme/item-c-exec-mask";
+            seed_skill(&env.store, "s-exec-mask", perm_pack_url, &[]);
+            let central_script =
+                crate::core::central_repo::skills_dir().join("s-exec-mask/run.sh");
+            fs::write(&central_script, b"#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&central_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let perm_inst = env._tmp.path().join("inst-exec-mask");
+            let perm_dest = perm_inst.join("s-exec-mask");
+            fs::create_dir_all(&perm_dest).unwrap();
+            fs::copy(
+                crate::core::central_repo::skills_dir().join("s-exec-mask/SKILL.md"),
+                perm_dest.join("SKILL.md"),
+            )
+            .unwrap();
+            fs::copy(&central_script, perm_dest.join("run.sh")).unwrap();
+            fs::set_permissions(perm_dest.join("run.sh"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+            env.store
+                .upsert_deployment_target(&target_registry::DeploymentTargetRecord {
+                    id: "instance:codex:execmask".to_string(),
+                    kind: target_registry::TargetKind::AgentInstance,
+                    agent_key: "codex".to_string(),
+                    instance_key: Some("execmask".to_string()),
+                    project_id: None,
+                    display_name: "Codex ExecMask".to_string(),
+                    skills_dir: perm_inst.to_string_lossy().to_string(),
+                    disabled_dir: None,
+                    recursive_scan: false,
+                    sync_mode_override: None,
+                    auto_link_identical: false,
+                    discovery_source: "test".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            env.store
+                .upsert_deployment(&target_registry::DeploymentRecord {
+                    id: "dep-exec-mask".to_string(),
+                    skill_id: "s-exec-mask".to_string(),
+                    target_id: "instance:codex:execmask".to_string(),
+                    relative_path: "s-exec-mask".to_string(),
+                    target_path: perm_dest.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: false,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            let preview_perm =
+                remove_dormant_skills_in_pack_internal(&env.store, perm_pack_key, true).unwrap();
+            assert!(preview_perm.would_remove.is_empty());
+            assert!(preview_perm
+                .skipped
+                .iter()
+                .any(|s| s.skill_id == "s-exec-mask" && s.reason == "diverged_inactive_copy"));
+            let live_perm =
+                remove_dormant_skills_in_pack_internal(&env.store, perm_pack_key, false).unwrap();
+            assert!(live_perm.removed.is_empty());
+            assert!(live_perm
+                .skipped
+                .iter()
+                .any(|s| s.skill_id == "s-exec-mask" && s.reason == "diverged_inactive_copy"));
+            assert!(perm_dest.join("run.sh").exists());
         }
         #[cfg(not(unix))]
         {
@@ -2553,6 +2801,74 @@ mod tests {
             .errors
             .iter()
             .any(|e| e.reason.contains("destination cleanup failed")));
+
+        // Sub-case (c): replacement swapped in RIGHT AT the removal boundary
+        // (after initial Phase 2 witness check, right before atomic quarantine
+        // rename) -> quarantined entry fails witness verification, is restored
+        // intact to its original path with zero leftover `.sm-retire-*` files,
+        // and cleanup errors while preserving committed DB/metadata receipts!
+        seed_skill(&env.store, "s-race-boundary", pack_url, &[]);
+        let boundary_dest = inst_dir.join("s-race-boundary");
+        fs::create_dir_all(&boundary_dest).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-race-boundary/SKILL.md"),
+            boundary_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-race-boundary".to_string(),
+                skill_id: "s-race-boundary".to_string(),
+                target_id: "instance:codex:race".to_string(),
+                relative_path: "s-race-boundary".to_string(),
+                target_path: boundary_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        TEST_REPLACE_FILE_AT_UNLINK_BOUNDARY.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|target_file: &Path| {
+                // Atomically swap a brand-new unverified file into `SKILL.md`
+                // (new inode + new bytes) right at the removal boundary.
+                let replacement = target_file
+                    .parent()
+                    .unwrap()
+                    .join(".tmp-external-replacement");
+                fs::write(&replacement, "UNVERIFIED BOUNDARY REPLACEMENT\n").unwrap();
+                fs::remove_file(target_file).unwrap();
+                fs::rename(&replacement, target_file).unwrap();
+            }));
+        });
+        let report_boundary =
+            remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(!report_boundary.ok);
+        assert!(report_boundary
+            .removed
+            .iter()
+            .any(|r| r.skill_id == "s-race-boundary"));
+        assert_eq!(
+            fs::read_to_string(boundary_dest.join("SKILL.md")).unwrap(),
+            "UNVERIFIED BOUNDARY REPLACEMENT\n",
+            "unverified file swapped at removal boundary must be restored intact"
+        );
+        let leftover_quarantine: Vec<_> = fs::read_dir(&boundary_dest)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".sm-retire-"))
+            .collect();
+        assert!(
+            leftover_quarantine.is_empty(),
+            "zero .sm-retire-* quarantine files may remain after restore: {leftover_quarantine:?}"
+        );
+        assert!(report_boundary
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("changed at removal boundary")));
     }
 
     #[test]
