@@ -6,11 +6,24 @@ import type { ManagedSkill, Preset, SkillToolToggle } from "../lib/tauri";
 import type { TargetPresetDriftReport } from "../lib/presetBindingsApi";
 import { SkillDetailPanel } from "./SkillDetailPanel";
 
-const { invoke, toast, refreshPresets, refreshManagedSkills } = vi.hoisted(() => ({
+const {
+  invoke,
+  toast,
+  refreshPresets,
+  refreshManagedSkills,
+  getSkillDocumentMock,
+  getSourceSkillDocumentMock,
+  getSkillSourceDiffMock,
+  setSkillTagsMock,
+} = vi.hoisted(() => ({
   invoke: vi.fn(),
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
   refreshPresets: vi.fn(async () => {}),
   refreshManagedSkills: vi.fn(async () => {}),
+  getSkillDocumentMock: vi.fn(),
+  getSourceSkillDocumentMock: vi.fn(),
+  getSkillSourceDiffMock: vi.fn(),
+  setSkillTagsMock: vi.fn(async () => {}),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
@@ -26,9 +39,10 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 vi.mock("../lib/tauri", () => ({
-  getSkillDocument: vi.fn(() => new Promise(() => {})),
-  getSourceSkillDocument: vi.fn(() => new Promise(() => {})),
-  getSkillSourceDiff: vi.fn(() => new Promise(() => {})),
+  getSkillDocument: getSkillDocumentMock,
+  getSourceSkillDocument: getSourceSkillDocumentMock,
+  getSkillSourceDiff: getSkillSourceDiffMock,
+  setSkillTags: setSkillTagsMock,
 }));
 
 const MOCK_PRESETS: Preset[] = [
@@ -176,10 +190,15 @@ beforeEach(() => {
   document.body.append(container);
   root = createRoot(container);
   onToggleTool = vi.fn<(tool: string, enabled: boolean) => void>();
+  getSkillDocumentMock.mockImplementation(() => new Promise(() => {}));
+  getSourceSkillDocumentMock.mockImplementation(() => new Promise(() => {}));
+  getSkillSourceDiffMock.mockImplementation(() => new Promise(() => {}));
   invoke.mockImplementation(async (cmd: string) => {
     if (cmd === "get_all_target_preset_drifts") return DRIFT_FIXTURES;
     if (cmd === "list_target_skill_exclusions") return [];
     if (cmd === "set_target_skill_exclusion") return { target_id: "global:codex", skill_id: "demo", excluded: true };
+    if (cmd === "get_hermes_usage_signals") return {};
+    if (cmd === "list_skill_files") return [];
     return null;
   });
 });
@@ -393,5 +412,116 @@ describe("SkillDetailPanel preset provenance and retired agent toggles", () => {
       reason: null,
       reconcileNow: false,
     });
+  });
+
+  it("keeps Source and Diff lazy on initial open, opens Files tab on click, and renders 2-column aside with curation note, tag editor, dormancy badge, pack badge, and Hermes usage", async () => {
+    const gitSkill: ManagedSkill = {
+      ...skill,
+      id: "git-lazy",
+      name: "git-lazy",
+      source_type: "git",
+      source_ref: "https://github.com/acme/tools.git",
+      pack_key: "repo:github.com/acme/tools",
+      pack_label: "acme/tools",
+      pack_kind: "repo",
+      curation_note: "Keep pinned for Acumatica",
+      in_any_preset: true,
+      tags: ["domain:acumatica"],
+      deployments: [],
+    };
+    getSkillDocumentMock.mockResolvedValue({
+      skill_id: "git-lazy",
+      filename: "SKILL.md",
+      content: "# Lazy Skill",
+      central_path: "/fixture/git-lazy",
+    });
+    getSourceSkillDocumentMock.mockResolvedValue({
+      skill_id: "git-lazy",
+      filename: "SKILL.md",
+      content: "# Upstream Source",
+      source_label: "acme/tools",
+      revision: "abcdef123456",
+    });
+    getSkillSourceDiffMock.mockResolvedValue({
+      skill_id: "git-lazy",
+      source_label: "acme/tools",
+      revision: "abcdef123456",
+      entries: [],
+    });
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_all_target_preset_drifts") return [];
+      if (cmd === "list_target_skill_exclusions") return [];
+      if (cmd === "list_skill_files") {
+        return [{ relative_path: "SKILL.md", size: 42, executable: false }];
+      }
+      if (cmd === "read_skill_file") {
+        return {
+          relative_path: String(args?.relativePath ?? "SKILL.md"),
+          content_kind: "text",
+          text: "# From Files Tab",
+          byte_len: 16,
+        };
+      }
+      return null;
+    });
+
+    await act(async () =>
+      root.render(
+        <SkillDetailPanel
+          skill={gitSkill}
+          onClose={() => {}}
+          hermesUsage={{
+            use_count: 7,
+            view_count: 12,
+            last_used_at: "2026-12-20T00:00:00Z",
+            last_used_at_ms: 1,
+            profile_count: 1,
+            sources: ["default"],
+          }}
+        />,
+      ),
+    );
+    await flush();
+
+    // Critical lazy-loading invariant: opening a Git skill MUST NOT fetch Source or Diff!
+    expect(getSkillDocumentMock).toHaveBeenCalledWith("git-lazy");
+    expect(getSourceSkillDocumentMock).not.toHaveBeenCalled();
+    expect(getSkillSourceDiffMock).not.toHaveBeenCalled();
+
+    // 2-column aside + curation surfaces render.
+    expect(document.body.querySelector('[data-testid="detail-sheet-aside"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="curation-note-editor"]')?.textContent).toContain(
+      "Keep pinned for Acumatica",
+    );
+    expect(document.body.querySelector('[data-testid="skill-tag-editor"]')).not.toBeNull();
+    expect(
+      document.body.querySelector('[data-testid="skill-deployment-status-badge"]')?.textContent,
+    ).toBe("Undeployed (in preset)");
+    expect(document.body.querySelector('[data-testid="skill-pack-badge"]')?.textContent).toContain(
+      "acme/tools",
+    );
+    expect(
+      document.body.querySelector('[data-testid="skill-hermes-usage-badge"]')?.textContent,
+    ).toContain("Hermes: 7 uses");
+
+    // Clicking Files tab loads SkillFilesBrowser.
+    const tabs = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    await act(async () => tabs.find((b) => b.textContent === "Files")!.click());
+    await flush();
+    expect(document.body.querySelector('[data-testid="skill-files-browser"]')).not.toBeNull();
+    expect(invoke).toHaveBeenCalledWith("list_skill_files", { skillId: "git-lazy" });
+    expect(getSourceSkillDocumentMock).not.toHaveBeenCalled();
+    expect(getSkillSourceDiffMock).not.toHaveBeenCalled();
+
+    // Clicking Source tab lazily fetches getSourceSkillDocument (still not Diff).
+    await act(async () => tabs.find((b) => b.textContent === "Source")!.click());
+    await flush();
+    expect(getSourceSkillDocumentMock).toHaveBeenCalledTimes(1);
+    expect(getSkillSourceDiffMock).not.toHaveBeenCalled();
+
+    // Clicking Diff tab lazily fetches getSkillSourceDiff.
+    await act(async () => tabs.find((b) => b.textContent === "Diff")!.click());
+    await flush();
+    expect(getSkillSourceDiffMock).toHaveBeenCalledTimes(1);
   });
 });

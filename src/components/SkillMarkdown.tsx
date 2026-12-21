@@ -5,6 +5,12 @@ import { cn } from "../utils";
 interface SkillMarkdownProps {
   content: string;
   className?: string;
+  /**
+   * Optional click interceptor for non-dangerous links. When provided and
+   * returning `true`, default browser navigation is prevented so callers can
+   * open relative skill files in-place (`4186e7f` port).
+   */
+  onRelativeLinkClick?: (href: string) => boolean;
 }
 
 // remark-gfm's autolink step compiles a regex with lookbehind on every render.
@@ -34,7 +40,11 @@ function stripMarkdownFrontmatter(content: string) {
   return rest.slice(closing.index + closing[0].length).trimStart();
 }
 
-export function SkillMarkdown({ content, className }: SkillMarkdownProps) {
+export function SkillMarkdown({
+  content,
+  className,
+  onRelativeLinkClick,
+}: SkillMarkdownProps) {
   const markdown = stripMarkdownFrontmatter(content);
 
   return (
@@ -63,8 +73,8 @@ export function SkillMarkdown({ content, className }: SkillMarkdownProps) {
           p: ({ className, ...props }) => (
             <p className={cn("mb-4 text-[13px] leading-6 text-secondary", className)} {...props} />
           ),
-          a: ({ className, href, ...props }) => {
-            const dangerous = /^(javascript|vbscript|data):/i;
+          a: ({ className, href, onClick, ...props }) => {
+            const dangerous = /^(javascript|vbscript|data|file):/i;
             const safeHref = href && !dangerous.test(href.trim()) ? href : undefined;
             return (
               <a
@@ -73,6 +83,17 @@ export function SkillMarkdown({ content, className }: SkillMarkdownProps) {
                 target="_blank"
                 rel="noreferrer"
                 {...props}
+                onClick={
+                  onRelativeLinkClick && safeHref
+                    ? (event) => {
+                        if (onRelativeLinkClick(safeHref)) {
+                          event.preventDefault();
+                          return;
+                        }
+                        onClick?.(event);
+                      }
+                    : onClick
+                }
               />
             );
           },

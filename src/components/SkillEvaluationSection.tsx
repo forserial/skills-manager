@@ -58,6 +58,27 @@ const expandedSkills = new Set<string>();
 const pillClass =
   "inline-flex shrink-0 items-center gap-1.5 rounded-full border border-border-subtle bg-bg-secondary px-2 py-1 text-[12px] text-muted";
 
+function isAuthFailureMessage(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("authentication_failed") ||
+    lower.includes("authentication failed") ||
+    lower.includes("not signed in") ||
+    lower.includes("not logged in") ||
+    lower.includes("claude auth login") ||
+    lower.includes("codex login") ||
+    lower.includes("401 unauthorized") ||
+    lower.includes("unauthorized") ||
+    lower.includes("credentials were rejected") ||
+    lower.includes("oauth")
+  );
+}
+
+function runnerSignInCommand(agentKey: string): string {
+  return agentKey === "codex" ? "codex login" : "claude auth login";
+}
+
 function StalePill({ title }: { title: string }) {
   const { t } = useTranslation();
   return (
@@ -173,6 +194,13 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
   const bySubject = runsBySubject(records);
   const latestSucceeded = bySubject.library;
   const lastRunFailed = !active && latest && latest.status !== "succeeded" ? latest : null;
+  const failedErrorText = !active && run?.error ? run.error : lastRunFailed?.error ?? null;
+  const failedAgentKey = !active && run?.error ? agent : lastRunFailed?.agent ?? agent;
+  const showAuthRecovery = !active && isAuthFailureMessage(failedErrorText);
+  const alternateRunner =
+    runners?.find((runner) => runner.key !== failedAgentKey && Boolean(runner.binary)) ??
+    runners?.find((runner) => runner.key !== failedAgentKey) ??
+    null;
 
   const handleEvaluate = (incoming = false) => {
     setExpanded(true);
@@ -374,6 +402,48 @@ export function SkillEvaluationSection({ skill }: { skill: ManagedSkill }) {
                 error: lastRunFailed.error ?? "",
               })}
             </p>
+          )}
+
+          {showAuthRecovery && (
+            <div
+              role="alert"
+              data-testid="evaluation-auth-recovery"
+              className="space-y-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2.5 text-[12px] text-amber-700 dark:text-amber-300"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium">
+                    {t("evaluation.authRecoveryTitle", {
+                      defaultValue: "Runner authentication required",
+                    })}
+                  </p>
+                  <p className="break-words">
+                    {t("evaluation.authRecoveryBody", {
+                      defaultValue:
+                        "Run `{{command}}` in a terminal to sign in, or switch the evaluation runner to {{alternate}}.",
+                      command: runnerSignInCommand(failedAgentKey),
+                      alternate: alternateRunner?.display_name ?? "Codex CLI",
+                    })}
+                  </p>
+                </div>
+              </div>
+              {alternateRunner && (
+                <div>
+                  <button
+                    type="button"
+                    data-testid="evaluation-switch-runner-btn"
+                    onClick={() => setAgentChoice(alternateRunner.key)}
+                    className="rounded-md border border-border-subtle bg-surface px-2.5 py-1 text-[12px] font-medium text-primary transition-colors hover:bg-surface-hover"
+                  >
+                    {t("evaluation.switchRunner", {
+                      defaultValue: "Switch to {{runner}}",
+                      runner: alternateRunner.display_name,
+                    })}
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {bySubject.incoming?.result && (

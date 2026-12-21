@@ -1,0 +1,149 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SkillTagEditor } from "./SkillTagEditor";
+
+const { setSkillTagsMock } = vi.hoisted(() => ({
+  setSkillTagsMock: vi.fn(),
+}));
+
+vi.mock("../lib/tauri", () => ({
+  setSkillTags: setSkillTagsMock,
+}));
+
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (_key: string, opts?: Record<string, unknown>) =>
+      typeof opts?.defaultValue === "string"
+        ? opts.defaultValue.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(opts[k] ?? ""))
+        : _key,
+  }),
+}));
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  setSkillTagsMock.mockReset();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+function setInputValue(input: HTMLInputElement, value: string) {
+  const descriptor = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    "value",
+  );
+  descriptor?.set?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+describe("SkillTagEditor", () => {
+  it("adds faceted tags via quick prefix chips, validates bad tags, and removes tags", async () => {
+    setSkillTagsMock.mockResolvedValue(undefined);
+    const onChanged = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <SkillTagEditor
+          skillId="s1"
+          tags={["domain:rust"]}
+          allTags={["domain:rust", "workflow:needs-review", "origin:internal"]}
+          onChanged={onChanged}
+        />,
+      ),
+    );
+
+    expect(
+      container.querySelector('[data-testid="skill-tag-chip-domain:rust"]')?.textContent,
+    ).toContain("domain:rust");
+
+    // Open editor, try invalid tag, verify validation alert blocks IPC.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const input = container.querySelector("input")!;
+    await act(async () => setInputValue(input, "domain:"));
+    const addConfirm = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Add",
+    )!;
+    await act(async () => addConfirm.click());
+
+    expect(container.querySelector('[data-testid="skill-tag-error"]')).not.toBeNull();
+    expect(setSkillTagsMock).not.toHaveBeenCalled();
+
+    // Use workflow: prefix chip and add a valid faceted tag.
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-prefix-workflow"]')!
+        .click();
+    });
+    expect(input.value).toBe("workflow:");
+    await act(async () => setInputValue(input, "workflow:needs-review"));
+    await act(async () => addConfirm.click());
+
+    expect(setSkillTagsMock).toHaveBeenCalledWith("s1", [
+      "domain:rust",
+      "workflow:needs-review",
+    ]);
+    expect(onChanged).toHaveBeenCalledWith(["domain:rust", "workflow:needs-review"]);
+
+    // Remove existing tag.
+    const removeBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove tag domain:rust"]',
+    )!;
+    await act(async () => removeBtn.click());
+    expect(setSkillTagsMock).toHaveBeenCalledWith("s1", []);
+  });
+
+  it("guards in-flight tag saves when skillId switches before completion", async () => {
+    let resolveSave!: () => void;
+    setSkillTagsMock.mockImplementationOnce(
+      () =>
+        new Promise<void>((res) => {
+          resolveSave = res;
+        }),
+    );
+    const onChanged = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s1" tags={[]} allTags={["domain:erp"]} onChanged={onChanged} />,
+      ),
+    );
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="skill-tag-add-btn"]')!
+        .click();
+    });
+    const suggestionBtn = container
+      .querySelector('[data-testid="skill-tag-suggestions"]')!
+      .querySelector("button")!;
+    await act(async () => suggestionBtn.click());
+    expect(setSkillTagsMock).toHaveBeenCalledWith("s1", ["domain:erp"]);
+
+    // Switch to s2 before s1's save resolves.
+    await act(async () =>
+      root.render(
+        <SkillTagEditor skillId="s2" tags={["origin:local"]} onChanged={onChanged} />,
+      ),
+    );
+    expect(container.querySelector("input")).toBeNull();
+
+    // Resolve stale s1 save: must NOT trigger onChanged against s2.
+    await act(async () => resolveSave());
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+});
