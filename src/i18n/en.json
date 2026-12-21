@@ -633,7 +633,13 @@
       "switchSuggestion": "A watched upstream still has it. To switch this skill's source to it, run:",
       "keepLocal": "Keep as local skill",
       "keepLocalHint": "Stops tracking the source. Your files, deployments, presets, tags, notes and watched upstreams stay.",
-      "keptLocal": "{{name}} is now a local skill"
+      "keptLocal": "{{name}} is now a local skill",
+      "updateFailedBadge": "Update failed",
+      "checkFailedBadge": "Check failed",
+      "updateFailedHint": "The last update attempt failed. Review the error details below and retry when ready.",
+      "checkFailedHint": "Checking upstream for updates failed. Your local copy is unchanged.",
+      "retryCheck": "Check Update",
+      "retryingCheck": "Checking…"
     },
     "updateActions": {
       "check": "Check",
@@ -1136,7 +1142,8 @@
     "collapse": "Collapse",
     "close": "Close",
     "refresh": "Refresh",
-    "add": "Add"
+    "add": "Add",
+    "expand": "Expand"
   },
   "addFromLibrary": {
     "title": "Add from Library",
@@ -1785,7 +1792,10 @@
       "invalidBudget": "The spend cap must be an amount greater than zero.",
       "saved": "Evaluation settings saved",
       "saveFailed": "Could not save the evaluation settings"
-    }
+    },
+    "authRecoveryTitle": "Runner authentication required",
+    "authRecoveryBody": "Run `{{command}}` in a terminal to sign in, or switch the evaluation runner to {{alternate}}.",
+    "switchRunner": "Switch to {{runner}}"
   },
   "errorBoundary": {
     "title": "Something went wrong",
@@ -2295,6 +2305,20 @@
       "unexcludeOnTarget": "Unexclude on Target",
       "loadFailed": "Could not load target binding status.",
       "dormantExclusionBadge": "Excluded (ad-hoc)"
+    },
+    "tabs": {
+      "files": "Files",
+      "aria": "Skill document views"
+    },
+    "status": {
+      "deployed": "Deployed",
+      "undeployedInPreset": "Undeployed (in preset)",
+      "dormant": "Dormant"
+    },
+    "hermesUses": "Hermes: {{count}} uses",
+    "hermesViews": "Hermes: {{count}} views",
+    "aside": {
+      "tags": "Tags"
     }
   },
   "presetBindings": {
@@ -2598,5 +2622,31 @@
       "selectDormant": "Select Dormant",
       "deployPack": "Deploy Pack…"
     }
+  },
+  "skillFiles": {
+    "count": "{{count}} files",
+    "preview": "Preview",
+    "raw": "Raw",
+    "refresh": "Refresh files",
+    "revealFolder": "Reveal Folder",
+    "loading": "Loading skill files…",
+    "empty": "No files found in this skill directory.",
+    "fileListAria": "Skill files",
+    "listFailed": "Failed to list skill files.",
+    "readFailed": "Failed to read file.",
+    "revealFailed": "Failed to open folder.",
+    "tooLargeTitle": "File is too large to preview inline",
+    "binaryTitle": "Binary file cannot be previewed inline",
+    "sizeLabel": "Size: {{size}}"
+  },
+  "skillTags": {
+    "saveFailed": "Failed to update tags.",
+    "invalidTag": "Enter a valid tag or facet:value (for example domain:rust).",
+    "removeAria": "Remove tag {{tag}}",
+    "addFirst": "Add tag",
+    "addShort": "Tag",
+    "inputPlaceholder": "domain:rust or tag name…",
+    "inputAria": "Add tag",
+    "addConfirm": "Add"
   }
 }

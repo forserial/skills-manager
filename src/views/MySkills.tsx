@@ -3207,6 +3207,10 @@ export function MySkills() {
         tools={tools}
         projects={projects}
         onProjectsChanged={refreshProjects}
+        allTags={allTags}
+        hermesUsage={
+          selectedSkill ? (hermesUsageSignals[selectedSkill.id] ?? null) : null
+        }
       />
 
       <HeldUpdateDialog

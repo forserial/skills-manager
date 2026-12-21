@@ -633,7 +633,13 @@
       "switchSuggestion": "一个关注的上游中仍有它。要把这个 Skill 的来源切换过去，请运行：",
       "keepLocal": "保留为本地 Skill",
       "keepLocalHint": "停止跟踪来源。你的文件、部署、预设、标签、备注和关注的上游都会保留。",
-      "keptLocal": "{{name}} 现在是本地 Skill"
+      "keptLocal": "{{name}} 现在是本地 Skill",
+      "updateFailedBadge": "更新失败",
+      "checkFailedBadge": "检查失败",
+      "updateFailedHint": "上次更新尝试失败，请查看下方错误详情并在就绪后重试。",
+      "checkFailedHint": "检查上游更新失败，本地副本未发生更改。",
+      "retryCheck": "检查更新",
+      "retryingCheck": "正在检查…"
     },
     "updateActions": {
       "check": "检查",
@@ -1135,7 +1141,8 @@
     "collapse": "收起",
     "close": "关闭",
     "refresh": "刷新",
-    "add": "添加"
+    "add": "添加",
+    "expand": "展开"
   },
   "addFromLibrary": {
     "title": "从技能库添加",
@@ -1779,7 +1786,10 @@
       "invalidBudget": "花费上限必须是大于零的金额。",
       "saved": "评估设置已保存",
       "saveFailed": "无法保存评估设置"
-    }
+    },
+    "authRecoveryTitle": "需要登录评估运行器",
+    "authRecoveryBody": "请在终端运行 `{{command}}` 登录，或将评估运行器切换为 {{alternate}}。",
+    "switchRunner": "切换为 {{runner}}"
   },
   "errorBoundary": {
     "title": "出错了",
@@ -2289,6 +2299,20 @@
       "unexcludeOnTarget": "取消目标排除",
       "loadFailed": "无法加载目标绑定状态。",
       "dormantExclusionBadge": "已排除（手工部署）"
+    },
+    "tabs": {
+      "files": "文件",
+      "aria": "技能文档视图"
+    },
+    "status": {
+      "deployed": "已部署",
+      "undeployedInPreset": "未部署（在预设中）",
+      "dormant": "闲置"
+    },
+    "hermesUses": "Hermes：使用 {{count}} 次",
+    "hermesViews": "Hermes：查看 {{count}} 次",
+    "aside": {
+      "tags": "标签"
     }
   },
   "presetBindings": {
@@ -2592,5 +2616,31 @@
       "selectDormant": "仅选闲置",
       "deployPack": "部署整包…"
     }
+  },
+  "skillFiles": {
+    "count": "{{count}} 个文件",
+    "preview": "预览",
+    "raw": "源码",
+    "refresh": "刷新文件",
+    "revealFolder": "在文件夹中显示",
+    "loading": "正在加载技能文件…",
+    "empty": "此技能目录中未找到文件。",
+    "fileListAria": "技能文件列表",
+    "listFailed": "列出技能文件失败。",
+    "readFailed": "读取文件失败。",
+    "revealFailed": "打开文件夹失败。",
+    "tooLargeTitle": "文件过大，无法内联预览",
+    "binaryTitle": "二进制文件无法内联预览",
+    "sizeLabel": "大小：{{size}}"
+  },
+  "skillTags": {
+    "saveFailed": "更新标签失败。",
+    "invalidTag": "请输入有效的标签或 维度:值（例如 domain:rust）。",
+    "removeAria": "移除标签 {{tag}}",
+    "addFirst": "添加标签",
+    "addShort": "标签",
+    "inputPlaceholder": "domain:rust 或标签名称…",
+    "inputAria": "添加标签",
+    "addConfirm": "添加"
   }
 }

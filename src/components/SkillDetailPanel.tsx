@@ -229,9 +229,14 @@ function SkillDetailPanelContent({
       });
   }, [contentTab, supportsSourceDiff, skillId]);
 
-  // Fetch read-only Hermes usage signals if not already provided by caller.
+  const contextUsage =
+    app?.hermesUsageSignals !== undefined
+      ? (app.hermesUsageSignals[skillId] ?? null)
+      : undefined;
+
+  // Fetch read-only Hermes usage signals only when neither prop nor AppContext provides them.
   useEffect(() => {
-    if (hermesUsage !== undefined) return;
+    if (hermesUsage !== undefined || contextUsage !== undefined) return;
     let cancelled = false;
     getHermesUsageSignals()
       .then((map) => {
@@ -244,9 +249,14 @@ function SkillDetailPanelContent({
     return () => {
       cancelled = true;
     };
-  }, [hermesUsage, skillId]);
+  }, [hermesUsage, contextUsage, skillId]);
 
-  const effectiveUsage = hermesUsage !== undefined ? hermesUsage : fetchedUsage;
+  const effectiveUsage =
+    hermesUsage !== undefined
+      ? hermesUsage
+      : contextUsage !== undefined
+        ? contextUsage
+        : fetchedUsage;
 
   const libraryAllTags = useMemo(() => {
     if (allTags) return allTags;
@@ -429,9 +439,6 @@ function SkillDetailPanelContent({
           targetKey={skill.id}
           note={skill.curation_note ?? null}
           variant="card"
-          onSaved={() => {
-            void app?.refreshManagedSkills();
-          }}
         />
       </div>
 

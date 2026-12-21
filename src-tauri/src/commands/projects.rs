@@ -196,23 +196,23 @@ pub(crate) fn scan_workspace_with_report(
     if rec.workspace_type == "linked" {
         let agent_key = linked_workspace_agent_key(rec);
         let agent_name = linked_workspace_agent_name(rec);
-        let enabled_resolved =
-            match skill_identity::resolve_path_non_waking(Path::new(&rec.path), true, false) {
-                NonWakingPathStatus::Resolved {
-                    resolved_path,
-                    is_dir: true,
-                    ..
-                } => resolved_path,
-                _ => {
-                    return project_scanner::WorkspaceScanReport {
-                        root_accessible: false,
-                        ..Default::default()
-                    };
-                }
-            };
+        let enabled_root = Path::new(&rec.path);
+        match skill_identity::resolve_path_non_waking(enabled_root, true, false) {
+            NonWakingPathStatus::Resolved { is_dir: true, .. } => {}
+            _ => {
+                return project_scanner::WorkspaceScanReport {
+                    root_accessible: false,
+                    ..Default::default()
+                };
+            }
+        }
 
+        // Guard with `resolve_path_non_waking` above, then scan using the
+        // registered `enabled_root` path (not the canonicalized path) so
+        // aliased system prefixes like macOS `/var -> /private/var` preserve
+        // exact path parity with recorded `deployments.target_path` rows.
         let mut report = project_scanner::scan_linked_workspace_single_root(
-            &enabled_resolved,
+            enabled_root,
             true,
             &agent_key,
             &agent_name,
@@ -225,14 +225,11 @@ pub(crate) fn scan_workspace_with_report(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            match skill_identity::resolve_path_non_waking(Path::new(disabled_raw), true, true) {
-                NonWakingPathStatus::Resolved {
-                    resolved_path: disabled_resolved,
-                    is_dir: true,
-                    ..
-                } => {
+            let disabled_root = Path::new(disabled_raw);
+            match skill_identity::resolve_path_non_waking(disabled_root, true, true) {
+                NonWakingPathStatus::Resolved { is_dir: true, .. } => {
                     let disabled_report = project_scanner::scan_linked_workspace_single_root(
-                        &disabled_resolved,
+                        disabled_root,
                         false,
                         &agent_key,
                         &agent_name,
@@ -282,21 +279,17 @@ pub(crate) fn scan_workspace_with_report(
         return report;
     }
 
-    let project_resolved =
-        match skill_identity::resolve_path_non_waking(Path::new(&rec.path), true, false) {
-            NonWakingPathStatus::Resolved {
-                resolved_path,
-                is_dir: true,
-                ..
-            } => resolved_path,
-            _ => {
-                return project_scanner::WorkspaceScanReport {
-                    root_accessible: false,
-                    ..Default::default()
-                };
-            }
-        };
-    project_scanner::scan_project_workspace(&project_resolved, configs)
+    let project_root = Path::new(&rec.path);
+    match skill_identity::resolve_path_non_waking(project_root, true, false) {
+        NonWakingPathStatus::Resolved { is_dir: true, .. } => {}
+        _ => {
+            return project_scanner::WorkspaceScanReport {
+                root_accessible: false,
+                ..Default::default()
+            };
+        }
+    }
+    project_scanner::scan_project_workspace(project_root, configs)
 }
 
 pub(crate) fn read_workspace_skills(
@@ -6784,6 +6777,66 @@ mod project_plan_tests {
         assert_eq!(linked_committed.len(), 1);
         assert_eq!(linked_committed[0].agent_key, "my-custom-agent");
         assert_eq!(linked_committed[0].relative_path, "demo");
+    }
+
+    #[test]
+    fn linked_workspace_under_aliased_parent_root_matches_reconciled_deployment_and_pins_base_tree() {
+        // Simulates macOS `/var/folders/...` where `/var` is a symlink to
+        // `/private/var`: registering a linked workspace through an aliased
+        // parent directory must still match the reconciled deployment record
+        // and pin its base tree during `export_skill_to_project_internal`
+        // (GitHub Actions macOS run 50757926089 regression guard).
+        let fx = fixture(&["claude_code"]);
+        fx.store.set_setting("sync_mode", "copy").unwrap();
+
+        let demo = library_skill(&fx, "s-alias-demo", "demo", "# Demo\n");
+
+        let real_root = fx._tmp.path().join("private_var");
+        let real_linked = real_root.join("temp").join("linked-ws");
+        fs::create_dir_all(&real_linked).unwrap();
+
+        let alias_var = fx._tmp.path().join("var_alias");
+        #[cfg(windows)]
+        junction::create(&real_root, &alias_var).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_root, &alias_var).unwrap();
+
+        let aliased_linked_path = alias_var.join("temp").join("linked-ws");
+        let linked_rec = ProjectRecord {
+            id: "p-linked-aliased".to_string(),
+            name: "Aliased Workspace".to_string(),
+            path: aliased_linked_path.to_string_lossy().to_string(),
+            workspace_type: "linked".to_string(),
+            linked_agent_key: Some("aliased-agent".to_string()),
+            linked_agent_name: Some("Aliased Agent".to_string()),
+            disabled_path: None,
+            sort_order: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.insert_project(&linked_rec).unwrap();
+
+        let committed = export_skill_to_project_internal(
+            &fx.store,
+            demo.id.clone(),
+            "p-linked-aliased".to_string(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].agent_key, "aliased-agent");
+        assert_eq!(committed[0].relative_path, "demo");
+        assert_eq!(committed[0].mode, "copy");
+
+        let dep = fx
+            .store
+            .get_deployment(&committed[0].deployment_id)
+            .unwrap()
+            .expect("committed deployment record exists");
+        assert!(
+            dep.deployed_tree_oid.is_some(),
+            "aliased-parent linked workspace export must pin deployed_tree_oid"
+        );
     }
 
     #[test]
