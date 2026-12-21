@@ -19,14 +19,13 @@
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
-use super::curation_notes::is_symlink_or_reparse;
+use super::curation_notes::open_regular_file_no_follow_io;
 use super::skill_identity::{self, NonWakingPathStatus, PhysicalEntryId};
 use super::skill_store::{SkillRecord, SkillStore};
 use super::target_registry::{self, TargetKind};
@@ -64,8 +63,8 @@ struct ParsedUsageEntry {
 #[derive(Debug, Clone)]
 struct CachedUsageFile {
     physical_id: PhysicalEntryId,
-    modified: SystemTime,
     len: u64,
+    content_sha256: [u8; 32],
     entries: Vec<ParsedUsageEntry>,
 }
 
@@ -230,58 +229,6 @@ fn parse_usage_json_bytes(bytes: &[u8]) -> Result<Vec<ParsedUsageEntry>, String>
     Ok(entries)
 }
 
-fn open_usage_file_no_follow(path: &Path) -> std::io::Result<Option<(File, fs::Metadata)>> {
-    let pre_meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "usage file is not a regular file",
-        ));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NOFOLLOW: i32 = 0x10000;
-        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-        const O_NOFOLLOW: i32 = 0x20000;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
-        const O_NOFOLLOW: i32 = 0;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
-        }
-    }
-
-    let file = match opts.open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let handle_meta = file.metadata()?;
-    if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "open usage handle is not a regular file",
-        ));
-    }
-    Ok(Some((file, handle_meta)))
-}
-
 /// Read one Hermes skills directory's `.usage.json` strictly read-only,
 /// non-waking (including aliased/symlinked ancestors), no-follow, and bounded
 /// to `MAX_USAGE_FILE_BYTES`.
@@ -308,7 +255,7 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<Vec<ParsedUsageEntry>> {
     };
 
     let usage_path = resolved_dir.join(USAGE_FILE_NAME);
-    let (file, meta) = match open_usage_file_no_follow(&usage_path) {
+    let (file, meta) = match open_regular_file_no_follow_io(&usage_path) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
             evict_cache_entry(&usage_path);
@@ -324,30 +271,22 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<Vec<ParsedUsageEntry>> {
         }
     };
 
-    let len = meta.len();
-    if len > MAX_USAGE_FILE_BYTES {
+    let initial_len = meta.len();
+    if initial_len > MAX_USAGE_FILE_BYTES {
         log::warn!(
-            "usage_signals: skipping oversized usage file {} ({len} bytes > {MAX_USAGE_FILE_BYTES})",
+            "usage_signals: skipping oversized usage file {} ({initial_len} bytes > {MAX_USAGE_FILE_BYTES})",
             usage_path.display()
         );
         evict_cache_entry(&usage_path);
         return None;
     }
 
-    let modified = meta.modified().ok();
-    let physical_id = skill_identity::physical_entry_id_no_follow(&usage_path);
-    if let (Some(pid), Some(mtime)) = (physical_id, modified) {
-        if let Ok(cache) = usage_cache().lock() {
-            if let Some(cached) = cache.get(&usage_path) {
-                if cached.physical_id == pid && cached.len == len && cached.modified == mtime {
-                    return Some(cached.entries.clone());
-                }
-            }
-        }
-    }
+    // Derive physical file identity directly from the opened handle so pathname
+    // swaps cannot associate old bytes with a replacement file (`CODEX-W10-W1-6`).
+    let physical_id = skill_identity::physical_entry_id_from_file(&file);
 
-    let mut bytes = Vec::with_capacity((len as usize).min(MAX_USAGE_FILE_BYTES as usize));
-    if let Err(err) = file
+    let mut bytes = Vec::with_capacity((initial_len as usize).min(MAX_USAGE_FILE_BYTES as usize));
+    if let Err(err) = (&file)
         .take(MAX_USAGE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
     {
@@ -355,7 +294,8 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<Vec<ParsedUsageEntry>> {
         evict_cache_entry(&usage_path);
         return None;
     }
-    if bytes.len() as u64 > MAX_USAGE_FILE_BYTES {
+    let byte_len = bytes.len() as u64;
+    if byte_len > MAX_USAGE_FILE_BYTES {
         log::warn!(
             "usage_signals: skipping usage file {} that grew past {MAX_USAGE_FILE_BYTES} bytes",
             usage_path.display()
@@ -364,16 +304,30 @@ fn read_hermes_dir_usage(skills_dir: &str) -> Option<Vec<ParsedUsageEntry>> {
         return None;
     }
 
+    let content_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Some(pid) = physical_id {
+        if let Ok(cache) = usage_cache().lock() {
+            if let Some(cached) = cache.get(&usage_path) {
+                if cached.physical_id == pid
+                    && cached.len == byte_len
+                    && cached.content_sha256 == content_sha256
+                {
+                    return Some(cached.entries.clone());
+                }
+            }
+        }
+    }
+
     match parse_usage_json_bytes(&bytes) {
         Ok(entries) => {
-            if let (Some(pid), Some(mtime)) = (physical_id, modified) {
+            if let Some(pid) = physical_id {
                 if let Ok(mut cache) = usage_cache().lock() {
                     cache.insert(
                         usage_path,
                         CachedUsageFile {
                             physical_id: pid,
-                            modified: mtime,
-                            len: bytes.len() as u64,
+                            len: byte_len,
+                            content_sha256,
                             entries: entries.clone(),
                         },
                     );
@@ -592,6 +546,7 @@ mod tests {
     use super::*;
     use crate::core::central_repo;
     use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord};
+    use std::fs;
     use std::sync::MutexGuard;
     use tempfile::{tempdir, TempDir};
 
@@ -900,6 +855,66 @@ mod tests {
         // 5. Truncate to empty valid object -> returns empty.
         fs::write(&usage, "{}").unwrap();
         assert!(collect_hermes_usage_by_slug(&env.store).is_empty());
+    }
+
+    #[test]
+    fn cache_detects_atomic_replacement_without_absence_and_equal_size_preserved_mtime_edit() {
+        let env = test_env();
+        let dir = env.home.join(".hermes").join("skills");
+        fs::create_dir_all(&dir).unwrap();
+        let usage = dir.join(".usage.json");
+
+        // 1. Seed initial ledger and populate cache.
+        let payload_v1 = r#"{"alpha":{"use_count":11,"view_count":11}}"#;
+        let payload_v2 = r#"{"alpha":{"use_count":22,"view_count":22}}"#;
+        let payload_v3 = r#"{"alpha":{"use_count":33,"view_count":33}}"#;
+        assert_eq!(payload_v1.len(), payload_v2.len());
+        assert_eq!(payload_v2.len(), payload_v3.len());
+
+        fs::write(&usage, payload_v1).unwrap();
+        let orig_mtime = fs::metadata(&usage).unwrap().modified().unwrap();
+        assert_eq!(
+            collect_hermes_usage_by_slug(&env.store)
+                .get("alpha")
+                .unwrap()
+                .use_count,
+            11
+        );
+
+        // 2. Atomic replacement via temp file + rename with NO intermediate missing-file read.
+        let tmp_usage = dir.join(".usage.json.tmp");
+        fs::write(&tmp_usage, payload_v2).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&tmp_usage)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        fs::rename(&tmp_usage, &usage).unwrap();
+        assert_eq!(
+            collect_hermes_usage_by_slug(&env.store)
+                .get("alpha")
+                .unwrap()
+                .use_count,
+            22
+        );
+
+        // 3. In-place equal-byte-length overwrite preserving the exact mtime and inode/file-index.
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = fs::File::options().write(true).open(&usage).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(payload_v3.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        assert_eq!(
+            collect_hermes_usage_by_slug(&env.store)
+                .get("alpha")
+                .unwrap()
+                .use_count,
+            33
+        );
     }
 
     #[test]

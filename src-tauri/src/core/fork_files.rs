@@ -89,7 +89,8 @@ pub fn path_for(concern: ForkConcern, skill_id: &str) -> Result<PathBuf> {
 
 /// Read one concern's state for a skill. A missing file is `Ok(None)`.
 pub fn read<T: DeserializeOwned>(concern: ForkConcern, skill_id: &str) -> Result<Option<T>> {
-    if concern == ForkConcern::CurationNote && !super::curation_notes::preflight_metadata_root()? {
+    validate_skill_id(skill_id)?;
+    if !super::curation_notes::preflight_metadata_root()? {
         return Ok(None);
     }
     let path = path_for(concern, skill_id)?;
@@ -111,9 +112,8 @@ pub fn write<T: Serialize>(concern: ForkConcern, skill_id: &str, value: &T) -> R
 
 /// [`write`] for callers that already hold the repo lock.
 pub fn write_unlocked<T: Serialize>(concern: ForkConcern, skill_id: &str, value: &T) -> Result<()> {
-    if concern == ForkConcern::CurationNote {
-        super::curation_notes::preflight_metadata_root()?;
-    }
+    validate_skill_id(skill_id)?;
+    super::curation_notes::preflight_metadata_root()?;
     atomic_write_json(&path_for(concern, skill_id)?, value)
 }
 
@@ -125,7 +125,8 @@ pub fn remove(concern: ForkConcern, skill_id: &str) -> Result<()> {
 
 /// [`remove`] for callers that already hold the repo lock.
 pub fn remove_unlocked(concern: ForkConcern, skill_id: &str) -> Result<()> {
-    if concern == ForkConcern::CurationNote && !super::curation_notes::preflight_metadata_root()? {
+    validate_skill_id(skill_id)?;
+    if !super::curation_notes::preflight_metadata_root()? {
         return Ok(());
     }
     remove_if_present(&path_for(concern, skill_id)?)
@@ -138,9 +139,18 @@ pub fn remove_all_for(skill_id: &str) -> Result<()> {
 }
 
 /// [`remove_all_for`] for callers that already hold the repo lock.
+///
+/// Preflights BOTH `skills_dir` and `.skills-manager` before the first
+/// filesystem mutation so a linked root cannot cause any concern file
+/// (`fork-pin`, `fork-baseline`, `fork-notes`, `fork-curation-note`, etc.)
+/// to be unlinked outside the repository (`CODEX-W10-W1-19`).
 pub fn remove_all_for_unlocked(skill_id: &str) -> Result<()> {
+    validate_skill_id(skill_id)?;
+    if !super::curation_notes::preflight_metadata_root()? {
+        return Ok(());
+    }
     for concern in ForkConcern::ALL {
-        remove_unlocked(concern, skill_id)?;
+        remove_if_present(&path_for(concern, skill_id)?)?;
     }
     Ok(())
 }
@@ -154,10 +164,10 @@ pub fn sweep_orphans(store: &SkillStore) -> Result<()> {
 
 /// [`sweep_orphans`] for callers that already hold the repo lock.
 pub fn sweep_orphans_unlocked(store: &SkillStore) -> Result<()> {
-    let dir = sync_metadata::metadata_dir();
-    if !super::curation_notes::preflight_real_dir(&dir)? {
+    if !super::curation_notes::preflight_metadata_root()? {
         return Ok(());
     }
+    let dir = sync_metadata::metadata_dir();
     let live: HashSet<String> = store.get_all_skills()?.into_iter().map(|s| s.id).collect();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -480,5 +490,82 @@ mod tests {
         sync_metadata::write_all_from_db(&repo.store).unwrap();
         assert!(path_for(ForkConcern::Watch, "alive").unwrap().exists());
         assert!(!path_for(ForkConcern::Watch, "dead").unwrap().exists());
+    }
+
+    fn seed_outside_fork_files(outside_meta: &Path) -> Vec<PathBuf> {
+        fs::create_dir_all(outside_meta).unwrap();
+        let files = [
+            outside_meta.join("fork-pin.doomed.json"),
+            outside_meta.join("fork-notes.doomed.json"),
+            outside_meta.join("fork-curation-note.doomed.json"),
+        ];
+        for file in &files {
+            fs::write(file, r#"{"value":"sentinel","n":1}"#).unwrap();
+        }
+        files.to_vec()
+    }
+
+    #[test]
+    fn cleanup_refuses_linked_skills_root_with_real_metadata_dir_and_unlinks_zero_files() {
+        let repo = test_repo();
+        let outside_skills = repo._tmp.path().join("outside-skills");
+        let outside_meta = outside_skills.join(".skills-manager");
+        let sentinels = seed_outside_fork_files(&outside_meta);
+
+        // Replace `skills_dir` with a junction/symlink pointing outside, while
+        // `.skills-manager` inside it is an ordinary real directory (`CODEX-W10-W1-19`).
+        let skills_dir = central_repo::skills_dir();
+        fs::remove_dir_all(&skills_dir).unwrap();
+        #[cfg(windows)]
+        junction::create(&outside_skills, &skills_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_skills, &skills_dir).unwrap();
+
+        assert!(remove_all_for("doomed").is_err());
+        assert!(remove(ForkConcern::Pin, "doomed").is_err());
+        assert!(remove(ForkConcern::CurationNote, "doomed").is_err());
+        assert!(sweep_orphans(&repo.store).is_err());
+        assert!(read::<Sample>(ForkConcern::Pin, "doomed").is_err());
+        assert!(write(ForkConcern::Pin, "doomed", &sample("x")).is_err());
+
+        for sentinel in &sentinels {
+            assert!(
+                sentinel.exists(),
+                "linked skills root must never unlink outside sentinel {}",
+                sentinel.display()
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_refuses_real_skills_root_with_linked_metadata_dir_and_unlinks_zero_files() {
+        let repo = test_repo();
+        let outside_meta = repo._tmp.path().join("outside-meta");
+        let sentinels = seed_outside_fork_files(&outside_meta);
+
+        // Real `skills_dir`, linked `.skills-manager` (`CODEX-W10-W1-19`).
+        let meta_dir = sync_metadata::metadata_dir();
+        if meta_dir.exists() {
+            fs::remove_dir_all(&meta_dir).unwrap();
+        }
+        #[cfg(windows)]
+        junction::create(&outside_meta, &meta_dir).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_meta, &meta_dir).unwrap();
+
+        assert!(remove_all_for("doomed").is_err());
+        assert!(remove(ForkConcern::Pin, "doomed").is_err());
+        assert!(remove(ForkConcern::CurationNote, "doomed").is_err());
+        assert!(sweep_orphans(&repo.store).is_err());
+        assert!(read::<Sample>(ForkConcern::Pin, "doomed").is_err());
+        assert!(write(ForkConcern::Pin, "doomed", &sample("x")).is_err());
+
+        for sentinel in &sentinels {
+            assert!(
+                sentinel.exists(),
+                "linked metadata dir must never unlink outside sentinel {}",
+                sentinel.display()
+            );
+        }
     }
 }

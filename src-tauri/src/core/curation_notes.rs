@@ -150,18 +150,20 @@ pub(crate) fn preflight_metadata_root() -> Result<bool> {
     preflight_real_dir(&meta_dir)
 }
 
-/// Open a regular file without following symlinks or Windows reparse points.
-fn open_regular_file_no_follow(path: &Path) -> Result<Option<(File, fs::Metadata)>> {
+/// Open a regular file without following leaf symlinks or Windows reparse points,
+/// using platform `libc::O_NOFOLLOW` on Unix and `FILE_FLAG_OPEN_REPARSE_POINT`
+/// on Windows. Returns `Ok(None)` when absent.
+pub(crate) fn open_regular_file_no_follow_io(path: &Path) -> std::io::Result<Option<(File, fs::Metadata)>> {
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("Failed to inspect {}", path.display())),
+        Err(err) => return Err(err),
     };
     if is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
-        bail!(
-            "Refusing to access non-regular or linked curation note file {}",
-            path.display()
-        );
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is a symlink, reparse point, or non-regular file",
+        ));
     }
 
     let mut opts = OpenOptions::new();
@@ -175,34 +177,28 @@ fn open_regular_file_no_follow(path: &Path) -> Result<Option<(File, fs::Metadata
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NOFOLLOW: i32 = 0x10000;
-        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-        const O_NOFOLLOW: i32 = 0x20000;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
-        const O_NOFOLLOW: i32 = 0;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
-        }
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
 
     let file = match opts.open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("Failed to open {}", path.display())),
+        Err(err) => return Err(err),
     };
-    let handle_meta = file
-        .metadata()
-        .with_context(|| format!("Failed to inspect open handle {}", path.display()))?;
+    let handle_meta = file.metadata()?;
     if is_symlink_or_reparse(&handle_meta) || !handle_meta.is_file() {
-        bail!(
-            "Refusing to read non-regular or linked curation note file {}",
-            path.display()
-        );
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "open handle is a symlink, reparse point, or non-regular file",
+        ));
     }
     Ok(Some((file, handle_meta)))
+}
+
+/// Open a regular file without following symlinks or Windows reparse points.
+fn open_regular_file_no_follow(path: &Path) -> Result<Option<(File, fs::Metadata)>> {
+    open_regular_file_no_follow_io(path)
+        .with_context(|| format!("Refusing to read curation note file {}", path.display()))
 }
 
 fn validate_safe_id_token(label: &str, value: &str) -> Result<String> {
@@ -594,6 +590,25 @@ pub fn list_curation_notes(scope_filter: Option<CurationNoteScope>) -> Result<Ve
 /// Fast `target_key -> note` lookup map for one scope.
 pub fn curation_notes_map(scope: CurationNoteScope) -> Result<HashMap<String, String>> {
     let notes = list_curation_notes(Some(scope))?;
+    Ok(notes
+        .into_iter()
+        .map(|rec| (rec.target_key, rec.note))
+        .collect())
+}
+
+/// Strict `target_key -> note` lookup map for one scope that fails closed if
+/// any note file in that scope is unreadable, oversized, malformed, linked, or
+/// fails address-vs-payload ownership verification (`CODEX-W10-W1-13`).
+pub fn curation_notes_map_strict(scope: CurationNoteScope) -> Result<HashMap<String, String>> {
+    let (notes, diagnostics) = list_curation_notes_with_diagnostics(Some(scope))?;
+    if !diagnostics.is_empty() {
+        bail!(
+            "Failed to read {} {:?} curation note file(s): {}",
+            diagnostics.len(),
+            scope,
+            diagnostics.join("; ")
+        );
+    }
     Ok(notes
         .into_iter()
         .map(|rec| (rec.target_key, rec.note))

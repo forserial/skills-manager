@@ -881,17 +881,191 @@ std::thread_local! {
     /// swap or file growth (`CODEX-W10-W1-1`).
     static TEST_BEFORE_SKILL_FILE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         const { std::cell::RefCell::new(None) };
+    /// Optional test hook invoked AFTER pre-open ancestor checks and immediately
+    /// BEFORE opening the leaf file, exercising the pathname TOCTOU window (`CODEX-W10-W1-1`).
+    static TEST_BEFORE_SKILL_LEAF_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_AFTER_SKILL_FILE_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
+fn validate_relative_path_components(
+    relative_path: &str,
+    reject_backslash: bool,
+) -> Option<Vec<&str>> {
+    if relative_path.is_empty() || relative_path.contains('\0') {
+        return None;
+    }
+    let components: Vec<&str> = relative_path.split('/').collect();
+    if components.is_empty()
+        || components.iter().any(|seg| {
+            seg.is_empty()
+                || *seg == "."
+                || *seg == ".."
+                || (reject_backslash && seg.contains('\\'))
+        })
+    {
+        return None;
+    }
+    Some(components)
+}
+
+#[cfg(windows)]
+fn windows_final_path_by_handle(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
+    };
+
+    let handle = file.as_raw_handle() as _;
+    let flags = VOLUME_NAME_DOS | FILE_NAME_NORMALIZED;
+    let mut cap: usize = 260;
+    loop {
+        let mut buf = vec![0u16; cap];
+        // SAFETY: `handle` is borrowed from a live `std::fs::File` and `buf`
+        // has `cap` writable `u16` elements for the duration of the call.
+        let written = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), cap as u32, flags) };
+        if written == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let written_usize = written as usize;
+        if written_usize < cap {
+            buf.truncate(written_usize);
+            return Ok(String::from_utf16_lossy(&buf));
+        }
+        cap = written_usize + 1;
+    }
+}
+
+#[cfg(windows)]
+fn windows_final_path_matches_relative(
+    root_final: &str,
+    leaf_final: &str,
+    components: &[&str],
+) -> bool {
+    let norm = |s: &str| {
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(s);
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    let root_norm = norm(root_final);
+    let leaf_norm = norm(leaf_final);
+    let expected_tail = components.join("\\").to_ascii_lowercase();
+    let expected_full = format!("{root_norm}\\{expected_tail}");
+    leaf_norm == expected_full
+}
+
+#[cfg(unix)]
+fn open_contained_regular_file_no_follow(
+    root: &Path,
+    relative_path: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), AppError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let components = validate_relative_path_components(relative_path, false).ok_or_else(|| {
+        AppError::not_found(format!("File not found in skill: {relative_path}"))
+    })?;
+
+    let root_cstr = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| AppError::invalid_input("Skill root contains NUL byte"))?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `root_cstr` is a valid NUL-terminated path string.
+    let raw_root_fd = unsafe { libc::open(root_cstr.as_ptr(), dir_flags) };
+    if raw_root_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+            AppError::invalid_input(format!(
+                "Skill root is not a regular directory: {}",
+                root.display()
+            ))
+        } else {
+            AppError::io(format!("Failed to open skill root: {err}"))
+        });
+    }
+    // SAFETY: `raw_root_fd` was just returned as a fresh owned fd by `libc::open`.
+    let mut current_dir = unsafe { OwnedFd::from_raw_fd(raw_root_fd) };
+
+    for dir_seg in &components[..components.len() - 1] {
+        let seg_cstr = CString::new(dir_seg.as_bytes()).map_err(|_| {
+            AppError::not_found(format!("File not found in skill: {relative_path}"))
+        })?;
+        // SAFETY: `current_dir` is a live directory fd and `seg_cstr` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(current_dir.as_raw_fd(), seg_cstr.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(if err.raw_os_error() == Some(libc::ELOOP) || err.raw_os_error() == Some(libc::ENOTDIR) {
+                AppError::invalid_input(format!(
+                    "Refusing to traverse symlink or non-directory ancestor in skill: {relative_path}"
+                ))
+            } else {
+                AppError::io(format!("Failed to traverse {relative_path}: {err}"))
+            });
+        }
+        // SAFETY: `next_raw` is a fresh owned fd returned by `libc::openat`.
+        current_dir = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    #[cfg(test)]
+    TEST_BEFORE_SKILL_LEAF_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(root);
+        }
+    });
+
+    let leaf_cstr = CString::new(components[components.len() - 1].as_bytes()).map_err(|_| {
+        AppError::not_found(format!("File not found in skill: {relative_path}"))
+    })?;
+    let leaf_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `current_dir` is the anchored parent directory fd and `leaf_cstr` is NUL-terminated.
+    let leaf_raw = unsafe { libc::openat(current_dir.as_raw_fd(), leaf_cstr.as_ptr(), leaf_flags) };
+    if leaf_raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::ELOOP) {
+            AppError::invalid_input(format!(
+                "Refusing to read symlink in skill: {relative_path}"
+            ))
+        } else {
+            AppError::io(format!("Failed to open {relative_path}: {err}"))
+        });
+    }
+    // SAFETY: `leaf_raw` is a fresh owned fd returned by `libc::openat`.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(leaf_raw) });
+    let handle_meta = file
+        .metadata()
+        .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
+    if crate::core::curation_notes::is_symlink_or_reparse(&handle_meta) || !handle_meta.is_file() {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to read non-regular file in skill: {relative_path}"
+        )));
+    }
+    Ok((file, handle_meta))
+}
+
+#[cfg(windows)]
 fn open_contained_regular_file_no_follow(
     root: &Path,
     relative_path: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata), AppError> {
     use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
 
-    let root_meta = std::fs::symlink_metadata(root)
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let components = validate_relative_path_components(relative_path, true).ok_or_else(|| {
+        AppError::not_found(format!("File not found in skill: {relative_path}"))
+    })?;
+
+    // Open `root` as a non-reparse directory handle to anchor canonical
+    // containment verification via `GetFinalPathNameByHandleW` (`CODEX-W10-W1-1`).
+    let root_handle = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(root)
+        .map_err(|e| AppError::io(format!("Failed to open skill root: {e}")))?;
+    let root_meta = root_handle
+        .metadata()
         .map_err(|e| AppError::io(format!("Failed to inspect skill root: {e}")))?;
     if crate::core::curation_notes::is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
         return Err(AppError::invalid_input(format!(
@@ -899,19 +1073,14 @@ fn open_contained_regular_file_no_follow(
             root.display()
         )));
     }
-
-    let components: Vec<&str> = relative_path.split('/').collect();
-    if components.is_empty()
-        || components
-            .iter()
-            .any(|seg| seg.is_empty() || *seg == "." || *seg == ".." || seg.contains(['\\', '\0']))
-    {
-        return Err(AppError::not_found(format!(
-            "File not found in skill: {relative_path}"
-        )));
-    }
+    let root_final = windows_final_path_by_handle(&root_handle)
+        .map_err(|e| AppError::io(format!("Failed to resolve skill root handle path: {e}")))?;
+    let root_pid = skill_identity::physical_entry_id_from_file(&root_handle)
+        .ok_or_else(|| AppError::io("Failed to obtain skill root physical identity"))?;
 
     let mut cursor = root.to_path_buf();
+    let mut ancestor_checks: Vec<(PathBuf, skill_identity::PhysicalEntryId)> =
+        Vec::with_capacity(components.len().saturating_sub(1));
     for dir_seg in &components[..components.len() - 1] {
         cursor.push(dir_seg);
         let meta = std::fs::symlink_metadata(&cursor)
@@ -921,42 +1090,26 @@ fn open_contained_regular_file_no_follow(
                 "Refusing to traverse symlink or non-directory ancestor in skill: {relative_path}"
             )));
         }
+        let pid = skill_identity::physical_entry_id_no_follow(&cursor).ok_or_else(|| {
+            AppError::invalid_input(format!(
+                "Failed to verify ancestor identity in skill: {relative_path}"
+            ))
+        })?;
+        ancestor_checks.push((cursor.clone(), pid));
     }
 
     cursor.push(components[components.len() - 1]);
-    let pre_meta = std::fs::symlink_metadata(&cursor)
-        .map_err(|e| AppError::io(format!("Failed to inspect {relative_path}: {e}")))?;
-    if crate::core::curation_notes::is_symlink_or_reparse(&pre_meta) || !pre_meta.is_file() {
-        return Err(AppError::invalid_input(format!(
-            "Refusing to read non-regular file in skill: {relative_path}"
-        )));
-    }
 
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NOFOLLOW: i32 = 0x10000;
-        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
-        const O_NOFOLLOW: i32 = 0x20000;
-        #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "linux")))]
-        const O_NOFOLLOW: i32 = 0;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
+    #[cfg(test)]
+    TEST_BEFORE_SKILL_LEAF_OPEN.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook(root);
         }
-    }
+    });
 
-    let file = opts
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&cursor)
         .map_err(|e| AppError::io(format!("Failed to open {relative_path}: {e}")))?;
     let handle_meta = file
@@ -967,6 +1120,50 @@ fn open_contained_regular_file_no_follow(
             "Refusing to read non-regular file in skill: {relative_path}"
         )));
     }
+
+    // Post-open containment check: confirm the opened kernel file handle lives
+    // strictly inside `root_handle`'s canonical path at the exact relative tail,
+    // and re-verify every ancestor + leaf physical identity (`CODEX-W10-W1-1`).
+    let leaf_final = windows_final_path_by_handle(&file)
+        .map_err(|e| AppError::io(format!("Failed to resolve handle path for {relative_path}: {e}")))?;
+    if !windows_final_path_matches_relative(&root_final, &leaf_final, &components) {
+        return Err(AppError::invalid_input(format!(
+            "Refusing to read {relative_path}: opened file handle escaped skill root"
+        )));
+    }
+
+    let post_root_meta = std::fs::symlink_metadata(root)
+        .map_err(|e| AppError::io(format!("Failed to re-verify skill root: {e}")))?;
+    if crate::core::curation_notes::is_symlink_or_reparse(&post_root_meta)
+        || !post_root_meta.is_dir()
+        || skill_identity::physical_entry_id_no_follow(root) != Some(root_pid)
+    {
+        return Err(AppError::invalid_input(format!(
+            "Skill root changed concurrently while opening {relative_path}"
+        )));
+    }
+
+    for (ancestor_path, expected_pid) in &ancestor_checks {
+        let post_meta = std::fs::symlink_metadata(ancestor_path)
+            .map_err(|e| AppError::io(format!("Failed to re-verify {relative_path}: {e}")))?;
+        if crate::core::curation_notes::is_symlink_or_reparse(&post_meta)
+            || !post_meta.is_dir()
+            || skill_identity::physical_entry_id_no_follow(ancestor_path) != Some(*expected_pid)
+        {
+            return Err(AppError::invalid_input(format!(
+                "Ancestor directory changed concurrently while opening {relative_path}"
+            )));
+        }
+    }
+
+    let leaf_handle_pid = skill_identity::physical_entry_id_from_file(&file)
+        .ok_or_else(|| AppError::io(format!("Failed to inspect handle identity for {relative_path}")))?;
+    if skill_identity::physical_entry_id_no_follow(&cursor) != Some(leaf_handle_pid) {
+        return Err(AppError::invalid_input(format!(
+            "File changed concurrently while opening {relative_path}"
+        )));
+    }
+
     Ok((file, handle_meta))
 }
 
@@ -8471,6 +8668,41 @@ mod tests {
         let err = read_skill_file_in(&skill, "references/notes.md").unwrap_err();
         assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
 
+        // 1b. Mid-flight ancestor swap AFTER pre-open ancestor checks and right
+        //     BEFORE leaf open must be caught by post-open handle containment (`CODEX-W10-W1-1`).
+        let (tmp_mid, skill_mid) = skill_files_fixture();
+        let outside_mid = tmp_mid.path().join("outside-mid-refs");
+        std::fs::create_dir_all(&outside_mid).unwrap();
+        std::fs::write(outside_mid.join("notes.md"), "escaped after precheck").unwrap();
+
+        let outside_mid_for_hook = outside_mid.clone();
+        TEST_BEFORE_SKILL_LEAF_OPEN.with(move |slot| {
+            *slot.borrow_mut() = Some(Box::new(move |root: &Path| {
+                let refs = root.join("references");
+                std::fs::remove_dir_all(&refs).unwrap();
+                #[cfg(windows)]
+                junction::create(&outside_mid_for_hook, &refs).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&outside_mid_for_hook, &refs).unwrap();
+            }));
+        });
+
+        let mid_result = read_skill_file_in(&skill_mid, "references/notes.md");
+        #[cfg(windows)]
+        {
+            let err = mid_result.unwrap_err();
+            assert_eq!(err.kind, crate::core::error::ErrorKind::InvalidInput);
+        }
+        #[cfg(unix)]
+        {
+            // On Unix, `openat` uses the already-held original `references/` directory fd
+            // so even if the pathname is replaced, the returned bytes are guaranteed to
+            // come from the original contained file and NEVER `outside_mid`!
+            if let Ok(dto) = mid_result {
+                assert_ne!(dto.text.as_deref(), Some("escaped after precheck"));
+            }
+        }
+
         // 2. A file growing past MAX_DIFF_FILE_BYTES after open is bounded by
         //    Read::take(MAX_DIFF_FILE_BYTES + 1) and reports consistent too_large DTO.
         let (_tmp2, skill2) = skill_files_fixture();
@@ -8488,5 +8720,25 @@ mod tests {
             "byte_len must reflect > 256 KiB, got {}",
             grown.byte_len
         );
+    }
+
+    #[test]
+    fn relative_path_component_validator_handles_unix_literal_backslashes() {
+        // Non-Windows preserves literal backslashes inside a filename segment.
+        assert_eq!(
+            validate_relative_path_components("notes\\a.md", false),
+            Some(vec!["notes\\a.md"])
+        );
+        assert_eq!(
+            validate_relative_path_components("references/a\\b.md", false),
+            Some(vec!["references", "a\\b.md"])
+        );
+        // Windows rejects backslashes inside a normalized relative segment.
+        assert_eq!(validate_relative_path_components("notes\\a.md", true), None);
+        // Both platforms reject traversal, empty segments, and NUL bytes.
+        for bad in ["", "/", "../a", "a/../b", "a/./b", "a//b", "a\0b"] {
+            assert_eq!(validate_relative_path_components(bad, false), None, "{bad:?}");
+            assert_eq!(validate_relative_path_components(bad, true), None, "{bad:?}");
+        }
     }
 }

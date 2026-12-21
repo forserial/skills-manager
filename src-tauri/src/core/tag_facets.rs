@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use super::curation_notes;
 use super::packs;
 use super::skill_store::{SkillRecord, SkillStore};
-use super::sync_metadata::{self, SkillEdit, SkillMetaFile};
+use super::sync_metadata::{self, SkillMetaFile, TagChange};
 
 /// Known persisted tag facet categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -121,6 +121,7 @@ std::thread_local! {
     static TEST_FAIL_MIGRATION_WRITE_AT_STEP: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static TEST_MIGRATION_WRITE_COUNTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_METADATA_SCAN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -459,15 +460,138 @@ fn validate_action_targets(actions: &[TagFacetMigrationAction]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+enum SkillTagDelta {
+    Rename { from: String, to: String },
+    Remove { tag: String },
+}
+
+#[derive(Debug, Clone)]
+enum OwnedTagChange {
+    Renamed { from: String, to: String },
+    Deleted(String),
+}
+
+impl OwnedTagChange {
+    fn as_tag_change(&self) -> TagChange<'_> {
+        match self {
+            Self::Renamed { from, to } => TagChange::Renamed { from, to },
+            Self::Deleted(tag) => TagChange::Deleted(tag),
+        }
+    }
+}
+
+struct IndexedSkillMetaFile {
+    path: PathBuf,
+    raw_bytes: Vec<u8>,
+    meta: SkillMetaFile,
+}
+
+#[derive(Default)]
+struct SkillMetadataIndex {
+    files_by_skill_id: HashMap<String, Vec<IndexedSkillMetaFile>>,
+    disk_carriers_by_tag: HashMap<String, BTreeSet<String>>,
+    unreadable_files: Vec<(PathBuf, String)>,
+}
+
+fn scan_skill_metadata_dir_once(skills_meta_dir: &Path) -> Result<SkillMetadataIndex> {
+    #[cfg(test)]
+    TEST_METADATA_SCAN_COUNT.with(|c| c.set(c.get() + 1));
+
+    let mut index = SkillMetadataIndex::default();
+    let entries = match fs::read_dir(skills_meta_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(index),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed to scan skill metadata directory {}",
+                    skills_meta_dir.display()
+                )
+            });
+        }
+    };
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    for path in paths {
+        let meta_fs = fs::symlink_metadata(&path)
+            .with_context(|| format!("Failed to inspect {}", path.display()))?;
+        if curation_notes::is_symlink_or_reparse(&meta_fs) || !meta_fs.is_file() {
+            bail!(
+                "Refusing tag migration: '{}' is a symlink, junction, or non-regular file",
+                path.display()
+            );
+        }
+        let raw_bytes = fs::read(&path)
+            .with_context(|| format!("Failed to read skill metadata {}", path.display()))?;
+        match serde_json::from_slice::<SkillMetaFile>(&raw_bytes) {
+            Ok(meta) => {
+                for tag in &meta.tags {
+                    index
+                        .disk_carriers_by_tag
+                        .entry(tag.clone())
+                        .or_default()
+                        .insert(meta.skill_id.clone());
+                }
+                index
+                    .files_by_skill_id
+                    .entry(meta.skill_id.clone())
+                    .or_default()
+                    .push(IndexedSkillMetaFile {
+                        path,
+                        raw_bytes,
+                        meta,
+                    });
+            }
+            Err(err) => {
+                index.unreadable_files.push((path, err.to_string()));
+            }
+        }
+    }
+
+    Ok(index)
+}
+
+fn apply_tag_deltas(existing_tags: &[String], deltas: &[SkillTagDelta]) -> Vec<String> {
+    let mut updated = existing_tags.to_vec();
+    for delta in deltas {
+        match delta {
+            SkillTagDelta::Rename { from, to } => {
+                if updated.iter().any(|t| t == from) {
+                    updated.retain(|t| t != from);
+                    if !updated.iter().any(|t| t == to) {
+                        updated.push(to.clone());
+                    }
+                }
+            }
+            SkillTagDelta::Remove { tag } => {
+                updated.retain(|t| t != tag);
+            }
+        }
+    }
+    updated.sort();
+    updated.dedup();
+    updated
+}
+
 /// Apply (or dry-run) a tag facet migration plan.
 ///
 /// When `dry_run == true`, validates all target tags and returns the projected
 /// report with zero SQLite or `.skills-manager/` writes.
-/// When `dry_run == false`, acquires `RepoLock`, revalidates destructive drops
-/// against `expected_skill_ids`, updates SQLite in one transaction, writes only
-/// the affected `.skills-manager/skills/<id>.json` records, and rolls back both
-/// SQLite and disk metadata atomically if any write fails (`CODEX-W10-W1-3`,
-/// `CODEX-W10-W1-4`, `AGY-W10-W1-7`).
+/// When `dry_run == false`, acquires `RepoLock`, indexes `.skills-manager/skills/*.json`
+/// in a single upfront pass, requires positive carrier authorization for every
+/// destructive drop across SQLite and disk metadata, applies surgical per-skill
+/// tag deltas (preserving unindexed incoming tags on existing files), and rolls
+/// back SQLite + all touched files (including non-canonical `<id>-1.json` copies)
+/// atomically if any write fails (`CODEX-W10-W1-3`, `CODEX-W10-W1-4`, `AGY-W10-W1-7`).
 pub fn apply_tag_facet_migration(
     store: &SkillStore,
     actions: Option<Vec<TagFacetMigrationAction>>,
@@ -532,6 +656,8 @@ pub fn apply_tag_facet_migration(
         curation_notes::preflight_real_dir(&skills_meta_dir)?;
 
         let live_skills = store.get_all_skills_strict()?;
+        let skills_by_id: HashMap<String, &SkillRecord> =
+            live_skills.iter().map(|s| (s.id.clone(), s)).collect();
         let pack_slugs_by_skill: HashMap<String, Vec<String>> = live_skills
             .iter()
             .map(|skill| {
@@ -539,6 +665,10 @@ pub fn apply_tag_facet_migration(
                 (skill.id.clone(), packs::pack_slug_candidates(&identity))
             })
             .collect();
+
+        // Single upfront scan of `.skills-manager/skills/*.json` used for drop
+        // authorization, multi-file snapshots, and direct O(affected) writes (`A7`, `C4`).
+        let meta_index = scan_skill_metadata_dir_once(&skills_meta_dir)?;
 
         let original_tags_map = store.get_tags_map()?;
         let mut working_tags: BTreeMap<String, Vec<String>> = original_tags_map
@@ -551,6 +681,8 @@ pub fn apply_tag_facet_migration(
         let mut skipped_tags = 0usize;
         let mut applied_actions = 0usize;
         let mut affected_skill_ids: BTreeSet<String> = BTreeSet::new();
+        let mut deltas_by_skill: BTreeMap<String, Vec<SkillTagDelta>> = BTreeMap::new();
+        let mut global_changes: Vec<OwnedTagChange> = Vec::new();
 
         for item in &actions {
             let from = item.from_tag.trim();
@@ -578,6 +710,13 @@ pub fn apply_tag_facet_migration(
                             tags.sort();
                             tags.dedup();
                             affected_skill_ids.insert(skill_id.clone());
+                            deltas_by_skill
+                                .entry(skill_id.clone())
+                                .or_default()
+                                .push(SkillTagDelta::Rename {
+                                    from: from.to_string(),
+                                    to: to.to_string(),
+                                });
                             action_affected += 1;
                         }
                     }
@@ -586,43 +725,66 @@ pub fn apply_tag_facet_migration(
                     } else {
                         renamed_tags += 1;
                         applied_actions += 1;
+                        global_changes.push(OwnedTagChange::Renamed {
+                            from: from.to_string(),
+                            to: to.to_string(),
+                        });
                     }
                 }
                 TagFacetMigrationActionKind::DropRedundantSource
                 | TagFacetMigrationActionKind::DropLegacyProfile => {
+                    if let Some((bad_path, reason)) = meta_index.unreadable_files.first() {
+                        bail!(
+                            "Refusing destructive tag drop of {:?}: unreadable portable skill \
+                             metadata {} ({reason})",
+                            from,
+                            bad_path.display()
+                        );
+                    }
+
                     let expected = authorized_skill_set(item);
-                    let current_carriers: Vec<String> = working_tags
+                    let mut all_carriers: BTreeSet<String> = working_tags
                         .iter()
                         .filter(|(_, tags)| tags.iter().any(|t| t == from))
                         .map(|(id, _)| id.clone())
                         .collect();
+                    if let Some(disk_ids) = meta_index.disk_carriers_by_tag.get(from) {
+                        all_carriers.extend(disk_ids.iter().cloned());
+                    }
 
-                    if current_carriers.is_empty() {
+                    if all_carriers.is_empty() {
                         skipped_tags += 1;
                         continue;
                     }
 
-                    // Revalidate under RepoLock: fail closed if an unexpected skill
-                    // gained `from` since the plan was previewed (`CODEX-W10-W1-3`).
-                    if !expected.is_empty() {
-                        if let Some(unexpected) = current_carriers
-                            .iter()
-                            .find(|id| !expected.contains(id.as_str()))
-                        {
-                            bail!(
-                                "Stale tag migration plan: destructive drop of {:?} encountered \
-                                 unauthorized carrier skill {:?} not in approved plan; re-preview first",
-                                from,
-                                unexpected
-                            );
-                        }
+                    // Positive drop authorization (`CODEX-W10-W1-3`): empty
+                    // `expected_skill_ids` NEVER disables authorization when any
+                    // SQLite or portable disk carrier holds `from`.
+                    if expected.is_empty() {
+                        bail!(
+                            "Refusing destructive drop of {:?}: migration action lists no \
+                             authorized carrier skills; re-preview first",
+                            from
+                        );
+                    }
+                    if let Some(unexpected) = all_carriers
+                        .iter()
+                        .find(|id| !expected.contains(id.as_str()))
+                    {
+                        bail!(
+                            "Stale tag migration plan: destructive drop of {:?} encountered \
+                             unauthorized carrier skill {:?} not in approved plan; re-preview first",
+                            from,
+                            unexpected
+                        );
                     }
 
-                    // Revalidate pack-slug redundancy under RepoLock before dropping.
+                    // Revalidate pack-slug redundancy under RepoLock across all
+                    // SQLite + disk carriers before dropping.
                     if item.action == TagFacetMigrationActionKind::DropRedundantSource {
                         let lower = from.to_ascii_lowercase();
-                        if !is_redundant_source_tag(&lower, &current_carriers, &pack_slugs_by_skill)
-                        {
+                        let carrier_vec: Vec<String> = all_carriers.iter().cloned().collect();
+                        if !is_redundant_source_tag(&lower, &carrier_vec, &pack_slugs_by_skill) {
                             bail!(
                                 "Refusing to drop tag {:?}: it no longer matches the source pack \
                                  of every carrying skill",
@@ -631,14 +793,21 @@ pub fn apply_tag_facet_migration(
                         }
                     }
 
-                    for skill_id in &current_carriers {
+                    for skill_id in &all_carriers {
                         if let Some(tags) = working_tags.get_mut(skill_id) {
                             tags.retain(|t| t != from);
-                            affected_skill_ids.insert(skill_id.clone());
                         }
+                        affected_skill_ids.insert(skill_id.clone());
+                        deltas_by_skill
+                            .entry(skill_id.clone())
+                            .or_default()
+                            .push(SkillTagDelta::Remove {
+                                tag: from.to_string(),
+                            });
                     }
                     deleted_tags += 1;
                     applied_actions += 1;
+                    global_changes.push(OwnedTagChange::Deleted(from.to_string()));
                 }
             }
         }
@@ -657,25 +826,67 @@ pub fn apply_tag_facet_migration(
 
         let affected_list: Vec<String> = affected_skill_ids.iter().cloned().collect();
 
-        // Snapshot prior SQLite rows, DeferredEdits, and affected skill metadata
-        // files BEFORE mutating anything (`CODEX-W10-W1-4`).
+        // Fail closed before mutating SQLite if any unreadable metadata file
+        // occupies an affected skill's canonical filename.
+        for (bad_path, reason) in &meta_index.unreadable_files {
+            if let Some(stem) = bad_path.file_stem().and_then(|s| s.to_str()) {
+                if affected_skill_ids.contains(stem) {
+                    bail!(
+                        "Refusing tag migration: unreadable skill metadata {} ({reason})",
+                        bad_path.display()
+                    );
+                }
+            }
+        }
+
+        // Build complete write plan & multi-file rollback journal from the
+        // single upfront metadata index BEFORE mutating SQLite (`C3`, `C4`, `A7`).
+        let is_deferred = sync_metadata::is_tag_publish_deferred();
         let deferred_path = sync_metadata::deferred_edits_path();
         let prior_deferred = snapshot_regular_file(&deferred_path)?;
-        let mut prior_skill_meta: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+
+        let mut rollback_snapshots: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut planned_writes: Vec<(String, PathBuf, SkillMetaFile)> = Vec::new();
+        let mut needs_schema_file = false;
+
         for skill_id in &affected_list {
-            let meta_path = skills_meta_dir.join(format!("{skill_id}.json"));
-            let prior_bytes = snapshot_regular_file(&meta_path)?;
-            if let Some(bytes) = &prior_bytes {
-                // Validate existing JSON before mutating SQLite so corrupt
-                // metadata fails cleanly with zero state change.
-                serde_json::from_slice::<SkillMetaFile>(bytes).with_context(|| {
-                    format!(
-                        "Refusing tag migration: unreadable skill metadata {}",
-                        meta_path.display()
-                    )
-                })?;
+            let deltas = deltas_by_skill
+                .get(skill_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+
+            if let Some(existing_entries) = meta_index.files_by_skill_id.get(skill_id) {
+                // Apply surgical tag deltas to EVERY file holding this skill's
+                // metadata (canonical `<id>.json` + duplicates like `<id>-1.json`),
+                // preserving any extra unindexed incoming tags on disk (`C3`, `C4`).
+                for entry in existing_entries {
+                    let updated_tags = apply_tag_deltas(&entry.meta.tags, deltas);
+                    if updated_tags != entry.meta.tags {
+                        rollback_snapshots
+                            .push((entry.path.clone(), Some(entry.raw_bytes.clone())));
+                        planned_writes.push((
+                            skill_id.clone(),
+                            entry.path.clone(),
+                            SkillMetaFile {
+                                tags: updated_tags,
+                                ..entry.meta.clone()
+                            },
+                        ));
+                    }
+                }
+            } else if !is_deferred {
+                if let Some(skill) = skills_by_id.get(skill_id) {
+                    let tags = working_tags
+                        .get(skill_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let fresh_meta = sync_metadata::build_new_skill_meta(skill, tags)?;
+                    let canonical_path = skills_meta_dir.join(format!("{skill_id}.json"));
+                    rollback_snapshots.push((canonical_path.clone(), None));
+                    planned_writes.push((skill_id.clone(), canonical_path, fresh_meta));
+                    needs_schema_file = true;
+                }
             }
-            prior_skill_meta.push((meta_path, prior_bytes));
         }
 
         // 1. Atomic SQLite update across all affected skills.
@@ -697,12 +908,18 @@ pub fn apply_tag_facet_migration(
             Ok(())
         })?;
 
-        // 2. Targeted O(affected) metadata writes (leaving unindexed incoming
-        //    `.skills-manager/skills/<other>.json` records completely untouched!).
+        // 2. Direct O(affected) metadata writes with zero extra directory scans.
         let publish_res = (|| -> Result<()> {
-            for skill_id in &affected_list {
+            if is_deferred {
+                let tag_changes: Vec<TagChange<'_>> =
+                    global_changes.iter().map(OwnedTagChange::as_tag_change).collect();
+                sync_metadata::note_deferred_tag_changes_unlocked(&tag_changes)?;
+            } else if needs_schema_file {
+                sync_metadata::ensure_schema_file_unlocked()?;
+            }
+            for (skill_id, path, updated_meta) in &planned_writes {
                 check_test_migration_write_fault(skill_id)?;
-                sync_metadata::write_skill_edit_unlocked(store, skill_id, SkillEdit::Tags)?;
+                sync_metadata::atomic_write_json(path, updated_meta)?;
             }
             Ok(())
         })();
@@ -730,7 +947,7 @@ pub fn apply_tag_facet_migration(
                 rollback_errs.push(format!("sqlite rollback failed: {err:#}"));
             }
 
-            for (path, prior) in &prior_skill_meta {
+            for (path, prior) in &rollback_snapshots {
                 if let Err(err) = restore_snapshot_file(path, prior.as_deref()) {
                     rollback_errs.push(format!("restore {} failed: {err:#}", path.display()));
                 }
@@ -777,6 +994,7 @@ mod tests {
         fn drop(&mut self) {
             TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(None));
             TEST_MIGRATION_WRITE_COUNTER.with(|c| c.set(0));
+            TEST_METADATA_SCAN_COUNT.with(|c| c.set(0));
             central_repo::set_test_base_dir_override(None);
         }
     }
@@ -1007,15 +1225,129 @@ mod tests {
         // Nothing was mutated on failure.
         assert!(repo.store.get_tags_map().unwrap()["s-other"].contains(&"paperthin".to_string()));
 
-        // 2. Restore `s-other` and apply the plan: `s-pack` drops `paperthin`, while
-        //    unindexed `incoming-remote.json` keeps its `paperthin` tag untouched!
+        // 2. Restore `s-other`: unindexed `incoming-remote.json` still carries
+        //    `paperthin` on disk, so dropping `paperthin` MUST fail closed rather
+        //    than diverging or silently dropping an unindexed carrier (`CODEX-W10-W1-3`).
         repo.store
             .set_tags_for_skill("s-other", &["diagrams".to_string()])
             .unwrap();
+        let disk_carrier_err =
+            apply_tag_facet_migration(&repo.store, Some(plan.actions.clone()), false).unwrap_err();
+        assert!(
+            format!("{disk_carrier_err:#}").contains("incoming-remote"),
+            "{disk_carrier_err:#}"
+        );
+        let incoming_after_refusal: SkillMetaFile =
+            serde_json::from_slice(&fs::read(&incoming_path).unwrap()).unwrap();
+        assert_eq!(incoming_after_refusal.tags, vec!["paperthin".to_string()]);
+
+        // 3. When `incoming-remote.json` carries a non-dropped tag (`remote-only`),
+        //    migrating the indexed skills succeeds and leaves `incoming-remote.json` untouched.
+        incoming_meta.tags = vec!["remote-only".to_string()];
+        sync_metadata::atomic_write_json(&incoming_path, &incoming_meta).unwrap();
         apply_tag_facet_migration(&repo.store, Some(plan.actions), false).unwrap();
         let incoming_after: SkillMetaFile =
             serde_json::from_slice(&fs::read(&incoming_path).unwrap()).unwrap();
-        assert_eq!(incoming_after.tags, vec!["paperthin".to_string()]);
+        assert_eq!(incoming_after.tags, vec!["remote-only".to_string()]);
+    }
+
+    #[test]
+    fn requires_positive_drop_authorization_preserves_incoming_tags_and_rolls_back_duplicate_files() {
+        let repo = test_repo();
+        insert_git_skill(
+            &repo.store,
+            "s1",
+            "https://github.com/lilmgenius/paperthin.git",
+            &["paperthin", "alpha", "profile-dev"],
+        );
+        insert_git_skill(
+            &repo.store,
+            "s2",
+            "https://github.com/acme/two.git",
+            &["beta"],
+        );
+        insert_git_skill(&repo.store, "s3", "https://github.com/acme/three.git", &["gamma"]);
+        insert_git_skill(&repo.store, "s4", "https://github.com/acme/four.git", &["delta"]);
+        insert_git_skill(&repo.store, "s5", "https://github.com/acme/five.git", &["epsilon"]);
+        sync_metadata::write_all_from_db(&repo.store).unwrap();
+
+        // 1. Empty `expected_skill_ids` and `affected_skill_ids` on destructive drops
+        //    MUST fail closed without mutating SQLite or disk (`CODEX-W10-W1-3`).
+        for (tag, kind) in [
+            ("paperthin", TagFacetMigrationActionKind::DropRedundantSource),
+            ("profile-dev", TagFacetMigrationActionKind::DropLegacyProfile),
+        ] {
+            let empty_auth = vec![TagFacetMigrationAction {
+                from_tag: tag.to_string(),
+                to_tag: None,
+                action: kind,
+                reason: "empty auth".to_string(),
+                affected_skill_count: 0,
+                affected_skill_ids: Vec::new(),
+                expected_skill_ids: Vec::new(),
+            }];
+            let err = apply_tag_facet_migration(&repo.store, Some(empty_auth), false).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("no authorized carrier skills"),
+                "{tag}: {err:#}"
+            );
+        }
+        assert!(repo.store.get_tags_map().unwrap()["s1"].contains(&"paperthin".to_string()));
+        assert!(repo.store.get_tags_map().unwrap()["s1"].contains(&"profile-dev".to_string()));
+
+        // 2. Add an extra unindexed incoming tag to `s1.json` AND create a duplicate
+        //    non-canonical metadata file `s1-1.json` for `s1` (`CODEX-W10-W1-3`, `CODEX-W10-W1-4`).
+        let s1_path = sync_metadata::metadata_dir().join("skills/s1.json");
+        let s1_dup_path = sync_metadata::metadata_dir().join("skills/s1-1.json");
+        let mut s1_meta: SkillMetaFile =
+            serde_json::from_slice(&fs::read(&s1_path).unwrap()).unwrap();
+        s1_meta.tags.push("incoming:extra".to_string());
+        s1_meta.tags.sort();
+        sync_metadata::atomic_write_json(&s1_path, &s1_meta).unwrap();
+        sync_metadata::atomic_write_json(&s1_dup_path, &s1_meta).unwrap();
+
+        let before_s1_bytes = fs::read(&s1_path).unwrap();
+        let before_s1_dup_bytes = fs::read(&s1_dup_path).unwrap();
+        let before_db = repo.store.get_tags_map().unwrap();
+
+        let plan = plan_tag_facet_migration(&repo.store, true).unwrap();
+
+        // 3. Inject mid-batch failure at step 3 (after both `s1.json` and `s1-1.json`
+        //    have been written, failing on `s2.json`): BOTH `s1.json` and `s1-1.json`
+        //    must roll back byte-for-byte alongside SQLite (`CODEX-W10-W1-4`).
+        TEST_MIGRATION_WRITE_COUNTER.with(|c| c.set(0));
+        TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(Some(3)));
+        let err =
+            apply_tag_facet_migration(&repo.store, Some(plan.actions.clone()), false).unwrap_err();
+        assert!(format!("{err:#}").contains("simulated tag migration"), "{err:#}");
+        TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(None));
+
+        assert_eq!(repo.store.get_tags_map().unwrap(), before_db);
+        assert_eq!(fs::read(&s1_path).unwrap(), before_s1_bytes);
+        assert_eq!(fs::read(&s1_dup_path).unwrap(), before_s1_dup_bytes);
+
+        // 4. Clean run across all 5 skills performs exactly ONE metadata directory scan (`AGY-W10-W1-7`),
+        //    migrates both `s1.json` and `s1-1.json`, AND preserves `"incoming:extra"` on disk (`CODEX-W10-W1-3`).
+        TEST_METADATA_SCAN_COUNT.with(|c| c.set(0));
+        let report = apply_tag_facet_migration(&repo.store, Some(plan.actions), false).unwrap();
+        assert_eq!(
+            TEST_METADATA_SCAN_COUNT.with(std::cell::Cell::get),
+            1,
+            "migrating 5 skills must scan .skills-manager/skills/ exactly once"
+        );
+        assert_eq!(report.affected_skill_ids.len(), 5);
+
+        let expected_s1_disk = vec!["domain:alpha".to_string(), "incoming:extra".to_string()];
+        let s1_after: SkillMetaFile =
+            serde_json::from_slice(&fs::read(&s1_path).unwrap()).unwrap();
+        let s1_dup_after: SkillMetaFile =
+            serde_json::from_slice(&fs::read(&s1_dup_path).unwrap()).unwrap();
+        assert_eq!(s1_after.tags, expected_s1_disk);
+        assert_eq!(s1_dup_after.tags, expected_s1_disk);
+        assert_eq!(
+            repo.store.get_tags_map().unwrap()["s1"],
+            vec!["domain:alpha".to_string()]
+        );
     }
 
     #[test]

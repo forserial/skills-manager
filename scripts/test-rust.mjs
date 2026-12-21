@@ -322,6 +322,7 @@ function sandboxEnv(sandbox) {
     XDG_DATA_HOME: join(sandbox.home, '.local', 'share'),
     XDG_STATE_HOME: join(sandbox.home, '.local', 'state'),
     XDG_CACHE_HOME: join(sandbox.home, '.cache'),
+    CODEX_HOME: join(sandbox.home, '.codex'),
     TMP: sandbox.temp,
     TEMP: sandbox.temp,
     TMPDIR: sandbox.temp,

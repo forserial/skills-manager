@@ -1358,6 +1358,37 @@ pub(crate) fn write_tag_change_unlocked(
     Ok(())
 }
 
+/// Whether portable tag metadata writes are currently deferred (reindex deferred
+/// or deferred edits active).
+pub(crate) fn is_tag_publish_deferred() -> bool {
+    super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept()
+}
+
+/// Build a fresh `SkillMetaFile` from SQLite state for a skill with no existing
+/// portable metadata file on disk (`CODEX-W10-W1-3`, `AGY-W10-W1-7`).
+pub(crate) fn build_new_skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {
+    skill_meta(skill, tags, None)
+}
+
+/// Ensure `.skills-manager/schema.json` exists. Caller holds `RepoLock`.
+pub(crate) fn ensure_schema_file_unlocked() -> Result<()> {
+    write_schema()
+}
+
+/// Record a batch of surgical tag rename/delete operations into `DeferredEdits`
+/// in one save, without scanning `.skills-manager/skills/` (`CODEX-W10-W1-3`).
+pub(crate) fn note_deferred_tag_changes_unlocked(changes: &[TagChange<'_>]) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    DeferredEdits::keep(|edits| {
+        for change in changes {
+            edits.note_tag_edit(change.tag_edit());
+        }
+    })?;
+    Ok(())
+}
+
 /// Keep the owner's `edit` of skill `skill_id` while a reindex is put off,
 /// after the metadata write that follows it: a record may then hold another
 /// device's change not read yet, which the write leaves as it is, and the

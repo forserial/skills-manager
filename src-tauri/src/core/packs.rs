@@ -214,33 +214,21 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
         }
     }
 
-    let (default_port, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
-        (Some("443"), rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        (Some("80"), rest)
-    } else {
-        return None;
-    };
-    let authority = rest.split('/').next()?;
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host_raw, port_opt) = match host_port.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if !is_valid_host_token(host_raw) {
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let normalized_host = host_raw.to_ascii_lowercase();
-    let host_with_port = match port_opt {
-        Some(port) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
-            if default_port == Some(port) {
-                normalized_host
-            } else {
-                format!("{normalized_host}:{port}")
-            }
-        }
-        Some(_) => return None,
-        None => normalized_host,
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    // `url::Url` implements the WHATWG URL standard matching JS `new URL(trimmed).host`:
+    // default ports (80/443, including leading-zero forms like `:0443`) are omitted,
+    // non-default ports are normalized numerically (`:08443` -> `:8443`), and IPv6
+    // literals keep bracketed canonical form (`[::1]`, `[2001:db8::1]:8443`) (`CODEX-W10-W1-12`).
+    let host_with_port = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
     };
     Some(PackIdentity {
         pack_key: format!("site:{host_with_port}"),
@@ -622,7 +610,7 @@ pub fn summarize_packs(store: &SkillStore) -> Result<Vec<PackSummaryDto>> {
             .filter(|(_, summary)| summary.use_count > 0)
             .map(|(skill_id, _)| skill_id)
             .collect();
-    let pack_notes = curation_notes::curation_notes_map(CurationNoteScope::Pack)?;
+    let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
 
     Ok(summarize_packs_from_inputs(
         &skills,
@@ -877,7 +865,19 @@ mod tests {
             ),
             (
                 "well-known",
+                "http://example.com:0080/skill",
+                "site:example.com",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
                 "https://example.com:443/skill",
+                "site:example.com",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://example.com:0443/skill",
                 "site:example.com",
                 PackKind::Site,
             ),
@@ -885,6 +885,24 @@ mod tests {
                 "well-known",
                 "https://example.com:8443/skill",
                 "site:example.com:8443",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://example.com:08443/skill",
+                "site:example.com:8443",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://[::1]:443/skill",
+                "site:[::1]",
+                PackKind::Site,
+            ),
+            (
+                "well-known",
+                "https://[2001:db8::1]:8443/skill",
+                "site:[2001:db8::1]:8443",
                 PackKind::Site,
             ),
             (
@@ -957,13 +975,30 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &meta_dir).unwrap();
         assert!(summarize_packs(&repo.store).is_err());
 
-        // Restore real metadata dir, then break `skill_evaluations` table -> propagated as Err.
+        // Restore real metadata dir.
         #[cfg(windows)]
         junction::delete(&meta_dir).unwrap();
         #[cfg(unix)]
         std::fs::remove_file(&meta_dir).unwrap();
         std::fs::create_dir_all(&meta_dir).unwrap();
 
+        // 2. Individual corrupt pack curation note -> propagated as Err (`CODEX-W10-W1-13`).
+        let corrupt_pack_note = meta_dir.join("fork-pack-note.0123456789abcdef.json");
+        std::fs::write(&corrupt_pack_note, "{ corrupt json").unwrap();
+        assert!(summarize_packs(&repo.store).is_err());
+        std::fs::remove_file(&corrupt_pack_note).unwrap();
+
+        // 3. Individual ownership-mismatched pack curation note -> propagated as Err (`CODEX-W10-W1-13`).
+        let wrong_owner_note = meta_dir.join("fork-pack-note.0123456789abcdef.json");
+        std::fs::write(
+            &wrong_owner_note,
+            r#"{"schema_version":1,"scope":"pack","target_key":"repo:github.com/acme/repo","note":"mismatch","updated_at":1}"#,
+        )
+        .unwrap();
+        assert!(summarize_packs(&repo.store).is_err());
+        std::fs::remove_file(&wrong_owner_note).unwrap();
+
+        // 4. Broken `skill_evaluations` table -> propagated as Err.
         repo.store
             .in_write_transaction(|conn| {
                 conn.execute_batch(

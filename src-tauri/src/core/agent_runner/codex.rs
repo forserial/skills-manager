@@ -90,14 +90,15 @@ impl AgentAdapter for CodexAdapter {
         // itself. Pass it absolute.
         let cwd = absolute(&request.cwd);
         #[cfg(windows)]
-        let user_config = read_codex_user_config();
+        let user_config = read_codex_user_config()?;
         #[cfg(not(windows))]
         let user_config = {
-            let mut cfg = read_codex_user_config();
+            let mut cfg = read_codex_user_config()?;
             cfg.windows_sandbox = None;
             cfg
         };
-        // Fail closed on custom `model_provider` before touching disk or launching.
+        // Fail closed on unreadable/unsupported config or custom `model_provider`
+        // before touching disk or launching.
         let schema_path = cwd.join(SCHEMA_FILE_NAME);
         let args = build_args_with_codex_config(request, &cwd, &schema_path, &user_config)?;
         write_schema_file(&cwd, &request.output_schema)?;
@@ -238,105 +239,81 @@ fn is_safe_model_id(model: &str) -> bool {
         && !model.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn read_codex_user_config() -> CodexUserConfig {
-    let codex_home = std::env::var_os("CODEX_HOME")
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+enum TestCodexHomeMode {
+    /// Ignore ambient `CODEX_HOME` and live `~/.codex` in unit tests unless a
+    /// test explicitly installs a [`TestCodexHomeGuard`].
+    #[default]
+    Isolated,
+    Path(PathBuf),
+    FromEnv,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CODEX_HOME_MODE: std::cell::RefCell<TestCodexHomeMode> =
+        const { std::cell::RefCell::new(TestCodexHomeMode::Isolated) };
+}
+
+fn resolve_codex_home_dir_from(
+    env_codex_home: Option<OsString>,
+    home_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_codex_home
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            // Under unit tests, never read the developer's live `~/.codex/config.toml`;
-            // tests that want to exercise config loading set `CODEX_HOME` explicitly.
-            #[cfg(test)]
-            {
-                None
-            }
-            #[cfg(not(test))]
-            {
-                crate::core::target_registry::effective_home_dir().map(|h| h.join(".codex"))
-            }
-        });
-    let Some(home) = codex_home else {
-        return CodexUserConfig::default();
-    };
-    let Ok(raw) = std::fs::read_to_string(home.join("config.toml")) else {
-        return CodexUserConfig::default();
-    };
-    parse_codex_user_config(&raw)
+        .or_else(|| home_dir.map(|h| h.join(".codex")))
 }
 
-/// Strip `# ...` comments outside TOML single/double-quoted strings on one line.
-fn strip_toml_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
-                i += 2;
-                continue;
+fn resolve_codex_home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_CODEX_HOME_MODE.with(|slot| match &*slot.borrow() {
+            TestCodexHomeMode::Isolated => None,
+            TestCodexHomeMode::Path(dir) => Some(dir.clone()),
+            TestCodexHomeMode::FromEnv => {
+                resolve_codex_home_dir_from(std::env::var_os("CODEX_HOME"), None)
             }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &line[..i],
-                _ => {}
-            }
+        })
+    }
+    #[cfg(not(test))]
+    {
+        resolve_codex_home_dir_from(
+            std::env::var_os("CODEX_HOME"),
+            crate::core::target_registry::effective_home_dir(),
+        )
+    }
+}
+
+fn read_codex_user_config_from(codex_home: &Path) -> Result<CodexUserConfig, String> {
+    let config_path = codex_home.join("config.toml");
+    let raw = match std::fs::read_to_string(&config_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CodexUserConfig::default());
         }
-        i += 1;
-    }
-    line
-}
-
-/// Parse a single-line TOML string literal (`"..."` or `'...'`), returning `None`
-/// for non-strings or multi-line delimiters.
-fn parse_toml_string_literal(raw_value: &str) -> Option<String> {
-    let v = raw_value.trim();
-    if v.starts_with("\"\"\"") || v.starts_with("'''") {
-        return None;
-    }
-    if let Some(inner) = v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        return Some(inner.to_string());
-    }
-    if let Some(inner) = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next()? {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    other => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                }
-            } else {
-                out.push(c);
-            }
+        Err(err) => {
+            return Err(format!(
+                "Could not read Codex config at {}: {err}. Fix or unset CODEX_HOME before \
+                 running isolated Codex evaluations.",
+                config_path.display()
+            ));
         }
-        return Some(out);
-    }
-    None
+    };
+    parse_codex_user_config(&raw).map_err(|err| {
+        format!(
+            "Invalid Codex config at {}: {err}",
+            config_path.display()
+        )
+    })
 }
 
-fn normalize_toml_table_header(header: &str) -> String {
-    header
-        .split('.')
-        .map(|part| part.trim().trim_matches(['"', '\'']))
-        .collect::<Vec<_>>()
-        .join(".")
+fn read_codex_user_config() -> Result<CodexUserConfig, String> {
+    let Some(home) = resolve_codex_home_dir() else {
+        return Ok(CodexUserConfig::default());
+    };
+    read_codex_user_config_from(&home)
 }
 
 fn parse_sandbox_allowlist(value: &str) -> Option<&'static str> {
@@ -347,96 +324,77 @@ fn parse_sandbox_allowlist(value: &str) -> Option<&'static str> {
     }
 }
 
-/// TOML-aware extractor for `model_provider`, `model`, and `[windows].sandbox`
-/// (including dotted top-level `windows.sandbox`, spaced headers `[ windows ]`,
-/// comments, and multi-line string skipping).
-pub fn parse_codex_user_config(toml_text: &str) -> CodexUserConfig {
+/// Spec-compliant TOML extractor for top-level `model_provider`, top-level
+/// `model`, and `[windows].sandbox` / `windows.sandbox` (`CODEX-W10-W1-9`).
+///
+/// Fails closed on syntax errors or non-string values for those keys so
+/// multiline or malformed provider settings can never silently fall back to
+/// the built-in OpenAI provider under `--ignore-user-config`.
+pub fn parse_codex_user_config(toml_text: &str) -> Result<CodexUserConfig, String> {
+    let table: toml::Table = toml::from_str(toml_text).map_err(|err| {
+        format!(
+            "Failed to parse Codex config.toml: {err}. Fix or unset CODEX_HOME before running \
+             isolated Codex evaluations."
+        )
+    })?;
+
     let mut cfg = CodexUserConfig::default();
-    let mut section = String::new();
-    // Tracks active multi-line TOML string delimiter (`"""` or `'''`) so lines
-    // inside multi-line literals are never interpreted as headers or keys.
-    let mut multiline_delim: Option<&'static str> = None;
 
-    for raw_line in toml_text.lines() {
-        if let Some(delim) = multiline_delim {
-            if let Some(end_idx) = raw_line.find(delim) {
-                let rest = &raw_line[end_idx + 3..];
-                if rest.contains(delim) {
-                    // Odd/even transitions on the same line are rare; only close when balanced.
-                    let count = rest.matches(delim).count();
-                    if count % 2 == 0 {
-                        multiline_delim = None;
-                    }
-                } else {
-                    multiline_delim = None;
-                }
-            }
-            continue;
-        }
-
-        let line = strip_toml_line_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        // Array-of-tables `[[...]]` changes section out of top-level / `[windows]`.
-        if line.starts_with("[[") && line.ends_with("]]") {
-            section = format!("[[{}]]", normalize_toml_table_header(&line[2..line.len() - 2]));
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = normalize_toml_table_header(&line[1..line.len() - 1]);
-            continue;
-        }
-
-        let Some((raw_key, raw_value)) = line.split_once('=') else {
-            continue;
+    if let Some(value) = table.get("model_provider") {
+        let Some(raw) = value.as_str() else {
+            return Err(
+                "Codex config.toml sets a non-string `model_provider` value; refusing to launch \
+                 Codex under `--ignore-user-config`."
+                    .to_string(),
+            );
         };
-        let value_trimmed = raw_value.trim();
-        if let Some(delim) = if value_trimmed.starts_with("\"\"\"") {
-            Some("\"\"\"")
-        } else if value_trimmed.starts_with("'''") {
-            Some("'''")
-        } else {
-            None
-        } {
-            let after_open = &value_trimmed[3..];
-            if !after_open.contains(delim) {
-                multiline_delim = Some(delim);
-            }
-            continue;
-        }
-
-        let key = normalize_toml_table_header(raw_key);
-        let Some(parsed_val) = parse_toml_string_literal(value_trimmed) else {
-            continue;
-        };
-
-        if section.is_empty() {
-            match key.as_str() {
-                "model_provider" => {
-                    let trimmed = parsed_val.trim();
-                    if !trimmed.is_empty() {
-                        cfg.model_provider = Some(trimmed.to_string());
-                    }
-                }
-                "model" => {
-                    let trimmed = parsed_val.trim();
-                    if is_safe_model_id(trimmed) {
-                        cfg.model = Some(trimmed.to_string());
-                    }
-                }
-                "windows.sandbox" => {
-                    cfg.windows_sandbox = parse_sandbox_allowlist(&parsed_val);
-                }
-                _ => {}
-            }
-        } else if section == "windows" && key == "sandbox" {
-            cfg.windows_sandbox = parse_sandbox_allowlist(&parsed_val);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            cfg.model_provider = Some(trimmed.to_string());
         }
     }
 
-    cfg
+    if let Some(value) = table.get("model") {
+        let Some(raw) = value.as_str() else {
+            return Err(
+                "Codex config.toml sets a non-string `model` value; refusing to launch Codex \
+                 under `--ignore-user-config`."
+                    .to_string(),
+            );
+        };
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if !is_safe_model_id(trimmed) {
+                return Err(format!(
+                    "Codex config.toml sets an invalid `model` value {trimmed:?}; refusing to \
+                     launch Codex under `--ignore-user-config`."
+                ));
+            }
+            cfg.model = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(windows_val) = table.get("windows") {
+        let Some(windows_table) = windows_val.as_table() else {
+            return Err(
+                "Codex config.toml sets a non-table `windows` value; refusing to launch Codex \
+                 under `--ignore-user-config`."
+                    .to_string(),
+            );
+        };
+        if let Some(sandbox_val) = windows_table.get("sandbox") {
+            let Some(raw) = sandbox_val.as_str() else {
+                return Err(
+                    "Codex config.toml sets a non-string `windows.sandbox` value; refusing to \
+                     launch Codex under `--ignore-user-config`."
+                        .to_string(),
+                );
+            };
+            cfg.windows_sandbox = parse_sandbox_allowlist(raw);
+        }
+    }
+
+    Ok(cfg)
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -997,6 +955,29 @@ mod tests {
         assert_eq!(CodexAdapter.binary_name(), "codex");
     }
 
+    struct TestCodexHomeGuard(TestCodexHomeMode);
+
+    impl TestCodexHomeGuard {
+        fn path(dir: PathBuf) -> Self {
+            let prev = TEST_CODEX_HOME_MODE.with(|slot| slot.replace(TestCodexHomeMode::Path(dir)));
+            Self(prev)
+        }
+
+        fn honor_env() -> Self {
+            let prev = TEST_CODEX_HOME_MODE.with(|slot| slot.replace(TestCodexHomeMode::FromEnv));
+            Self(prev)
+        }
+    }
+
+    impl Drop for TestCodexHomeGuard {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            TEST_CODEX_HOME_MODE.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+
     #[test]
     fn parses_codex_toml_sections_dotted_keys_multiline_strings_and_provider_guard() {
         let cfg_text = r#"
@@ -1018,13 +999,13 @@ sandbox = "unelevated"
 [mcp_servers.foo]
 command = "bar"
 "#;
-        let parsed = parse_codex_user_config(cfg_text);
+        let parsed = parse_codex_user_config(cfg_text).unwrap();
         assert_eq!(parsed.model_provider.as_deref(), Some("openai"));
         assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(parsed.windows_sandbox, Some("elevated"));
 
         // Dotted top-level `windows.sandbox` works too.
-        let dotted = parse_codex_user_config("windows.sandbox = 'unelevated'\n");
+        let dotted = parse_codex_user_config("windows.sandbox = 'unelevated'\n").unwrap();
         assert_eq!(dotted.windows_sandbox, Some("unelevated"));
         assert_eq!(dotted.model_provider, None);
         assert_eq!(dotted.model, None);
@@ -1058,20 +1039,87 @@ command = "bar"
         let m_idx = args_override.iter().position(|a| a == "-m").unwrap();
         assert_eq!(args_override[m_idx + 1], "gpt-5.5");
 
-        // 3. Non-default custom model_provider fails closed before launch.
-        let custom_provider = parse_codex_user_config("model_provider = \"azure\"\nmodel = \"gpt-5.4\"\n");
-        let err = build_args_with_codex_config(&req_no_model, tmp.path(), &schema, &custom_provider)
+        // 3. Non-default custom model_provider (including multiline TOML strings) fails closed.
+        for provider_toml in [
+            "model_provider = \"azure\"\nmodel = \"gpt-5.4\"\n",
+            "model_provider = \"\"\"\nazure\n\"\"\"\n",
+            "model_provider = '''\nazure\n'''\n",
+        ] {
+            let custom_provider = parse_codex_user_config(provider_toml).unwrap();
+            let err = build_args_with_codex_config(
+                &req_no_model,
+                tmp.path(),
+                &schema,
+                &custom_provider,
+            )
             .unwrap_err();
-        assert!(err.contains("azure"), "{err}");
-        assert!(err.contains("--ignore-user-config"), "{err}");
+            assert!(err.contains("azure"), "{err}");
+            assert!(err.contains("--ignore-user-config"), "{err}");
+        }
+
+        // 4. Malformed TOML and non-string keys fail closed instead of falling back.
+        assert!(parse_codex_user_config("model_provider = \"unterminated").is_err());
+        assert!(parse_codex_user_config("model_provider = 123\n").is_err());
+        assert!(parse_codex_user_config("model = 42\n").is_err());
+        assert!(parse_codex_user_config("windows.sandbox = true\n").is_err());
+        assert!(parse_codex_user_config("windows = \"not-a-table\"\n").is_err());
     }
 
     #[test]
-    fn build_command_with_custom_codex_home_fails_closed_on_custom_provider() {
-        // Lock with central_repo lock to avoid env races if any sibling test mutates env.
+    fn build_command_with_custom_codex_home_fails_closed_on_custom_provider_and_bad_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        let run_dir = tmp.path().join("run");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let _guard = TestCodexHomeGuard::path(codex_home.clone());
+
+        // 1. Missing config.toml succeeds with default config.
+        let ok_cmd = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap();
+        assert_eq!(ok_cmd.get_program(), "codex");
+        std::fs::remove_file(run_dir.join(SCHEMA_FILE_NAME)).unwrap();
+
+        // 2. Multiline triple-quoted custom provider fails closed before writing schema.
+        std::fs::write(
+            codex_home.join("config.toml"),
+            "model_provider = \"\"\"\ncustom\n\"\"\"\nmodel = \"my-proxy-model\"\n",
+        )
+        .unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("custom"), "{err}");
+        assert!(
+            !run_dir.join(SCHEMA_FILE_NAME).exists(),
+            "must fail before writing schema"
+        );
+
+        // 3. Malformed TOML fails closed before writing schema.
+        std::fs::write(codex_home.join("config.toml"), "model_provider = [unterminated\n")
+            .unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+
+        // 4. Directory at config.toml fails closed before writing schema.
+        std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+        std::fs::create_dir_all(codex_home.join("config.toml")).unwrap();
+        let err = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap_err();
+        assert!(err.contains("config.toml"), "{err}");
+        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn ambient_codex_home_env_is_isolated_in_tests_and_honored_when_opted_in() {
         let _lock = crate::core::central_repo::test_base_dir_lock();
-        struct CodexHomeGuard(Option<OsString>);
-        impl Drop for CodexHomeGuard {
+        struct EnvGuard(Option<OsString>);
+        impl Drop for EnvGuard {
             fn drop(&mut self) {
                 match &self.0 {
                     Some(val) => std::env::set_var("CODEX_HOME", val),
@@ -1079,25 +1127,45 @@ command = "bar"
                 }
             }
         }
-        let _guard = CodexHomeGuard(std::env::var_os("CODEX_HOME"));
+        let _env_guard = EnvGuard(std::env::var_os("CODEX_HOME"));
 
         let tmp = tempfile::tempdir().unwrap();
-        let codex_home = tmp.path().join("codex-home");
+        let ambient_home = tmp.path().join("ambient-codex-home");
         let run_dir = tmp.path().join("run");
-        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&ambient_home).unwrap();
         std::fs::create_dir_all(&run_dir).unwrap();
         std::fs::write(
-            codex_home.join("config.toml"),
-            "model_provider = \"custom\"\nmodel = \"my-proxy-model\"\n",
+            ambient_home.join("config.toml"),
+            "model_provider = \"ambient-custom\"\n",
         )
         .unwrap();
-        std::env::set_var("CODEX_HOME", &codex_home);
+        std::env::set_var("CODEX_HOME", &ambient_home);
 
+        // Default test mode ignores ambient process CODEX_HOME so external shells
+        // never poison unit tests.
+        let cmd = CodexAdapter
+            .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
+            .unwrap();
+        assert_eq!(cmd.get_program(), "codex");
+        std::fs::remove_file(run_dir.join(SCHEMA_FILE_NAME)).unwrap();
+
+        // Explicit opt-in verifies env lookup + fail-closed custom provider.
+        let _opt_in = TestCodexHomeGuard::honor_env();
         let err = CodexAdapter
             .build_command(&Launch::Direct(PathBuf::from("codex")), &request(&run_dir))
             .unwrap_err();
-        assert!(err.contains("custom"), "{err}");
-        assert!(!run_dir.join(SCHEMA_FILE_NAME).exists(), "must fail before writing schema");
+        assert!(err.contains("ambient-custom"), "{err}");
+        assert_eq!(
+            resolve_codex_home_dir_from(
+                Some(OsString::from(&ambient_home)),
+                Some(PathBuf::from("/fallback-home")),
+            ),
+            Some(ambient_home)
+        );
+        assert_eq!(
+            resolve_codex_home_dir_from(None, Some(PathBuf::from("/fallback-home"))),
+            Some(PathBuf::from("/fallback-home/.codex"))
+        );
     }
 
     // --- Strict schema ----------------------------------------------------
