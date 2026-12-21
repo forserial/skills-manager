@@ -1371,6 +1371,28 @@ pub(crate) fn is_tag_publish_deferred() -> bool {
     super::reindex_guard::is_reindex_deferred() || DeferredEdits::are_kept()
 }
 
+/// Opaque read-only snapshot of queued `DeferredEdits` for laying outstanding
+/// edits onto existing portable skill records before advancing checkpoints
+/// (`CODEX-W10-W1-3`).
+pub(crate) struct DeferredEditsSnapshot(DeferredEdits);
+
+impl DeferredEditsSnapshot {
+    /// Read the current `DeferredEdits` file (failing closed if corrupt or from
+    /// an unsupported schema version).
+    pub(crate) fn read() -> Result<Self> {
+        Ok(Self(DeferredEdits::read()?))
+    }
+
+    /// Fold all outstanding applicable `DeferredEdits` onto `meta` starting
+    /// after `meta`'s existing tag checkpoint, matching [`lay_edits`] verbatim.
+    pub(crate) fn lay_on_skill_meta(&self, meta: &SkillMetaFile) -> SkillMetaFile {
+        let tags_held = self.0.tags_held_by(&meta.skill_id, &meta.tags);
+        let mut laid = meta.clone();
+        self.0.lay_on_skill(&mut laid, tags_held);
+        laid
+    }
+}
+
 /// Build a fresh `SkillMetaFile` from SQLite state for a skill with no existing
 /// portable metadata file on disk (`CODEX-W10-W1-3`, `AGY-W10-W1-7`).
 pub(crate) fn build_new_skill_meta(skill: &SkillRecord, tags: &[String]) -> Result<SkillMetaFile> {

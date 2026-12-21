@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use super::curation_notes;
 use super::packs;
 use super::skill_store::{SkillRecord, SkillStore};
-use super::sync_metadata::{self, DeferredSkillTagDelta, SkillMetaFile};
+use super::sync_metadata::{self, DeferredEditsSnapshot, DeferredSkillTagDelta, SkillMetaFile};
 
 /// Known persisted tag facet categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -894,6 +894,11 @@ pub fn apply_tag_facet_migration(
         // Build complete write plan & multi-file rollback journal from the
         // single upfront metadata index BEFORE mutating SQLite (`C3`, `C4`, `A7`).
         let is_deferred = sync_metadata::is_tag_publish_deferred();
+        let deferred_snapshot = if is_deferred {
+            Some(DeferredEditsSnapshot::read()?)
+        } else {
+            None
+        };
         let deferred_path = sync_metadata::deferred_edits_path();
         let prior_deferred = snapshot_regular_file(&deferred_path)?;
 
@@ -911,18 +916,27 @@ pub fn apply_tag_facet_migration(
                 // Apply surgical tag deltas to EVERY file holding this skill's
                 // metadata (canonical `<id>.json` + duplicates like `<id>-1.json`),
                 // preserving any extra unindexed incoming tags on disk (`C3`, `C4`).
+                // In deferred mode, fold all outstanding prior `DeferredEdits`
+                // starting after each record's existing checkpoint FIRST so
+                // advancing the checkpoint to the latest sequence can never skip
+                // or resurrect an earlier queued deletion (`CODEX-W10-W1-3`).
                 for entry in existing_entries {
-                    let updated_tags = apply_tag_deltas(&entry.meta.tags, deltas);
-                    if updated_tags != entry.meta.tags {
+                    let base_meta = match &deferred_snapshot {
+                        Some(snapshot) => snapshot.lay_on_skill_meta(&entry.meta),
+                        None => entry.meta.clone(),
+                    };
+                    let updated_tags = apply_tag_deltas(&base_meta.tags, deltas);
+                    let updated_meta = SkillMetaFile {
+                        tags: updated_tags,
+                        ..base_meta
+                    };
+                    if updated_meta != entry.meta {
                         rollback_snapshots
                             .push((entry.path.clone(), Some(entry.raw_bytes.clone())));
                         planned_writes.push((
                             skill_id.clone(),
                             entry.path.clone(),
-                            SkillMetaFile {
-                                tags: updated_tags,
-                                ..entry.meta.clone()
-                            },
+                            updated_meta,
                         ));
                     }
                 }
@@ -1614,6 +1628,119 @@ mod tests {
         assert_eq!(
             tags_after.get("skill-b").unwrap(),
             &vec!["alpha".to_string(), "paperthin".to_string()]
+        );
+    }
+
+    #[test]
+    fn deferred_migration_folds_prior_queued_deletions_before_advancing_checkpoint() {
+        let repo = test_repo();
+        // 1. Seed approved skill A with `obsolete`, `alpha`, and redundant `paperthin`,
+        //    then enter deferred mode and delete `obsolete` through the real global
+        //    tag-change path so SQLite drops `obsolete` and `DeferredEdits` holds
+        //    `TagEdit::Deleted { tag: "obsolete" }` at seq 1 (`CODEX-W10-W1-3`).
+        insert_git_skill(
+            &repo.store,
+            "skill-a",
+            "https://github.com/lilmgenius/paperthin.git",
+            &["obsolete", "alpha", "paperthin"],
+        );
+        crate::core::reindex_guard::record_reindex_deferred("awaiting reindex");
+
+        repo.store
+            .set_tags_for_skill(
+                "skill-a",
+                &["alpha".to_string(), "paperthin".to_string()],
+            )
+            .unwrap();
+        sync_metadata::with_repo_lock("queue prior delete_tag", || {
+            sync_metadata::write_tag_change_unlocked(
+                &repo.store,
+                sync_metadata::TagChange::Deleted("obsolete"),
+                &["skill-a".to_string()],
+            )
+        })
+        .unwrap();
+
+        // 2. Before reindex runs, a stale portable record for A arrives on disk still
+        //    carrying `obsolete`, `alpha`, `paperthin`, and an extra `"incoming:extra"`,
+        //    alongside an unapproved incoming skill B carrying `alpha` and `keep-b`.
+        let skills_root = central_repo::skills_dir();
+        let skill_b_dir = skills_root.join("skill-b");
+        fs::create_dir_all(&skill_b_dir).unwrap();
+        fs::write(skill_b_dir.join("SKILL.md"), "---\nname: skill-b\n---\n").unwrap();
+
+        let skills_meta_dir = sync_metadata::metadata_dir().join("skills");
+        fs::create_dir_all(&skills_meta_dir).unwrap();
+        sync_metadata::with_repo_lock("seed schema for stale incoming records", || {
+            sync_metadata::ensure_schema_file_unlocked()
+        })
+        .unwrap();
+
+        let local_a = repo.store.get_skill_by_id("skill-a").unwrap().unwrap();
+        let stale_a = sync_metadata::build_new_skill_meta(
+            &local_a,
+            &[
+                "obsolete".to_string(),
+                "alpha".to_string(),
+                "paperthin".to_string(),
+                "incoming:extra".to_string(),
+            ],
+        )
+        .unwrap();
+        sync_metadata::atomic_write_json(&skills_meta_dir.join("skill-a.json"), &stale_a).unwrap();
+
+        let mut incoming_b = stale_a.clone();
+        incoming_b.skill_id = "skill-b".to_string();
+        incoming_b.name = Some("skill-b".to_string());
+        incoming_b.path = "skill-b".to_string();
+        incoming_b.path_key = sync_metadata::path_key("skill-b");
+        incoming_b.tags = vec!["alpha".to_string(), "keep-b".to_string()];
+        sync_metadata::atomic_write_json(&skills_meta_dir.join("skill-b.json"), &incoming_b)
+            .unwrap();
+
+        // 3. Run scoped tag facet migration on A (renaming `alpha` -> `domain:alpha`
+        //    and dropping redundant `paperthin` on A only). Also verify rollback
+        //    restores both `skill-a.json` and `DeferredEdits` cleanly on write fault.
+        let plan = plan_tag_facet_migration(&repo.store, false).unwrap();
+        let before_a_bytes = fs::read(skills_meta_dir.join("skill-a.json")).unwrap();
+        let before_deferred_bytes = fs::read(sync_metadata::deferred_edits_path()).unwrap();
+        TEST_MIGRATION_WRITE_COUNTER.with(|c| c.set(0));
+        TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(Some(1)));
+        assert!(
+            apply_tag_facet_migration(&repo.store, Some(plan.actions.clone()), false).is_err()
+        );
+        TEST_FAIL_MIGRATION_WRITE_AT_STEP.with(|c| c.set(None));
+        assert_eq!(fs::read(skills_meta_dir.join("skill-a.json")).unwrap(), before_a_bytes);
+        assert_eq!(
+            fs::read(sync_metadata::deferred_edits_path()).unwrap(),
+            before_deferred_bytes
+        );
+
+        let report = apply_tag_facet_migration(&repo.store, Some(plan.actions), false).unwrap();
+        assert_eq!(report.renamed_tags, 1);
+        assert_eq!(report.deleted_tags, 1);
+
+        // The updated on-disk file for A must ALREADY have folded the prior
+        // `obsolete` deletion before advancing its checkpoint!
+        let written_a: SkillMetaFile =
+            serde_json::from_slice(&fs::read(skills_meta_dir.join("skill-a.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written_a.tags,
+            vec!["domain:alpha".to_string(), "incoming:extra".to_string()]
+        );
+
+        // 4. Full reindex: A loses `obsolete` and `paperthin`, gains `domain:alpha`,
+        //    retains `"incoming:extra"`, and unapproved B keeps `alpha` + `keep-b`!
+        sync_metadata::reindex_from_metadata(&repo.store).unwrap();
+        let tags_after = repo.store.get_tags_map().unwrap();
+        assert_eq!(
+            tags_after.get("skill-a").unwrap(),
+            &vec!["domain:alpha".to_string(), "incoming:extra".to_string()]
+        );
+        assert_eq!(
+            tags_after.get("skill-b").unwrap(),
+            &vec!["alpha".to_string(), "keep-b".to_string()]
         );
     }
 
