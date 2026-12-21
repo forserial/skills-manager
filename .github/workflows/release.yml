@@ -1,4 +1,5 @@
 name: Build & Release
+run-name: Build & Release · ${{ inputs.release_tag || github.ref_name }}${{ inputs.macos_runner && format(' ({0})', inputs.macos_runner) || '' }}
 
 on:
   push:
