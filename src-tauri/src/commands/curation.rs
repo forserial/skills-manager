@@ -3,11 +3,13 @@
 //! Thin wrappers over `core::{packs, tag_facets, curation_notes, usage_signals}`
 //! executing on blocking threads so UI responsiveness is preserved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tauri::State;
 
 use crate::commands::projects as projects_cmd;
@@ -369,44 +371,83 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_FAIL_FORK_CLEANUP_SKILL_ID: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_MUTATE_DEST_BEFORE_CLEANUP: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// Complete no-follow directory tree inventory comparing `dest_dir` against
-/// `central_dir` (`CODEX-W10-W2-2`).
+const COPY_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerifiedCopyFileWitness {
+    physical_id: Option<skill_identity::PhysicalEntryId>,
+    len: u64,
+    is_executable: bool,
+    sha256: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedInactiveCopyPlan {
+    root: PathBuf,
+    files: Vec<(PathBuf, VerifiedCopyFileWitness)>,
+    dirs_bottom_up: Vec<PathBuf>,
+}
+
+fn is_file_executable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn read_chunk_up_to(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// Complete no-follow directory tree inventory using native `PathBuf`/`OsString`
+/// relative keys (`CODEX-W10-W2-2`).
 ///
-/// Unlike `content_hash::hash_directory` (which skips `.git`, `.gitignore`,
-/// empty directories, and non-regular entries), this helper walks EVERY entry
-/// without following symlinks and returns `Ok(true)` ONLY when:
-/// - Neither `dest_dir` nor any descendant contains symlinks, junctions,
-///   reparse points, or special non-regular/non-dir files;
-/// - The complete set of relative subdirectories (including `.git`, dotfiles,
-///   and empty dirs) is identical between `dest_dir` and `central_dir`;
-/// - The complete set of relative regular files (including `.gitignore`,
-///   `.git/HEAD`, and dotfiles) is identical and every file matches byte-for-byte.
+/// Propagates every `read_dir`, `file_type`, `symlink_metadata`, and `entry_kind`
+/// error so unreadable/unverifiable entries are never treated as absent or disposable.
 fn collect_full_tree_no_follow(
     root: &Path,
-) -> anyhow::Result<Option<(std::collections::BTreeSet<String>, std::collections::BTreeMap<String, PathBuf>)>> {
-    let mut dirs = std::collections::BTreeSet::new();
-    let mut files = std::collections::BTreeMap::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
+) -> anyhow::Result<Option<(BTreeSet<PathBuf>, BTreeMap<PathBuf, PathBuf>)>> {
+    let mut dirs = BTreeSet::new();
+    let mut files = BTreeMap::new();
+    let mut stack = vec![(root.to_path_buf(), PathBuf::new())];
 
     while let Some((current, rel_prefix)) = stack.pop() {
         let entries = std::fs::read_dir(&current)?;
         for entry_res in entries {
             let entry = entry_res?;
             let path = entry.path();
+            let file_type = entry.file_type()?;
             let meta = std::fs::symlink_metadata(&path)?;
-            let kind = sync_engine::entry_kind(&path).unwrap_or(EntryKind::Other);
+            let kind = sync_engine::entry_kind(&path)?;
             if matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+                || file_type.is_symlink()
                 || meta.file_type().is_symlink()
             {
                 return Ok(None);
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let rel = if rel_prefix.is_empty() {
-                name
+            let rel = if rel_prefix.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
             } else {
-                format!("{rel_prefix}/{name}")
+                rel_prefix.join(entry.file_name())
             };
             if meta.file_type().is_dir() {
                 dirs.insert(rel.clone());
@@ -423,48 +464,266 @@ fn collect_full_tree_no_follow(
     Ok(Some((dirs, files)))
 }
 
-fn verify_disposable_unmodified_copy_tree(dest_dir: &Path, central_dir: &Path) -> anyhow::Result<bool> {
+/// Compare one pair of regular files no-follow in fixed 64 KiB streaming chunks
+/// (zero unbounded allocation), checking size, Unix executable bit, and exact
+/// bytes while recording a physical-identity + SHA-256 witness for re-verification
+/// at cleanup time (`CODEX-W10-W2-2`).
+fn compare_regular_files_streaming(
+    dest_path: &Path,
+    central_path: &Path,
+) -> anyhow::Result<Option<VerifiedCopyFileWitness>> {
+    let Some((mut dest_file, dest_meta)) = curation_notes::open_regular_file_no_follow_io(dest_path)?
+    else {
+        return Ok(None);
+    };
+    let Some((mut central_file, central_meta)) =
+        curation_notes::open_regular_file_no_follow_io(central_path)?
+    else {
+        return Ok(None);
+    };
+
+    let dest_exec = is_file_executable(&dest_meta);
+    let central_exec = is_file_executable(&central_meta);
+    if dest_meta.len() != central_meta.len() || dest_exec != central_exec {
+        return Ok(None);
+    }
+
+    let expected_len = dest_meta.len();
+    let physical_id = skill_identity::physical_entry_id_from_file(&dest_file);
+    let mut dest_buf = vec![0u8; COPY_VERIFY_CHUNK_BYTES];
+    let mut central_buf = vec![0u8; COPY_VERIFY_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total_read: u64 = 0;
+
+    loop {
+        let dn = read_chunk_up_to(&mut dest_file, &mut dest_buf)?;
+        let cn = read_chunk_up_to(&mut central_file, &mut central_buf)?;
+        if dn != cn || dest_buf[..dn] != central_buf[..cn] {
+            return Ok(None);
+        }
+        if dn == 0 {
+            break;
+        }
+        hasher.update(&dest_buf[..dn]);
+        total_read = total_read.saturating_add(dn as u64);
+    }
+
+    if total_read != expected_len {
+        return Ok(None);
+    }
+
+    Ok(Some(VerifiedCopyFileWitness {
+        physical_id,
+        len: total_read,
+        is_executable: dest_exec,
+        sha256: hasher.finalize().into(),
+    }))
+}
+
+fn verify_disposable_unmodified_copy_tree(
+    dest_dir: &Path,
+    central_dir: &Path,
+) -> anyhow::Result<Option<VerifiedInactiveCopyPlan>> {
     let Some((dest_dirs, dest_files)) = collect_full_tree_no_follow(dest_dir)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some((central_dirs, central_files)) = collect_full_tree_no_follow(central_dir)? else {
-        return Ok(false);
+        return Ok(None);
     };
     if dest_dirs != central_dirs || dest_files.len() != central_files.len() {
-        return Ok(false);
+        return Ok(None);
     }
+
+    let mut verified_files = Vec::with_capacity(dest_files.len());
     for (rel, dest_file) in &dest_files {
         let Some(central_file) = central_files.get(rel) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let dest_meta = std::fs::symlink_metadata(dest_file)?;
-        let central_meta = std::fs::symlink_metadata(central_file)?;
-        if dest_meta.len() != central_meta.len() {
-            return Ok(false);
+        let Some(witness) = compare_regular_files_streaming(dest_file, central_file)? else {
+            return Ok(None);
+        };
+        verified_files.push((rel.clone(), witness));
+    }
+
+    // Sort inventoried subdirectories deepest-first so non-recursive `remove_dir`
+    // removes child directories before parents and preserves any newly created entry.
+    let mut dirs_bottom_up: Vec<PathBuf> = dest_dirs.into_iter().collect();
+    dirs_bottom_up.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| b.cmp(a))
+    });
+
+    Ok(Some(VerifiedInactiveCopyPlan {
+        root: dest_dir.to_path_buf(),
+        files: verified_files,
+        dirs_bottom_up,
+    }))
+}
+
+fn verify_file_matches_witness(path: &Path, witness: &VerifiedCopyFileWitness) -> anyhow::Result<bool> {
+    let Some((mut file, meta)) = curation_notes::open_regular_file_no_follow_io(path)? else {
+        return Ok(false);
+    };
+    if meta.len() != witness.len || is_file_executable(&meta) != witness.is_executable {
+        return Ok(false);
+    }
+    if witness.physical_id != skill_identity::physical_entry_id_from_file(&file) {
+        return Ok(false);
+    }
+    let mut buf = vec![0u8; COPY_VERIFY_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut total_read: u64 = 0;
+    loop {
+        let n = read_chunk_up_to(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
         }
-        if std::fs::read(dest_file)? != std::fs::read(central_file)? {
-            return Ok(false);
+        hasher.update(&buf[..n]);
+        total_read = total_read.saturating_add(n as u64);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok(total_read == witness.len && digest == witness.sha256)
+}
+
+fn remove_verified_inactive_copy_plan(plan: &VerifiedInactiveCopyPlan) -> anyhow::Result<()> {
+    match std::fs::symlink_metadata(&plan.root) {
+        Ok(meta) => {
+            let kind = sync_engine::entry_kind(&plan.root)?;
+            if matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+                || meta.file_type().is_symlink()
+                || !meta.file_type().is_dir()
+            {
+                anyhow::bail!(
+                    "inactive copy root {} changed type after preflight; preserving",
+                    plan.root.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
+
+    crate::core::file_watcher::mute_self_writes(&plan.root);
+
+    // Phase 1: Re-inventory the tree no-follow and verify every inventoried file
+    // against its preflight witness BEFORE unlinking anything, so a post-preflight
+    // symlink swap, unexpected new entry, or modified file aborts cleanly with
+    // zero partial deletions.
+    let Some((current_dirs, current_files)) = collect_full_tree_no_follow(&plan.root)? else {
+        anyhow::bail!(
+            "inactive copy tree {} changed type after preflight; preserving destination",
+            plan.root.display()
+        );
+    };
+    let expected_dirs: BTreeSet<&Path> = plan.dirs_bottom_up.iter().map(PathBuf::as_path).collect();
+    let expected_files: BTreeSet<&Path> =
+        plan.files.iter().map(|(rel, _)| rel.as_path()).collect();
+    if current_dirs
+        .iter()
+        .any(|rel| !expected_dirs.contains(rel.as_path()))
+        || current_files
+            .keys()
+            .any(|rel| !expected_files.contains(rel.as_path()))
+    {
+        anyhow::bail!(
+            "inactive copy tree {} gained unexpected entries after preflight; preserving destination",
+            plan.root.display()
+        );
+    }
+    for (rel_path, witness) in &plan.files {
+        let full_path = plan.root.join(rel_path);
+        match std::fs::symlink_metadata(&full_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+        if !verify_file_matches_witness(&full_path, witness)? {
+            anyhow::bail!(
+                "inactive copy file {} changed after preflight; preserving modified destination",
+                full_path.display()
+            );
         }
     }
-    Ok(true)
+
+    // Phase 2: Re-verify each file witness immediately before `remove_file`, then
+    // remove subdirectories bottom-up and root with non-recursive `remove_dir`
+    // so any concurrent post-Phase-1 write still fails closed and stays preserved.
+    for (rel_path, witness) in &plan.files {
+        let full_path = plan.root.join(rel_path);
+        match std::fs::symlink_metadata(&full_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+        if !verify_file_matches_witness(&full_path, witness)? {
+            anyhow::bail!(
+                "inactive copy file {} changed after preflight; preserving modified destination",
+                full_path.display()
+            );
+        }
+        std::fs::remove_file(&full_path)?;
+    }
+
+    for rel_dir in &plan.dirs_bottom_up {
+        let full_dir = plan.root.join(rel_dir);
+        match std::fs::symlink_metadata(&full_dir) {
+            Ok(meta) => {
+                let kind = sync_engine::entry_kind(&full_dir)?;
+                if matches!(kind, EntryKind::Symlink | EntryKind::Junction)
+                    || meta.file_type().is_symlink()
+                    || !meta.file_type().is_dir()
+                {
+                    anyhow::bail!(
+                        "inactive copy subdir {} changed type after preflight; preserving",
+                        full_dir.display()
+                    );
+                }
+                std::fs::remove_dir(&full_dir)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    // 3. Remove the root directory non-recursively.
+    match std::fs::remove_dir(&plan.root) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn remove_verified_inactive_destination(dest: &VerifiedCleanDestination) -> anyhow::Result<()> {
-    match sync_engine::remove_recorded_target(&dest.path, &dest.mode) {
-        Ok(true) => Ok(()),
-        Ok(false) => anyhow::bail!(
-            "destination {} no longer matches recorded mode {:?}",
-            dest.path.display(),
-            dest.mode
-        ),
-        Err(err) => Err(err),
+    match dest {
+        VerifiedCleanDestination::Link { path, mode } => {
+            match sync_engine::remove_recorded_target(path, mode) {
+                Ok(true) => Ok(()),
+                Ok(false) => anyhow::bail!(
+                    "destination {} no longer matches recorded mode {mode:?}",
+                    path.display()
+                ),
+                Err(err) => Err(err),
+            }
+        }
+        VerifiedCleanDestination::VerifiedCopy(plan) => remove_verified_inactive_copy_plan(plan),
     }
 }
 
 #[derive(Debug, Clone)]
-struct VerifiedCleanDestination {
-    path: PathBuf,
-    mode: String,
+enum VerifiedCleanDestination {
+    Link { path: PathBuf, mode: String },
+    VerifiedCopy(VerifiedInactiveCopyPlan),
+}
+
+impl VerifiedCleanDestination {
+    fn display_path(&self) -> &Path {
+        match self {
+            Self::Link { path, .. } => path.as_path(),
+            Self::VerifiedCopy(plan) => plan.root.as_path(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -589,7 +848,7 @@ fn preflight_dormant_candidate_destinations(
                     central_dir,
                     central_canon.as_deref(),
                 ) {
-                    clean_destinations.push(VerifiedCleanDestination {
+                    clean_destinations.push(VerifiedCleanDestination::Link {
                         path: dest_path,
                         mode,
                     });
@@ -616,7 +875,7 @@ fn preflight_dormant_candidate_destinations(
                                     .is_some_and(|c| c == resolved_path.as_path()),
                             };
                             if same_target {
-                                clean_destinations.push(VerifiedCleanDestination {
+                                clean_destinations.push(VerifiedCleanDestination::Link {
                                     path: dest_path,
                                     mode,
                                 });
@@ -632,7 +891,7 @@ fn preflight_dormant_candidate_destinations(
                                 central_dir,
                                 central_canon.as_deref(),
                             ) {
-                                clean_destinations.push(VerifiedCleanDestination {
+                                clean_destinations.push(VerifiedCleanDestination::Link {
                                     path: dest_path,
                                     mode,
                                 });
@@ -648,13 +907,11 @@ fn preflight_dormant_candidate_destinations(
                 } else if is_dir {
                     if mode == "copy" {
                         match verify_disposable_unmodified_copy_tree(&dest_path, central_dir) {
-                            Ok(true) => {
-                                clean_destinations.push(VerifiedCleanDestination {
-                                    path: dest_path,
-                                    mode: "copy".to_string(),
-                                });
+                            Ok(Some(plan)) => {
+                                clean_destinations
+                                    .push(VerifiedCleanDestination::VerifiedCopy(plan));
                             }
-                            Ok(false) | Err(_) => {
+                            Ok(None) | Err(_) => {
                                 return Ok(DestinationPreflightOutcome::Skip(
                                     "diverged_inactive_copy",
                                 ));
@@ -938,6 +1195,13 @@ pub fn remove_dormant_skills_in_pack_internal(
 
                 for dest in &candidate.clean_destinations {
                     #[cfg(test)]
+                    if let Some(hook) =
+                        TEST_MUTATE_DEST_BEFORE_CLEANUP.with(|slot| slot.borrow_mut().take())
+                    {
+                        hook(dest.display_path());
+                    }
+
+                    #[cfg(test)]
                     let injected_dest_failure = TEST_FAIL_DEST_CLEANUP_SKILL_ID
                         .with(|slot| slot.borrow().as_deref() == Some(skill.id.as_str()));
                     #[cfg(not(test))]
@@ -946,7 +1210,7 @@ pub fn remove_dormant_skills_in_pack_internal(
                     let dest_res = if injected_dest_failure {
                         Err(anyhow::anyhow!(
                             "injected destination unlink failure for {}",
-                            dest.path.display()
+                            dest.display_path().display()
                         ))
                     } else {
                         remove_verified_inactive_destination(dest)
@@ -957,7 +1221,7 @@ pub fn remove_dormant_skills_in_pack_internal(
                             name: skill.name.clone(),
                             reason: format!(
                                 "post-commit destination cleanup failed for {}: {err:#}",
-                                dest.path.display()
+                                dest.display_path().display()
                             ),
                         });
                     }
@@ -2017,10 +2281,14 @@ mod tests {
         let env = test_env();
         let cases: &[(&str, &str)] = &[
             ("git", "https://git.example.com/tools.git"),
+            ("git", "https://github.com/team/tools.git.git"),
+            ("git", "git@github.com:team/.git.git"),
             ("git", "https://github.com/acme/tools.git"),
+            ("well-known", "http://example.org:0/skill"),
             ("well-known", "http://example.org:443/skill"),
             ("well-known", "https://example.org:80/skill"),
             ("well-known", "https://example.org:0443/skill"),
+            ("well-known", "https://example.org:65535/skill"),
             ("well-known", "https://[::1]:8443/skill"),
         ];
         for (idx, (source_type, source_ref)) in cases.iter().enumerate() {
@@ -2046,6 +2314,11 @@ mod tests {
                 last_check_error: None,
             };
             let derived = packs::derive_skill_pack(&rec);
+            assert!(
+                packs::is_canonical_pack_key(&derived.pack_key),
+                "derived pack_key {:?} must pass is_canonical_pack_key",
+                derived.pack_key
+            );
             let saved = set_curation_note_internal(
                 &env.store,
                 "pack",
@@ -2060,6 +2333,226 @@ mod tests {
             });
             assert_eq!(saved.target_key, derived.pack_key);
         }
+
+        // Verify 0-skill pack note persists after last skill in a `.git.git` pack is removed.
+        seed_skill(
+            &env.store,
+            "s-double-git",
+            "https://github.com/team/tools.git.git",
+            &[],
+        );
+        let double_git_key = "repo:github.com/team/tools";
+        set_curation_note_internal(&env.store, "pack", double_git_key, "Keep note after removal")
+            .unwrap();
+        let rem = remove_dormant_skills_in_pack_internal(&env.store, double_git_key, false).unwrap();
+        assert!(rem.ok);
+        assert!(rem.pack_note_preserved);
+        assert_eq!(
+            curation_notes::get_curation_note(CurationNoteScope::Pack, double_git_key)
+                .unwrap()
+                .unwrap()
+                .note,
+            "Keep note after removal"
+        );
+    }
+
+    #[test]
+    fn post_r2_item_c_streaming_chunks_native_keys_exec_bits_and_post_preflight_preservation() {
+        let env = test_env();
+        let pack_url = "https://github.com/acme/item-c-stream.git";
+        let pack_key = "repo:github.com/acme/item-c-stream";
+
+        // 1. Multi-chunk (> 200 KiB) streaming comparison: equal vs last-byte-differing.
+        let dir_central = env._tmp.path().join("chunk-central");
+        let dir_dest = env._tmp.path().join("chunk-dest");
+        fs::create_dir_all(&dir_central).unwrap();
+        fs::create_dir_all(&dir_dest).unwrap();
+        let big = vec![b'A'; 210 * 1024];
+        fs::write(dir_central.join("big.bin"), &big).unwrap();
+        fs::write(dir_dest.join("big.bin"), &big).unwrap();
+        assert!(
+            verify_disposable_unmodified_copy_tree(&dir_dest, &dir_central)
+                .unwrap()
+                .is_some(),
+            "identical 210 KiB multi-chunk copies must verify"
+        );
+        let mut modified_big = big.clone();
+        *modified_big.last_mut().unwrap() = b'Z';
+        fs::write(dir_dest.join("big.bin"), &modified_big).unwrap();
+        assert!(
+            verify_disposable_unmodified_copy_tree(&dir_dest, &dir_central)
+                .unwrap()
+                .is_none(),
+            "last-byte-differing 210 KiB file must fail streaming verification"
+        );
+
+        // 2. Native OsString/PathBuf keys distinguish literal U+FFFD from other names
+        //    (and on Unix, non-UTF-8 OsStr bytes + chmod 0644 -> 0755 executable bit).
+        let native_c = env._tmp.path().join("native-central");
+        let native_d = env._tmp.path().join("native-dest");
+        fs::create_dir_all(&native_c).unwrap();
+        fs::create_dir_all(&native_d).unwrap();
+        fs::write(native_c.join("file-\u{FFFD}.txt"), b"same").unwrap();
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::PermissionsExt;
+            let raw_non_utf8 = OsStr::from_bytes(b"file-\xFF.txt");
+            fs::write(native_d.join(raw_non_utf8), b"same").unwrap();
+            assert!(
+                verify_disposable_unmodified_copy_tree(&native_d, &native_c)
+                    .unwrap()
+                    .is_none(),
+                "non-UTF-8 native filename must never collide with literal U+FFFD"
+            );
+
+            let exec_c = env._tmp.path().join("exec-central");
+            let exec_d = env._tmp.path().join("exec-dest");
+            fs::create_dir_all(&exec_c).unwrap();
+            fs::create_dir_all(&exec_d).unwrap();
+            fs::write(exec_c.join("run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+            fs::write(exec_d.join("run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(exec_c.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(exec_d.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                verify_disposable_unmodified_copy_tree(&exec_d, &exec_c)
+                    .unwrap()
+                    .is_none(),
+                "chmod 0644 -> 0755 executable-mode change must block disposable copy removal"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(native_d.join("file-x.txt"), b"same").unwrap();
+            assert!(
+                verify_disposable_unmodified_copy_tree(&native_d, &native_c)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // 3. Snapshot-verified bottom-up removal preserves BOTH a file modified
+        //    AND a new file added between preflight and cleanup!
+        seed_skill(&env.store, "s-race-mod", pack_url, &[]);
+        seed_skill(&env.store, "s-race-add", pack_url, &[]);
+
+        let inst_dir = env._tmp.path().join("inst-stream-race");
+        fs::create_dir_all(&inst_dir).unwrap();
+        env.store
+            .upsert_deployment_target(&target_registry::DeploymentTargetRecord {
+                id: "instance:codex:race".to_string(),
+                kind: target_registry::TargetKind::AgentInstance,
+                agent_key: "codex".to_string(),
+                instance_key: Some("race".to_string()),
+                project_id: None,
+                display_name: "Codex Race".to_string(),
+                skills_dir: inst_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "test".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // Sub-case (a): existing file modified right before cleanup -> preserved!
+        let mod_dest = inst_dir.join("s-race-mod");
+        fs::create_dir_all(&mod_dest).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-race-mod/SKILL.md"),
+            mod_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-race-mod".to_string(),
+                skill_id: "s-race-mod".to_string(),
+                target_id: "instance:codex:race".to_string(),
+                relative_path: "s-race-mod".to_string(),
+                target_path: mod_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Pin `s-race-add` temporarily so we run `s-race-mod` first with its own hook.
+        crate::core::pinning::pin(&env.store, "s-race-add", Some("hold")).unwrap();
+        TEST_MUTATE_DEST_BEFORE_CLEANUP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|dest_root: &Path| {
+                fs::write(dest_root.join("SKILL.md"), "MODIFIED AFTER PREFLIGHT\n").unwrap();
+            }));
+        });
+        let report_mod =
+            remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(!report_mod.ok);
+        assert!(report_mod.removed.iter().any(|r| r.skill_id == "s-race-mod"));
+        assert_eq!(
+            fs::read_to_string(mod_dest.join("SKILL.md")).unwrap(),
+            "MODIFIED AFTER PREFLIGHT\n",
+            "file modified after preflight must NOT be unlinked"
+        );
+        assert!(report_mod
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("changed after preflight")));
+
+        // Sub-case (b): brand-new file added inside dest right before cleanup -> preserved!
+        crate::core::pinning::unpin(&env.store, "s-race-add").unwrap();
+        let add_dest = inst_dir.join("s-race-add");
+        fs::create_dir_all(&add_dest).unwrap();
+        fs::copy(
+            crate::core::central_repo::skills_dir().join("s-race-add/SKILL.md"),
+            add_dest.join("SKILL.md"),
+        )
+        .unwrap();
+        env.store
+            .upsert_deployment(&target_registry::DeploymentRecord {
+                id: "dep-race-add".to_string(),
+                skill_id: "s-race-add".to_string(),
+                target_id: "instance:codex:race".to_string(),
+                relative_path: "s-race-add".to_string(),
+                target_path: add_dest.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+        TEST_MUTATE_DEST_BEFORE_CLEANUP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|dest_root: &Path| {
+                fs::write(dest_root.join("user-added.txt"), "DO NOT DELETE\n").unwrap();
+            }));
+        });
+        let report_add =
+            remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(!report_add.ok);
+        assert!(report_add.removed.iter().any(|r| r.skill_id == "s-race-add"));
+        assert_eq!(
+            fs::read_to_string(add_dest.join("user-added.txt")).unwrap(),
+            "DO NOT DELETE\n",
+            "newly added file after preflight must survive snapshot-verified cleanup"
+        );
+        assert!(
+            add_dest.join("SKILL.md").exists(),
+            "unexpected post-preflight entry must abort before unlinking preflighted files"
+        );
+        assert!(report_add
+            .errors
+            .iter()
+            .any(|e| e.reason.contains("destination cleanup failed")));
     }
 
     #[test]

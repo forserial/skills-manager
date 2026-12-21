@@ -169,8 +169,9 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     };
 
     let mut path = strip_git_subpath(strip_slashes(raw_path));
-    if path.to_ascii_lowercase().ends_with(".git") {
+    while path.to_ascii_lowercase().ends_with(".git") {
         path.truncate(path.len() - 4);
+        path = strip_slashes(&path).to_string();
     }
     let path = strip_slashes(&path).to_ascii_lowercase();
     if path.is_empty() {
@@ -178,6 +179,10 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     }
 
     let host = host.to_ascii_lowercase();
+    let pack_key = format!("repo:{host}/{path}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     let pack_label = if host == "github.com" {
         path.clone()
     } else {
@@ -185,7 +190,7 @@ fn parse_git_ref(raw: &str) -> Option<PackIdentity> {
     };
 
     Some(PackIdentity {
-        pack_key: format!("repo:{host}/{path}"),
+        pack_key,
         pack_label,
         pack_kind: PackKind::Repo,
         host: Some(host),
@@ -204,13 +209,16 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
     if let Some(site_idx) = segments.iter().position(|&s| s == "site") {
         if let Some(domain) = segments.get(site_idx + 1) {
             let domain = domain.to_ascii_lowercase();
-            return Some(PackIdentity {
-                pack_key: format!("site:{domain}"),
-                pack_label: domain.clone(),
-                pack_kind: PackKind::Site,
-                host: Some(domain),
-                owner_repo: None,
-            });
+            let pack_key = format!("site:{domain}");
+            if is_canonical_pack_key(&pack_key) {
+                return Some(PackIdentity {
+                    pack_key,
+                    pack_label: domain.clone(),
+                    pack_kind: PackKind::Site,
+                    host: Some(domain),
+                    owner_repo: None,
+                });
+            }
         }
     }
 
@@ -224,14 +232,19 @@ fn parse_site_ref(raw: &str) -> Option<PackIdentity> {
     }
     // `url::Url` implements the WHATWG URL standard matching JS `new URL(trimmed).host`:
     // default ports (80/443, including leading-zero forms like `:0443`) are omitted,
-    // non-default ports are normalized numerically (`:08443` -> `:8443`), and IPv6
-    // literals keep bracketed canonical form (`[::1]`, `[2001:db8::1]:8443`) (`CODEX-W10-W1-12`).
+    // non-default ports are normalized numerically (`:08443` -> `:8443`, `:0` -> `:0`),
+    // and IPv6 literals keep bracketed canonical form (`[::1]`, `[2001:db8::1]:8443`)
+    // (`CODEX-W10-W1-12`).
     let host_with_port = match parsed.port() {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
+    let pack_key = format!("site:{host_with_port}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     Some(PackIdentity {
-        pack_key: format!("site:{host_with_port}"),
+        pack_key,
         pack_label: host_with_port.clone(),
         pack_kind: PackKind::Site,
         host: Some(host_with_port),
@@ -252,6 +265,10 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
     if trimmed.is_empty() {
         return None;
     }
+    let pack_key = format!("path:{trimmed}");
+    if !is_canonical_pack_key(&pack_key) {
+        return None;
+    }
     let label = trimmed
         .split('/')
         .filter(|s| !s.is_empty())
@@ -259,7 +276,7 @@ fn parse_local_path_ref(raw: &str, pack_kind: PackKind) -> Option<PackIdentity> 
         .unwrap_or(trimmed)
         .to_string();
     Some(PackIdentity {
-        pack_key: format!("path:{trimmed}"),
+        pack_key,
         pack_label: label,
         pack_kind,
         host: None,
@@ -341,7 +358,10 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
             let Ok(port) = port_str.parse::<u16>() else {
                 return false;
             };
-            if port == 0 || port.to_string() != port_str {
+            // Accept canonical `0..=65535` (including `0`, matching `url::Url::port()`
+            // for `http://example.org:0/skill`) while rejecting zero-padded forms
+            // like `:00` or `:0443` (`CODEX-W10-W2-11`).
+            if port.to_string() != port_str {
                 return false;
             }
         }
@@ -370,7 +390,20 @@ pub fn is_canonical_pack_key(key: &str) -> bool {
 }
 
 /// Derive the canonical pack identity for a managed skill.
+///
+/// Invariant: every returned `PackIdentity.pack_key` satisfies
+/// [`is_canonical_pack_key`].
 pub fn derive_skill_pack(skill: &SkillRecord) -> PackIdentity {
+    let id = derive_skill_pack_inner(skill);
+    debug_assert!(
+        is_canonical_pack_key(&id.pack_key),
+        "derive_skill_pack emitted non-canonical pack_key: {:?}",
+        id.pack_key
+    );
+    id
+}
+
+fn derive_skill_pack_inner(skill: &SkillRecord) -> PackIdentity {
     let raw_ref = skill.source_ref.as_deref().map(str::trim).unwrap_or("");
     let resolved = skill
         .source_ref_resolved
@@ -1150,9 +1183,11 @@ mod tests {
             "repo:github.com/acme/tools",
             "repo:gitlab.com/group/sub/repo",
             "site:example.com",
+            "site:example.org:0",
             "site:example.org:443",
             "site:example.org:80",
             "site:example.com:8443",
+            "site:example.org:65535",
             "site:[::1]",
             "site:[::1]:8443",
             "path:/home/user/skills",
@@ -1180,7 +1215,7 @@ mod tests {
             "repo:github.com/acme/../tools",
             "site:example.com/path",
             "site:example.com:0443",
-            "site:example.com:0",
+            "site:example.com:00",
             "site:EXAMPLE.COM",
             "site:https://example.com",
             "path:",
@@ -1199,13 +1234,18 @@ mod tests {
         // `is_canonical_pack_key` (`CODEX-W10-W2-11`).
         let cases: &[(&str, Option<&str>)] = &[
             ("git", Some("https://git.example.com/tools.git")),
+            ("git", Some("https://github.com/team/tools.git.git")),
+            ("git", Some("git@github.com:team/.git.git")),
             ("git", Some("https://github.com/acme/tools.git")),
             ("git", Some("https://gitlab.com/group/sub/tools.git")),
+            ("well-known", Some("http://example.org:0/skill")),
             ("well-known", Some("http://example.org:443/skill")),
             ("well-known", Some("https://example.org:80/skill")),
             ("well-known", Some("https://example.org:0443/skill")),
+            ("well-known", Some("https://example.org:65535/skill")),
             ("well-known", Some("https://[::1]:8443/skill")),
             ("import", Some("C:\\Users\\dev\\skills-pack")),
+            ("import", Some("https://not-a-local-path.example.com/x")),
             ("import", None),
             ("local", None),
             ("unknown", None),
