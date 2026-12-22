@@ -298,7 +298,6 @@ impl WslPathAccessBlock {
 #[derive(Clone)]
 pub struct WslProbePass {
     slot: std::sync::Arc<std::sync::Mutex<Option<WslRunningProbeResult>>>,
-    #[cfg(test)]
     runner: Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
     #[cfg(test)]
     fallback_override: Option<WslRunningProbeResult>,
@@ -308,8 +307,7 @@ impl WslProbePass {
     fn new_for_current_thread() -> Self {
         Self {
             slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            #[cfg(test)]
-            runner: TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow().clone()),
+            runner: WSL_PROBE_RUNNER_OVERRIDE.with(|slot| slot.borrow().clone()),
             #[cfg(test)]
             fallback_override: TEST_RUNNING_WSL_PROBE.with(|slot| slot.borrow().clone()),
         }
@@ -326,11 +324,11 @@ impl WslProbePass {
     }
 
     fn run_uncached(&self) -> WslRunningProbeResult {
+        if let Some(ref runner) = self.runner {
+            return runner();
+        }
         #[cfg(test)]
         {
-            if let Some(ref runner) = self.runner {
-                return runner();
-            }
             if let Some(ref result) = self.fallback_override {
                 return result.clone();
             }
@@ -348,6 +346,9 @@ impl WslProbePass {
 thread_local! {
     static ACTIVE_WSL_PROBE_PASS: std::cell::RefCell<Option<WslProbePass>> =
         const { std::cell::RefCell::new(None) };
+    static WSL_PROBE_RUNNER_OVERRIDE: std::cell::RefCell<
+        Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 
 struct ActiveWslProbePassGuard {
@@ -392,13 +393,36 @@ pub fn with_shared_wsl_probe_pass<T>(pass: WslProbePass, f: impl FnOnce() -> T) 
     f()
 }
 
+/// RAII guard restoring the current thread's injectable WSL probe runner on drop.
+#[doc(hidden)]
+pub struct WslProbeRunnerOverrideGuard {
+    previous: Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
+}
+
+impl Drop for WslProbeRunnerOverrideGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        WSL_PROBE_RUNNER_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Install a thread-local injectable probe runner exercised through the real
+/// [`WslProbePass`] memoization and pass-boundary lifecycle (`CODEX-SMA9X-3`).
+/// Exposed hidden for binary integration tests (such as `skills-manager-cli`).
+#[doc(hidden)]
+pub fn scoped_wsl_probe_runner_override(
+    runner: std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>,
+) -> WslProbeRunnerOverrideGuard {
+    let previous = WSL_PROBE_RUNNER_OVERRIDE.with(|slot| slot.borrow_mut().replace(runner));
+    WslProbeRunnerOverrideGuard { previous }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_RUNNING_WSL_PROBE: std::cell::RefCell<Option<WslRunningProbeResult>> =
         const { std::cell::RefCell::new(None) };
-    static TEST_WSL_PROBE_RUNNER: std::cell::RefCell<
-        Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
-    > = const { std::cell::RefCell::new(None) };
 }
 
 /// RAII guard restoring the current thread's WSL probe override on drop
@@ -431,30 +455,12 @@ pub(crate) fn scoped_test_running_wsl_probe(
     TestWslProbeGuard { previous }
 }
 
-/// RAII guard restoring the current thread's injectable WSL probe runner on drop.
-#[cfg(test)]
-pub(crate) struct TestWslProbeRunnerGuard {
-    previous: Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
-}
-
-#[cfg(test)]
-impl Drop for TestWslProbeRunnerGuard {
-    fn drop(&mut self) {
-        let prev = self.previous.take();
-        TEST_WSL_PROBE_RUNNER.with(|slot| {
-            *slot.borrow_mut() = prev;
-        });
-    }
-}
-
-/// Install a thread-local injectable probe runner exercised through the real
-/// [`WslProbePass`] memoization and pass-boundary lifecycle (`CODEX-SMA9X-3`).
+/// Install a thread-local injectable probe runner for `app_lib` unit tests.
 #[cfg(test)]
 pub(crate) fn scoped_test_wsl_probe_runner(
     runner: std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>,
-) -> TestWslProbeRunnerGuard {
-    let previous = TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow_mut().replace(runner));
-    TestWslProbeRunnerGuard { previous }
+) -> WslProbeRunnerOverrideGuard {
+    scoped_wsl_probe_runner_override(runner)
 }
 
 /// Thread-local test hook overriding the list of running WSL distributions so
@@ -674,11 +680,12 @@ pub fn probe_running_wsl_distros() -> WslRunningProbeResult {
         return pass.resolve();
     }
 
+    if let Some(runner) = WSL_PROBE_RUNNER_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return runner();
+    }
+
     #[cfg(test)]
     {
-        if let Some(runner) = TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow().clone()) {
-            return runner();
-        }
         return TEST_RUNNING_WSL_PROBE
             .with(|slot| slot.borrow().clone())
             .unwrap_or_else(|| WslRunningProbeResult::Confirmed(Vec::new()));
@@ -2911,16 +2918,15 @@ not valid json
     }
 
     #[test]
-    fn wsl_probe_pass_reuses_single_probe_past_four_seconds_and_reprobes_fresh_on_next_operation() {
+    fn wsl_probe_pass_reuses_single_probe_across_nested_checks_and_reprobes_fresh_on_next_operation()
+    {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
-        use std::time::Instant;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(Mutex::new(WslRunningProbeResult::Confirmed(vec![
             "openclaw".to_string(),
         ])));
-        let logical_clock = Arc::new(Mutex::new(Instant::now()));
 
         let calls_ref = Arc::clone(&calls);
         let state_ref = Arc::clone(&state);
@@ -2931,13 +2937,12 @@ not valid json
 
         let wsl_path = r"\\wsl.localhost\openclaw\home\u\.hermes\skills";
 
-        // Pass 1: multiple checks + nested `with_wsl_probe_pass` + advancing the
-        // logical clock > 4 seconds mid-pass MUST execute the runner EXACTLY ONCE.
+        // Pass 1: multiple checks + nested `with_wsl_probe_pass` MUST execute
+        // the runner EXACTLY ONCE for the entire pass (no mid-pass expiry).
         with_wsl_probe_pass(|| {
             assert_eq!(check_wsl_path_block(wsl_path), None);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-            *logical_clock.lock().unwrap() += Duration::from_secs(10);
             *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
 
             with_wsl_probe_pass(|| {
@@ -2947,7 +2952,7 @@ not valid json
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 1,
-                "single pass must not re-probe mid-pass even past 4 seconds"
+                "single pass must reuse its single snapshot across nested checks"
             );
         });
 

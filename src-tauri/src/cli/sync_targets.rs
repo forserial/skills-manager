@@ -154,6 +154,14 @@ pub(crate) fn run_sync_targets(
     store: &SkillStore,
     json: bool,
 ) -> anyhow::Result<()> {
+    hermes_profiles::with_wsl_probe_pass(|| run_sync_targets_in_pass(args, store, json))
+}
+
+fn run_sync_targets_in_pass(
+    args: SyncTargetsArgs,
+    store: &SkillStore,
+    json: bool,
+) -> anyhow::Result<()> {
     match args.command {
         SyncTargetsCommand::Status {
             deployment_id,

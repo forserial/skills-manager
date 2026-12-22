@@ -563,6 +563,12 @@ where
 }
 
 pub(crate) fn run_targets(args: TargetsArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        run_targets_in_pass(args, store, json)
+    })
+}
+
+fn run_targets_in_pass(args: TargetsArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
     match args.command {
         TargetsCommand::List {
             kind,

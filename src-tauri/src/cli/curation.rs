@@ -538,30 +538,38 @@ struct ReadOnlyPackSnapshot {
 /// summaries) per CLI command (`AGY-W10-W2-1`, `AGY-W10-W2-7`,
 /// `CODEX-W10-W2-1`, `CODEX-W10-W2-8`).
 fn load_read_only_pack_snapshot(store: &SkillStore) -> Result<ReadOnlyPackSnapshot> {
-    let skills = store.get_all_skills()?;
-    let proj_report =
-        project_cmd::load_authoritative_deployment_projections_read_only(store, &skills)
-            .map_err(map_app_err)?;
-    let usage_map = usage_signals::collect_hermes_usage_for_skills(store, &skills);
-    let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
-    let summaries = packs::summarize_packs_with_projections(
-        store,
-        &skills,
-        &proj_report.projections,
-        Some(&usage_map),
-        Some(&pack_notes),
-    )?;
-    Ok(ReadOnlyPackSnapshot {
-        skills,
-        projections: proj_report.projections,
-        incomplete_project_evidence: proj_report.incomplete_project_evidence,
-        usage_map,
-        pack_notes,
-        summaries,
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        let skills = store.get_all_skills()?;
+        let proj_report =
+            project_cmd::load_authoritative_deployment_projections_read_only(store, &skills)
+                .map_err(map_app_err)?;
+        let usage_map = usage_signals::collect_hermes_usage_for_skills(store, &skills);
+        let pack_notes = curation_notes::curation_notes_map_strict(CurationNoteScope::Pack)?;
+        let summaries = packs::summarize_packs_with_projections(
+            store,
+            &skills,
+            &proj_report.projections,
+            Some(&usage_map),
+            Some(&pack_notes),
+        )?;
+        Ok(ReadOnlyPackSnapshot {
+            skills,
+            projections: proj_report.projections,
+            incomplete_project_evidence: proj_report.incomplete_project_evidence,
+            usage_map,
+            pack_notes,
+            summaries,
+        })
     })
 }
 
 pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Result<()> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        run_packs_in_pass(args, store, json)
+    })
+}
+
+fn run_packs_in_pass(args: PacksArgs, store: &SkillStore, json: bool) -> Result<()> {
     match args.command {
         PacksCommand::List { dormant_only } => {
             let mut snapshot = load_read_only_pack_snapshot(store)?;
@@ -745,6 +753,16 @@ pub(crate) fn run_packs(args: PacksArgs, store: &SkillStore, json: bool) -> Resu
 }
 
 fn run_pack_remove_dormant(
+    store: &SkillStore,
+    pack_key: &str,
+    dry_run: bool,
+) -> Result<curation_cmd::PackRemoveDormantReport> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        run_pack_remove_dormant_in_pass(store, pack_key, dry_run)
+    })
+}
+
+fn run_pack_remove_dormant_in_pass(
     store: &SkillStore,
     pack_key: &str,
     dry_run: bool,
@@ -2212,5 +2230,148 @@ mod tests {
         assert!(dry_json["applied_actions"].as_u64().unwrap() >= 1);
         assert!(dry_json["actions"].is_array());
         assert!(dry_json["affected_skill_ids"].is_array());
+    }
+
+    #[test]
+    fn packs_list_and_remove_dormant_dry_run_probe_wsl_once_per_command_and_refresh_on_next_call() {
+        use app_lib::core::target_registry::hermes_profiles::{
+            self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+        };
+        use app_lib::core::target_registry::{DeploymentRecord, DeploymentTargetRecord, TargetKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let fx = setup_cli_fixture();
+        let repo_url = "https://github.com/acme/wsl-cli-pack.git";
+        seed_cli_skill(&fx, "s-wsl-dormant", "s-wsl-dormant", repo_url, &[], 1000);
+        seed_cli_skill(&fx, "s-wsl-inactive", "s-wsl-inactive", repo_url, &[], 1000);
+
+        // Register TWO distinct WSL Hermes instance roots so `usage_signals`
+        // and dormant destination preflight both inspect multiple WSL roots.
+        for (id, distro) in [
+            ("instance:hermes:wsl:cli-pack-a", "cli-pack-a"),
+            ("instance:hermes:wsl:cli-pack-b", "cli-pack-b"),
+        ] {
+            let root = format!(r"\\wsl.localhost\{distro}\home\u\.hermes\skills");
+            fx.store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: id.to_string(),
+                    kind: TargetKind::AgentInstance,
+                    agent_key: "hermes".to_string(),
+                    instance_key: Some(format!("wsl:{distro}")),
+                    project_id: None,
+                    display_name: format!("Hermes ({distro})"),
+                    skills_dir: root.clone(),
+                    disabled_dir: None,
+                    recursive_scan: true,
+                    sync_mode_override: Some("copy".to_string()),
+                    auto_link_identical: false,
+                    discovery_source: "wsl_manual".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+        fx.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-cli-pack-inactive".to_string(),
+                skill_id: "s-wsl-inactive".to_string(),
+                target_id: "instance:hermes:wsl:cli-pack-b".to_string(),
+                relative_path: "s-wsl-inactive".to_string(),
+                target_path: r"\\wsl.localhost\cli-pack-b\home\u\.hermes\skills\s-wsl-inactive"
+                    .to_string(),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(WslRunningProbeResult::TimedOut(
+            WSL_RUNNING_PROBE_TIMEOUT,
+        )));
+        let calls_ref = Arc::clone(&calls);
+        let state_ref = Arc::clone(&state);
+        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            state_ref.lock().unwrap().clone()
+        }));
+
+        // 1. `packs list` under TimedOut executes AT MOST 1 probe across both WSL roots.
+        run_packs(
+            PacksArgs {
+                command: PacksCommand::List {
+                    dormant_only: false,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "packs list across two WSL roots must invoke WSL probe exactly once"
+        );
+
+        // 2. Immediate back-to-back `packs list` after stub flips re-probes fresh (count = 2).
+        *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
+        run_packs(
+            PacksArgs {
+                command: PacksCommand::List {
+                    dormant_only: false,
+                },
+            },
+            &fx.store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "back-to-back packs list must re-probe fresh without reusing prior command cache"
+        );
+
+        // 3. `packs remove-dormant --dry-run` under TimedOut executes AT MOST 1 probe
+        //    across both snapshot usage collection and dormant preflight (count = 3).
+        *state.lock().unwrap() = WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT);
+        let dry1 = run_pack_remove_dormant(&fx.store, "repo:github.com/acme/wsl-cli-pack", true)
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "packs remove-dormant --dry-run must share one WSL probe across snapshot and preflight"
+        );
+        assert!(dry1
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-wsl-inactive" && s.reason == "offline_tracked_deployment"));
+        assert_eq!(
+            dry1.would_remove
+                .iter()
+                .map(|c| c.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-wsl-dormant"]
+        );
+
+        // 4. Immediate back-to-back `packs remove-dormant --dry-run` re-probes fresh (count = 4).
+        *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
+        let dry2 = run_pack_remove_dormant(&fx.store, "repo:github.com/acme/wsl-cli-pack", true)
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "back-to-back packs remove-dormant --dry-run must re-probe fresh"
+        );
+        assert!(dry2
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-wsl-inactive" && s.reason == "offline_tracked_deployment"));
     }
 }

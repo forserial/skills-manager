@@ -1034,6 +1034,14 @@ pub(crate) mod tests {
                     .stdin(Stdio::null())
                     .stdout(Stdio::inherit())
                     .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // Put the sleeper in its own process group so `kill(-sleeper_pid, SIGKILL)`
+                    // targets the sleeper's actual PGID rather than the exited parent's PGID
+                    // (`CODEX-SMA9X-R2-1`).
+                    child_cmd.process_group(0);
+                }
                 if let Some(pid_file) = std::env::var_os(PROBE_PID_FILE_ENV) {
                     child_cmd.env(PROBE_PID_FILE_ENV, pid_file);
                 }
@@ -1208,8 +1216,78 @@ pub(crate) mod tests {
 
     #[test]
     fn run_output_bounded_marks_drain_timed_out_when_descendant_holds_stdout_open() {
+        struct SleeperCleanupGuard {
+            pid_file: std::path::PathBuf,
+            cleaned_pid: Option<u32>,
+        }
+
+        impl SleeperCleanupGuard {
+            fn kill_pid(pid: u32) {
+                #[cfg(unix)]
+                {
+                    extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    const SIGKILL: i32 = 9;
+                    if let Ok(ip) = i32::try_from(pid) {
+                        // SAFETY: sleeper was placed in its own process group (`process_group(0)`);
+                        // signal both the group and direct PID for deterministic teardown.
+                        unsafe {
+                            kill(-ip, SIGKILL);
+                            kill(ip, SIGKILL);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    default_bounded_tree_kill(pid, Instant::now() + Duration::from_secs(2));
+                }
+            }
+
+            fn read_pid_with_wait(&self, limit: Duration) -> Option<u32> {
+                let until = Instant::now() + limit;
+                loop {
+                    if let Ok(raw) = std::fs::read_to_string(&self.pid_file) {
+                        if let Ok(pid) = raw.trim().parse::<u32>() {
+                            return Some(pid);
+                        }
+                    }
+                    if Instant::now() >= until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+
+            fn cleanup_and_assert_gone(&mut self) {
+                let pid = self
+                    .read_pid_with_wait(Duration::from_secs(1))
+                    .expect("inherited-pipe sleeper must write its PID receipt");
+                Self::kill_pid(pid);
+                self.cleaned_pid = Some(pid);
+                assert!(
+                    gone_within(pid, Duration::from_secs(5)),
+                    "test cleanup must terminate inherited-pipe sleeper {pid}"
+                );
+            }
+        }
+
+        impl Drop for SleeperCleanupGuard {
+            fn drop(&mut self) {
+                if self.cleaned_pid.is_none() {
+                    if let Some(pid) = self.read_pid_with_wait(Duration::from_millis(200)) {
+                        Self::kill_pid(pid);
+                    }
+                }
+            }
+        }
+
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("leaked-pipe.pid");
+        let mut sleeper_guard = SleeperCleanupGuard {
+            pid_file: pid_file.clone(),
+            cleaned_pid: None,
+        };
         let mut cmd = bounded_probe_command("inherit_open_pipe");
         cmd.env(PROBE_PID_FILE_ENV, &pid_file);
 
@@ -1228,16 +1306,7 @@ pub(crate) mod tests {
             "must share single deadline instead of blocking 60s; took {elapsed:?}"
         );
 
-        // Clean up the sleeping grandchild we spawned for the test.
-        if let Ok(pid_raw) = std::fs::read_to_string(&pid_file) {
-            if let Ok(pid) = pid_raw.trim().parse::<u32>() {
-                default_bounded_tree_kill(pid, Instant::now() + Duration::from_secs(2));
-                assert!(
-                    gone_within(pid, Duration::from_secs(5)),
-                    "test cleanup should terminate grandchild {pid}"
-                );
-            }
-        }
+        sleeper_guard.cleanup_and_assert_gone();
     }
 
     #[test]

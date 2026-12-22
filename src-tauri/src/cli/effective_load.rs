@@ -205,6 +205,15 @@ pub(crate) fn evaluate_effective_load_reports(
     args: &EffectiveLoadArgs,
     store: &SkillStore,
 ) -> anyhow::Result<Vec<EffectiveLoadReportDto>> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        evaluate_effective_load_reports_in_pass(args, store)
+    })
+}
+
+fn evaluate_effective_load_reports_in_pass(
+    args: &EffectiveLoadArgs,
+    store: &SkillStore,
+) -> anyhow::Result<Vec<EffectiveLoadReportDto>> {
     let project_id = match args.project.as_deref() {
         Some(raw) => Some(resolve_project_ref_for_effective_load(store, raw)?.id),
         None => None,
@@ -644,6 +653,112 @@ mod tests {
                 target_label: "Claude Code".to_string(),
             }),
             "targets scan --target global:claude_code"
+        );
+    }
+
+    #[test]
+    fn effective_load_include_hidden_across_multiple_wsl_surfaces_probes_once_and_refreshes_on_next_call()
+    {
+        use app_lib::core::target_registry::hermes_profiles::{
+            self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+        };
+        use app_lib::core::target_registry::{DeploymentTargetRecord, TargetKind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let tmp = TempDir::new().unwrap();
+        let store = SkillStore::new(&tmp.path().join("db.sqlite")).unwrap();
+
+        // Register two WSL instance targets (one visible, one hidden) so
+        // `--include-hidden` iterates over both via the per-surface CLI loop.
+        for (id, distro, hidden) in [
+            ("instance:hermes:wsl:el-cli-a", "el-cli-a", false),
+            ("instance:hermes:wsl:el-cli-b", "el-cli-b", true),
+        ] {
+            store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: id.to_string(),
+                    kind: TargetKind::AgentInstance,
+                    agent_key: "hermes".to_string(),
+                    instance_key: Some(format!("wsl:{distro}")),
+                    project_id: None,
+                    display_name: format!("Hermes ({distro})"),
+                    skills_dir: format!(r"\\wsl.localhost\{distro}\home\u\.hermes\skills"),
+                    disabled_dir: None,
+                    recursive_scan: true,
+                    sync_mode_override: Some("copy".to_string()),
+                    auto_link_identical: false,
+                    discovery_source: "wsl_manual".to_string(),
+                    enabled: true,
+                    hidden,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(WslRunningProbeResult::TimedOut(
+            WSL_RUNNING_PROBE_TIMEOUT,
+        )));
+        let calls_ref = Arc::clone(&calls);
+        let state_ref = Arc::clone(&state);
+        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            state_ref.lock().unwrap().clone()
+        }));
+
+        let args = EffectiveLoadArgs {
+            surface_id: None,
+            project: None,
+            include_hidden: true,
+            no_vendor_tiers: false,
+            only_issues: false,
+        };
+
+        // Pass 1: `--include-hidden` evaluates BOTH WSL surfaces using EXACTLY 1 probe.
+        let r1 = evaluate_effective_load_reports(&args, &store).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "targets effective-load --include-hidden across multiple WSL surfaces must probe once"
+        );
+        let wsl_a1 = r1
+            .iter()
+            .find(|r| r.surface_id == "wsl:el-cli-a:hermes")
+            .expect("visible WSL surface present");
+        let wsl_b1 = r1
+            .iter()
+            .find(|r| r.surface_id == "wsl:el-cli-b:hermes")
+            .expect("hidden WSL surface present");
+        assert!(wsl_a1
+            .incomplete_roots
+            .iter()
+            .any(|ir| ir.message.contains("timed out")));
+        assert!(wsl_b1
+            .incomplete_roots
+            .iter()
+            .any(|ir| ir.message.contains("timed out")));
+
+        // Pass 2: immediate back-to-back call after stub flips to Confirmed([]) re-probes fresh.
+        *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
+        let r2 = evaluate_effective_load_reports(&args, &store).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "back-to-back targets effective-load must re-probe fresh"
+        );
+        let wsl_a2 = r2
+            .iter()
+            .find(|r| r.surface_id == "wsl:el-cli-a:hermes")
+            .expect("visible WSL surface present in pass 2");
+        assert!(
+            wsl_a2
+                .incomplete_roots
+                .iter()
+                .any(|ir| ir.message.contains("currently stopped")),
+            "expected confirmed-stopped message after fresh re-probe, got: {:?}",
+            wsl_a2.incomplete_roots
         );
     }
 }
