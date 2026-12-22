@@ -610,6 +610,15 @@ struct Checks {
 }
 
 fn build_report(store: &SkillStore, checks: Option<Checks>) -> Result<HealthReport, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        build_report_in_pass(store, checks)
+    })
+}
+
+fn build_report_in_pass(
+    store: &SkillStore,
+    checks: Option<Checks>,
+) -> Result<HealthReport, AppError> {
     let skills = store.get_all_skills_strict().map_err(AppError::db)?;
     let now = Utc::now();
     let reachability = auto_round_state::repositories();
@@ -3500,5 +3509,206 @@ mod local_edits_tests {
                 .unwrap_or(0),
             0
         );
+    }
+
+    #[test]
+    fn health_report_marks_inspection_incomplete_and_never_flags_wsl_deployment_missing_on_probe_timeout()
+    {
+        use crate::core::target_registry::hermes_profiles::{
+            self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+        };
+        use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord, TargetKind};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+            WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT),
+        ));
+        let (skill, _) = insert_skill(store, "wsl-timeout-skill", "git");
+
+        let wsl_root = r"\\wsl.localhost\stopped-test-distro-sm-a9x\home\u\.freehand\skills";
+        let wsl_slot =
+            r"\\wsl.localhost\stopped-test-distro-sm-a9x\home\u\.freehand\skills\wsl-timeout-skill";
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:freehand".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "freehand".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Freehand".to_string(),
+                skills_dir: wsl_root.to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-wsl-timeout".to_string(),
+                skill_id: skill.id.clone(),
+                target_id: "global:freehand".to_string(),
+                relative_path: "wsl-timeout-skill".to_string(),
+                target_path: wsl_slot.to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: skill.content_hash.clone(),
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let report = build(store).unwrap();
+        assert!(
+            report.deployment_integrity.inspection_incomplete,
+            "timed-out WSL probe must mark deployment_integrity.inspection_incomplete"
+        );
+        assert_eq!(
+            report.deployment_integrity.missing_deployment_count, 0,
+            "timed-out WSL probe must never misclassify WSL deployments as missing on disk"
+        );
+        assert!(report.deployment_integrity.missing_deployments.is_empty());
+        assert!(
+            report
+                .deployment_integrity
+                .inspection_warnings
+                .iter()
+                .any(|w| w.contains("wsl_probe_timed_out:stopped-test-distro-sm-a9x")),
+            "expected wsl_probe_timed_out warning, got: {:?}",
+            report.deployment_integrity.inspection_warnings
+        );
+    }
+
+    #[test]
+    fn health_report_reuses_single_wsl_probe_across_multi_root_pass_and_reprobes_on_next_call() {
+        use crate::core::target_registry::hermes_profiles::{
+            self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+        };
+        use crate::core::target_registry::{
+            DeploymentRecord, DeploymentTargetRecord, OwnershipClass, TargetEntryRecord,
+            TargetKind, UserDisposition,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let lib = test_lib();
+        let store = &lib.store;
+        let (skill, _) = insert_skill(store, "wsl-pass-skill", "git");
+
+        for (id, distro) in [
+            ("global:freehand", "wsl-pass-a"),
+            ("instance:hermes:wsl:pass-b", "wsl-pass-b"),
+        ] {
+            let root = format!(r"\\wsl.localhost\{distro}\home\u\.hermes\skills");
+            store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: id.to_string(),
+                    kind: if id.starts_with("global:") {
+                        TargetKind::GlobalAgent
+                    } else {
+                        TargetKind::AgentInstance
+                    },
+                    agent_key: if id.starts_with("global:") {
+                        "freehand".to_string()
+                    } else {
+                        "hermes".to_string()
+                    },
+                    instance_key: id.strip_prefix("instance:hermes:").map(str::to_string),
+                    project_id: None,
+                    display_name: format!("WSL {distro}"),
+                    skills_dir: root.clone(),
+                    disabled_dir: None,
+                    recursive_scan: false,
+                    sync_mode_override: Some("copy".to_string()),
+                    auto_link_identical: false,
+                    discovery_source: "wsl_manual".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-{distro}"),
+                    skill_id: skill.id.clone(),
+                    target_id: id.to_string(),
+                    relative_path: "wsl-pass-skill".to_string(),
+                    target_path: format!(r"{root}\wsl-pass-skill"),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: skill.content_hash.clone(),
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            store
+                .upsert_target_entry(&TargetEntryRecord {
+                    id: format!("entry-{distro}"),
+                    target_id: id.to_string(),
+                    relative_path: "broken-item".to_string(),
+                    found_path: format!(r"{root}\broken-item"),
+                    frontmatter_name: Some("broken-item".to_string()),
+                    fingerprint: None,
+                    link_target: None,
+                    ownership_class: OwnershipClass::BrokenLink,
+                    matched_skill_id: None,
+                    owner_hint: None,
+                    user_disposition: UserDisposition::Inbox,
+                    first_seen_at: 1,
+                    last_seen_at: 1,
+                })
+                .unwrap();
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(WslRunningProbeResult::TimedOut(
+            WSL_RUNNING_PROBE_TIMEOUT,
+        )));
+        let calls_ref = Arc::clone(&calls);
+        let state_ref = Arc::clone(&state);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            state_ref.lock().unwrap().clone()
+        }));
+
+        // First health_report pass inspects multiple WSL targets (pointers + persisted entries)
+        // using EXACTLY 1 WSL probe.
+        let r1 = build(store).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "multi-target health_report pass must invoke WSL probe exactly once"
+        );
+        assert!(r1.deployment_integrity.inspection_incomplete);
+        assert!(r1
+            .deployment_integrity
+            .inspection_warnings
+            .iter()
+            .any(|w| w.contains("wsl_probe_timed_out:wsl-pass-a")));
+
+        // Immediate second health_report pass re-probes fresh and sees the updated outcome.
+        *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
+        let r2 = build(store).unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "second distinct health_report pass must re-probe fresh"
+        );
+        assert!(r2
+            .deployment_integrity
+            .inspection_warnings
+            .iter()
+            .any(|w| w.contains("wsl_distro_stopped:wsl-pass-a")));
     }
 }

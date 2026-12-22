@@ -1192,20 +1192,22 @@ fn increment_summary_class(summary: &mut TargetScanSummaryDto, class: OwnershipC
 }
 
 fn check_scan_root_non_waking(effective_root: &str) -> Result<(), String> {
-    if let Some(distro) = hermes_profiles::is_stopped_wsl_path(effective_root) {
-        return Err(format!("wsl_distro_stopped:{distro}"));
-    }
-    match skill_identity::resolve_path_non_waking(Path::new(effective_root), true, false) {
-        NonWakingPathStatus::Resolved { is_dir: true, .. } => Ok(()),
-        NonWakingPathStatus::UnavailableOffline { reason } => {
-            if let Some(distro) = target_registry::wsl_distro_from_unc_path(effective_root) {
-                Err(format!("wsl_distro_stopped:{distro}"))
-            } else {
-                Err(reason)
-            }
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if let Some(block) = hermes_profiles::check_wsl_path_block(effective_root) {
+            return Err(block.short_reason());
         }
-        _ => Err("root_inaccessible".to_string()),
-    }
+        match skill_identity::resolve_path_non_waking(Path::new(effective_root), true, false) {
+            NonWakingPathStatus::Resolved { is_dir: true, .. } => Ok(()),
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                if let Some(block) = hermes_profiles::check_wsl_path_block(effective_root) {
+                    Err(block.short_reason())
+                } else {
+                    Err(reason)
+                }
+            }
+            _ => Err("root_inaccessible".to_string()),
+        }
+    })
 }
 
 fn default_disposition_for_class(
@@ -1680,6 +1682,13 @@ pub fn scan_deployment_target_preview_internal(
     store: &SkillStore,
     target: &DeploymentTargetRecord,
 ) -> Result<TargetScanSummaryDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| scan_deployment_target_preview_in_pass(store, target))
+}
+
+fn scan_deployment_target_preview_in_pass(
+    store: &SkillStore,
+    target: &DeploymentTargetRecord,
+) -> Result<TargetScanSummaryDto, AppError> {
     let effective_skills_dir = skill_identity::effective_target_skills_dir(store, target);
     if let Err(skip_reason) = check_scan_root_non_waking(&effective_skills_dir) {
         return Ok(empty_offline_summary(target, skip_reason));
@@ -1863,21 +1872,23 @@ pub fn scan_all_deployment_targets_preview_internal(
     include_hidden: bool,
     extra_targets: &[DeploymentTargetRecord],
 ) -> Result<Vec<TargetScanSummaryDto>, AppError> {
-    let mut targets = list_deployment_targets_internal(store, None, include_hidden)?;
-    let mut known_ids: HashSet<String> = targets.iter().map(|t| t.id.clone()).collect();
-    for extra in extra_targets {
-        if (include_hidden || !extra.hidden) && known_ids.insert(extra.id.clone()) {
-            targets.push(extra.clone());
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let mut targets = list_deployment_targets_internal(store, None, include_hidden)?;
+        let mut known_ids: HashSet<String> = targets.iter().map(|t| t.id.clone()).collect();
+        for extra in extra_targets {
+            if (include_hidden || !extra.hidden) && known_ids.insert(extra.id.clone()) {
+                targets.push(extra.clone());
+            }
         }
-    }
-    let mut results = Vec::with_capacity(targets.len());
-    for target in targets {
-        if !target.enabled {
-            continue;
+        let mut results = Vec::with_capacity(targets.len());
+        for target in targets {
+            if !target.enabled {
+                continue;
+            }
+            results.push(scan_deployment_target_preview_internal(store, &target)?);
         }
-        results.push(scan_deployment_target_preview_internal(store, &target)?);
-    }
-    Ok(results)
+        Ok(results)
+    })
 }
 
 /// Strictly read-only scan of one registered `deployment_target` (`Owner Decision #2`).
@@ -1892,9 +1903,11 @@ pub fn scan_deployment_target_internal(
     store: &SkillStore,
     target_id: &str,
 ) -> Result<TargetScanSummaryDto, AppError> {
-    let lock = target_scan_lock(target_id);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    scan_deployment_target_unlocked(store, target_id, 2)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let lock = target_scan_lock(target_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        scan_deployment_target_unlocked(store, target_id, 2)
+    })
 }
 
 fn scan_deployment_target_unlocked(
@@ -2474,15 +2487,17 @@ pub fn scan_all_deployment_targets_internal(
     store: &SkillStore,
     include_hidden: bool,
 ) -> Result<Vec<TargetScanSummaryDto>, AppError> {
-    let targets = list_deployment_targets_internal(store, None, include_hidden)?;
-    let mut results = Vec::with_capacity(targets.len());
-    for target in targets {
-        if !target.enabled {
-            continue;
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let targets = list_deployment_targets_internal(store, None, include_hidden)?;
+        let mut results = Vec::with_capacity(targets.len());
+        for target in targets {
+            if !target.enabled {
+                continue;
+            }
+            results.push(scan_deployment_target_internal(store, &target.id)?);
         }
-        results.push(scan_deployment_target_internal(store, &target.id)?);
-    }
-    Ok(results)
+        Ok(results)
+    })
 }
 
 // ── Inbox listing & dispositions ──
@@ -2507,6 +2522,17 @@ fn entry_leaf_name(relative_path: &str) -> &str {
 /// List unmanaged target entries for the Inbox review queue alongside per-target
 /// summary counts of hidden bundled skills and identical library copies.
 pub fn list_inbox_items_internal(
+    store: &SkillStore,
+    target_id: Option<&str>,
+    include_bundled: bool,
+    include_ignored: bool,
+) -> Result<InboxListDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        list_inbox_items_in_pass(store, target_id, include_bundled, include_ignored)
+    })
+}
+
+fn list_inbox_items_in_pass(
     store: &SkillStore,
     target_id: Option<&str>,
     include_bundled: bool,
@@ -2866,6 +2892,17 @@ fn validate_adopt_source(
         TargetRootAccessibility::WslDistroStopped(distro) => {
             return Err(AppError::io(format!(
                 "WSL distribution '{distro}' is not running; start it before adopting this skill"
+            )));
+        }
+        TargetRootAccessibility::WslProbeTimedOut { distro, timeout } => {
+            return Err(AppError::io(format!(
+                "WSL status probe timed out after {}ms while checking distribution '{distro}'; refusing to adopt without confirming it is running",
+                timeout.as_millis()
+            )));
+        }
+        TargetRootAccessibility::WslProbeUnavailable { distro, detail } => {
+            return Err(AppError::io(format!(
+                "Could not verify whether WSL distribution '{distro}' is running ({detail}); refusing to adopt"
             )));
         }
         TargetRootAccessibility::Inaccessible => {
@@ -4427,6 +4464,16 @@ fn inspect_deployment_pointers_plan(
     target_id_filter: Option<&str>,
     dry_run: bool,
 ) -> Result<PointerInspectionPlan, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        inspect_deployment_pointers_plan_in_pass(store, target_id_filter, dry_run)
+    })
+}
+
+fn inspect_deployment_pointers_plan_in_pass(
+    store: &SkillStore,
+    target_id_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<PointerInspectionPlan, AppError> {
     let snapshot_key = target_id_filter.unwrap_or("");
     let snapshot = store
         .snapshot_deployment_targets_with_epochs(snapshot_key)
@@ -4485,11 +4532,11 @@ fn inspect_deployment_pointers_plan(
         }
 
         // Validate target root non-waking BEFORE touching any deployment path.
-        if let Some(distro) = hermes_profiles::is_stopped_wsl_path(&effective_root) {
+        if let Some(block) = hermes_profiles::check_wsl_path_block(&effective_root) {
             skipped_targets.push(SkippedReconcileTargetDto {
                 target_id: target.id.clone(),
                 display_name: target.display_name.clone(),
-                reason: format!("wsl_distro_stopped:{distro}"),
+                reason: block.short_reason(),
             });
             continue;
         }

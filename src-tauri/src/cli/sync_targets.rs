@@ -71,12 +71,25 @@ pub(crate) enum SyncTargetsCommand {
 }
 
 fn ensure_target_not_stopped_wsl(skills_dir: &str) -> anyhow::Result<()> {
-    if let TargetRootAccessibility::WslDistroStopped(distro) =
-        hermes_profiles::check_target_root_accessibility(skills_dir)
-    {
-        bail!("WSL distribution '{distro}' is not running; start it before syncing this target");
+    match hermes_profiles::check_target_root_accessibility(skills_dir) {
+        TargetRootAccessibility::WslDistroStopped(distro) => {
+            bail!(
+                "WSL distribution '{distro}' is not running; start it before syncing this target"
+            );
+        }
+        TargetRootAccessibility::WslProbeTimedOut { distro, timeout } => {
+            bail!(
+                "WSL status probe timed out after {}ms while checking distribution '{distro}'; refusing to sync without confirming it is running",
+                timeout.as_millis()
+            );
+        }
+        TargetRootAccessibility::WslProbeUnavailable { distro, detail } => {
+            bail!(
+                "Could not verify whether WSL distribution '{distro}' is running ({detail}); refusing to sync"
+            );
+        }
+        TargetRootAccessibility::Accessible | TargetRootAccessibility::Inaccessible => Ok(()),
     }
-    Ok(())
 }
 
 fn ensure_deployment_target_not_stopped_wsl(
@@ -141,6 +154,14 @@ pub(crate) fn run_sync_targets(
     store: &SkillStore,
     json: bool,
 ) -> anyhow::Result<()> {
+    hermes_profiles::with_wsl_probe_pass(|| run_sync_targets_in_pass(args, store, json))
+}
+
+fn run_sync_targets_in_pass(
+    args: SyncTargetsArgs,
+    store: &SkillStore,
+    json: bool,
+) -> anyhow::Result<()> {
     match args.command {
         SyncTargetsCommand::Status {
             deployment_id,
@@ -167,10 +188,9 @@ pub(crate) fn run_sync_targets(
                     if !target.enabled || target.hidden {
                         continue;
                     }
-                    if matches!(
-                        hermes_profiles::check_target_root_accessibility(&target.skills_dir),
-                        TargetRootAccessibility::WslDistroStopped(_)
-                    ) {
+                    if hermes_profiles::check_target_root_accessibility(&target.skills_dir)
+                        .is_wsl_blocked()
+                    {
                         continue;
                     }
                     if store.list_deployments_for_target(&target.id)?.is_empty() {

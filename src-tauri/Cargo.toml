@@ -64,7 +64,7 @@ clap = { version = "4.5", features = ["derive"] }
 junction = "2"
 # The reparse tag of a deployment, read without following it: std reports a
 # junction and a true symbolic link alike (sm-1pg.2). Already built for junction.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemServices"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_SystemServices"] }
 
 [target.'cfg(unix)'.dependencies]
 # Platform-exact open(2)/openat(2) flags (e.g. O_NOFOLLOW across Linux aarch64/arm/x86_64 and macOS).

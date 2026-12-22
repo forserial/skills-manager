@@ -83,12 +83,20 @@ fn parse_optional_scope(raw: Option<&str>) -> Result<Option<CurationNoteScope>, 
 }
 
 pub fn list_skill_packs_internal(store: &SkillStore) -> Result<Vec<PackSummaryDto>, AppError> {
-    projects_cmd::ensure_projects_reconciled_if_needed(store);
-    let skills = store.get_all_skills().map_err(AppError::db)?;
-    let proj_report =
-        projects_cmd::load_authoritative_deployment_projections_read_only(store, &skills)?;
-    packs::summarize_packs_with_projections(store, &skills, &proj_report.projections, None, None)
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        projects_cmd::ensure_projects_reconciled_if_needed(store);
+        let skills = store.get_all_skills().map_err(AppError::db)?;
+        let proj_report =
+            projects_cmd::load_authoritative_deployment_projections_read_only(store, &skills)?;
+        packs::summarize_packs_with_projections(
+            store,
+            &skills,
+            &proj_report.projections,
+            None,
+            None,
+        )
         .map_err(|err| AppError::internal(format!("{err:#}")))
+    })
 }
 
 pub fn get_hermes_usage_signals_internal(
@@ -1156,6 +1164,16 @@ pub fn remove_dormant_skills_in_pack_internal(
     resolved_pack_key: &str,
     dry_run: bool,
 ) -> Result<PackRemoveDormantReport, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        remove_dormant_skills_in_pack_in_pass(store, resolved_pack_key, dry_run)
+    })
+}
+
+fn remove_dormant_skills_in_pack_in_pass(
+    store: &SkillStore,
+    resolved_pack_key: &str,
+    dry_run: bool,
+) -> Result<PackRemoveDormantReport, AppError> {
     if dry_run {
         let all_skills = store.get_all_skills().map_err(AppError::db)?;
         let proj_report =
@@ -1430,6 +1448,24 @@ pub fn remove_dormant_skills_in_pack_internal(
 /// scan and never mark uncertain skills removable (`AGY-W10-W2-1`, `CODEX-W10-W2-1`,
 /// `AGY-W10-W2-7`, `CODEX-W10-W2-8`).
 pub fn remove_dormant_skills_in_pack_dry_run_with_snapshot(
+    store: &SkillStore,
+    resolved_pack_key: &str,
+    all_skills: &[SkillRecord],
+    projections: &[SkillDeploymentProjection],
+    incomplete_project_evidence: bool,
+) -> Result<PackRemoveDormantReport, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        remove_dormant_skills_in_pack_dry_run_with_snapshot_in_pass(
+            store,
+            resolved_pack_key,
+            all_skills,
+            projections,
+            incomplete_project_evidence,
+        )
+    })
+}
+
+fn remove_dormant_skills_in_pack_dry_run_with_snapshot_in_pass(
     store: &SkillStore,
     resolved_pack_key: &str,
     all_skills: &[SkillRecord],
@@ -3063,5 +3099,115 @@ mod tests {
             ErrorKind::Database,
             "dropped skill_tags table must classify as Database, got {db_err:?}"
         );
+    }
+
+    #[test]
+    fn remove_dormant_preserves_wsl_deployed_and_inactive_wsl_skills_while_removing_unlinked_dormant_under_probe_timeout()
+    {
+        use crate::core::target_registry::hermes_profiles::{
+            self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+        };
+        use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord, TargetKind};
+
+        let env = test_env();
+        let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+            WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT),
+        ));
+        let repo_url = "https://github.com/acme/wsl-pack.git";
+        seed_skill(&env.store, "s-active-wsl", repo_url, &[]);
+        seed_skill(&env.store, "s-inactive-wsl", repo_url, &[]);
+        seed_skill(&env.store, "s-truly-dormant", repo_url, &[]);
+
+        let wsl_root = r"\\wsl.localhost\timeout-pack-sm-a9x\home\u\.freehand\skills";
+        env.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:freehand".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "freehand".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Freehand".to_string(),
+                skills_dir: wsl_root.to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        // Active deployment on global:freehand -> must skip as "deployed".
+        env.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-active-wsl".to_string(),
+                skill_id: "s-active-wsl".to_string(),
+                target_id: "global:freehand".to_string(),
+                relative_path: "s-active-wsl".to_string(),
+                target_path: format!(r"{wsl_root}\s-active-wsl"),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Inactive (disabled) deployment on global:freehand -> preflight must fail closed as "offline_tracked_deployment".
+        env.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-inactive-wsl".to_string(),
+                skill_id: "s-inactive-wsl".to_string(),
+                target_id: "global:freehand".to_string(),
+                relative_path: "s-inactive-wsl".to_string(),
+                target_path: format!(r"{wsl_root}\s-inactive-wsl"),
+                mode: "copy".to_string(),
+                enabled: false,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        let pack_key = "repo:github.com/acme/wsl-pack";
+        let preview = remove_dormant_skills_in_pack_internal(&env.store, pack_key, true).unwrap();
+        assert!(preview.ok);
+        assert_eq!(
+            preview
+                .would_remove
+                .iter()
+                .map(|c| c.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-truly-dormant"]
+        );
+        assert!(preview
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-active-wsl" && s.reason == "deployed"));
+        assert!(preview
+            .skipped
+            .iter()
+            .any(|s| s.skill_id == "s-inactive-wsl" && s.reason == "offline_tracked_deployment"));
+
+        let applied = remove_dormant_skills_in_pack_internal(&env.store, pack_key, false).unwrap();
+        assert!(applied.ok, "unexpected errors: {:?}", applied.errors);
+        assert_eq!(
+            applied
+                .removed
+                .iter()
+                .map(|c| c.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-truly-dormant"]
+        );
+        assert!(env.store.get_skill_by_id("s-active-wsl").unwrap().is_some());
+        assert!(env.store.get_skill_by_id("s-inactive-wsl").unwrap().is_some());
+        assert!(env.store.get_skill_by_id("s-truly-dormant").unwrap().is_none());
     }
 }

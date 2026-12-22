@@ -1554,7 +1554,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Commands::Repo(args) => run_repo(args, &store, cli.json),
         Commands::Tools(args) => run_tools(args, &store, cli.json),
-        Commands::Skills(args) => run_skills(args, &store, cli.json),
+        Commands::Skills(args) => {
+            app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+                run_skills(args, &store, cli.json)
+            })
+        }
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
@@ -2902,6 +2906,16 @@ fn skill_status(store: &SkillStore, reference: &str) -> anyhow::Result<SkillStat
 }
 
 fn skill_status_with_options(
+    store: &SkillStore,
+    reference: &str,
+    all_agents: bool,
+) -> anyhow::Result<SkillStatusReport> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        skill_status_with_options_in_pass(store, reference, all_agents)
+    })
+}
+
+fn skill_status_with_options_in_pass(
     store: &SkillStore,
     reference: &str,
     all_agents: bool,
