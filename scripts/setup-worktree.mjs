@@ -22,6 +22,8 @@ const COPIED_LOCAL_FILES = [
   join('.claude', 'settings.json'),
 ];
 
+const BEADS_PULL_TIMEOUT_MS = 15_000;
+
 function isSamePath(left, right) {
   if (process.platform === 'win32') {
     return left.toLowerCase() === right.toLowerCase();
@@ -96,6 +98,21 @@ function installFrontendDependencies(worktreePath) {
   }
 }
 
+function pullBeadsBestEffort(worktreePath) {
+  // Best-effort refresh from the shared Dolt remote; missing `bd`, a stopped
+  // server, or offline runs must never block worktree creation.
+  try {
+    spawnSync('bd', ['dolt', 'pull'], {
+      cwd: worktreePath,
+      timeout: BEADS_PULL_TIMEOUT_MS,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } catch {
+    // Intentionally ignored so worktree setup remains non-fatal.
+  }
+}
+
 const rawRootPath = process.env.ORCA_ROOT_PATH?.trim();
 if (!rawRootPath) process.exit(0);
 
@@ -112,3 +129,4 @@ for (const relFile of COPIED_LOCAL_FILES) {
 }
 
 installFrontendDependencies(worktreePath);
+pullBeadsBestEffort(worktreePath);

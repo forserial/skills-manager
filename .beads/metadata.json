@@ -3,5 +3,7 @@
   "backend": "dolt",
   "dolt_mode": "server",
   "dolt_database": "sm",
-  "project_id": "543405f8-4daa-4c78-9592-f1139b52b6e8"
+  "project_id": "543405f8-4daa-4c78-9592-f1139b52b6e8",
+  "global_dolt_database": "beads_global",
+  "global_project_id": "00000000-0000-0000-0000-000000000000"
 }

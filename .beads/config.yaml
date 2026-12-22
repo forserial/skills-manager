@@ -72,9 +72,10 @@
 # - github.token    → use GITHUB_TOKEN env var instead
 
 sync:
-    remote: "git+https://github.com/forserial/skills-manager.git"
+  remote: "git+https://github.com/forserial/skills-manager.git"
 
-dolt.port: 13307
+dolt:
+  shared-server: true
 
 no-git-ops: false
 

@@ -62,8 +62,10 @@ dolt-pprof/
 # Corrupt backup directories (created by bd doctor --fix recovery)
 *.corrupt.backup/
 
-# Backup data (auto-exported JSONL, local-only)
+# Backup data (auto-exported JSONL and machine-local Dolt backup config/state)
 backup/
+dolt-backup.json
+dolt-backup-state.json
 
 # Per-project environment file (Dolt connection config, GH#2520)
 .env
