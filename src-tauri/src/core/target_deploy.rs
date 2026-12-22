@@ -1136,12 +1136,17 @@ pub fn batch_deploy_to_target_with_projected_releases(
 pub fn list_target_deploy_descriptors(
     store: &SkillStore,
 ) -> Result<Vec<TargetDeployDescriptorDto>, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| list_target_deploy_descriptors_in_pass(store))
+}
+
+fn list_target_deploy_descriptors_in_pass(
+    store: &SkillStore,
+) -> Result<Vec<TargetDeployDescriptorDto>, AppError> {
     let targets = store.list_deployment_targets().map_err(AppError::db)?;
     let tool_settings = store
         .in_read_transaction(tool_adapters::GlobalToolSettingsSnapshot::read_in_conn)
         .map_err(AppError::db)?;
     let configured_mode = store.get_setting("sync_mode").map_err(AppError::db)?;
-    let mut cached_running_wsl: Option<hermes_profiles::WslRunningProbeResult> = None;
 
     let mut out = Vec::with_capacity(targets.len());
     for target in &targets {
@@ -1181,8 +1186,7 @@ pub fn list_target_deploy_descriptors(
         } else if is_wsl {
             let distro = target_registry::wsl_distro_from_unc_path(&effective_skills_dir)
                 .unwrap_or_else(|| "wsl".to_string());
-            let running_status = cached_running_wsl
-                .get_or_insert_with(hermes_profiles::probe_running_wsl_distros);
+            let running_status = hermes_profiles::probe_running_wsl_distros();
             match running_status {
                 hermes_profiles::WslRunningProbeResult::TimedOut(timeout) => (
                     "unknown".to_string(),
@@ -9349,21 +9353,13 @@ mod tests {
 
     #[test]
     fn list_target_deploy_descriptors_reports_unknown_when_wsl_probe_times_out() {
-        struct ResetProbe;
-        impl Drop for ResetProbe {
-            fn drop(&mut self) {
-                hermes_profiles::set_test_running_wsl_probe_result(None);
-            }
-        }
-        hermes_profiles::set_test_running_wsl_probe_result(Some(
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
             hermes_profiles::WslRunningProbeResult::TimedOut(
                 hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
             ),
         ));
-        let _guard = ResetProbe;
-
-        let scratch = central_repo::Scratch::new();
-        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
         store
             .upsert_deployment_target(&DeploymentTargetRecord {
                 id: "instance:hermes:wsl:timeout-sm-a9x".to_string(),

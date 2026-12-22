@@ -2906,6 +2906,16 @@ fn skill_status_with_options(
     reference: &str,
     all_agents: bool,
 ) -> anyhow::Result<SkillStatusReport> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        skill_status_with_options_in_pass(store, reference, all_agents)
+    })
+}
+
+fn skill_status_with_options_in_pass(
+    store: &SkillStore,
+    reference: &str,
+    all_agents: bool,
+) -> anyhow::Result<SkillStatusReport> {
     let skill = resolve_skill(store, reference)?;
     let summary = build_skill_summary_read_only(store, &skill)?;
     let targets = store.get_targets_for_skill(&skill.id)?;

@@ -83,12 +83,20 @@ fn parse_optional_scope(raw: Option<&str>) -> Result<Option<CurationNoteScope>, 
 }
 
 pub fn list_skill_packs_internal(store: &SkillStore) -> Result<Vec<PackSummaryDto>, AppError> {
-    projects_cmd::ensure_projects_reconciled_if_needed(store);
-    let skills = store.get_all_skills().map_err(AppError::db)?;
-    let proj_report =
-        projects_cmd::load_authoritative_deployment_projections_read_only(store, &skills)?;
-    packs::summarize_packs_with_projections(store, &skills, &proj_report.projections, None, None)
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        projects_cmd::ensure_projects_reconciled_if_needed(store);
+        let skills = store.get_all_skills().map_err(AppError::db)?;
+        let proj_report =
+            projects_cmd::load_authoritative_deployment_projections_read_only(store, &skills)?;
+        packs::summarize_packs_with_projections(
+            store,
+            &skills,
+            &proj_report.projections,
+            None,
+            None,
+        )
         .map_err(|err| AppError::internal(format!("{err:#}")))
+    })
 }
 
 pub fn get_hermes_usage_signals_internal(
@@ -1156,6 +1164,16 @@ pub fn remove_dormant_skills_in_pack_internal(
     resolved_pack_key: &str,
     dry_run: bool,
 ) -> Result<PackRemoveDormantReport, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        remove_dormant_skills_in_pack_in_pass(store, resolved_pack_key, dry_run)
+    })
+}
+
+fn remove_dormant_skills_in_pack_in_pass(
+    store: &SkillStore,
+    resolved_pack_key: &str,
+    dry_run: bool,
+) -> Result<PackRemoveDormantReport, AppError> {
     if dry_run {
         let all_skills = store.get_all_skills().map_err(AppError::db)?;
         let proj_report =
@@ -1430,6 +1448,24 @@ pub fn remove_dormant_skills_in_pack_internal(
 /// scan and never mark uncertain skills removable (`AGY-W10-W2-1`, `CODEX-W10-W2-1`,
 /// `AGY-W10-W2-7`, `CODEX-W10-W2-8`).
 pub fn remove_dormant_skills_in_pack_dry_run_with_snapshot(
+    store: &SkillStore,
+    resolved_pack_key: &str,
+    all_skills: &[SkillRecord],
+    projections: &[SkillDeploymentProjection],
+    incomplete_project_evidence: bool,
+) -> Result<PackRemoveDormantReport, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        remove_dormant_skills_in_pack_dry_run_with_snapshot_in_pass(
+            store,
+            resolved_pack_key,
+            all_skills,
+            projections,
+            incomplete_project_evidence,
+        )
+    })
+}
+
+fn remove_dormant_skills_in_pack_dry_run_with_snapshot_in_pass(
     store: &SkillStore,
     resolved_pack_key: &str,
     all_skills: &[SkillRecord],
@@ -3073,18 +3109,10 @@ mod tests {
         };
         use crate::core::target_registry::{DeploymentRecord, DeploymentTargetRecord, TargetKind};
 
-        struct ResetProbe;
-        impl Drop for ResetProbe {
-            fn drop(&mut self) {
-                hermes_profiles::set_test_running_wsl_probe_result(None);
-            }
-        }
-        hermes_profiles::set_test_running_wsl_probe_result(Some(WslRunningProbeResult::TimedOut(
-            WSL_RUNNING_PROBE_TIMEOUT,
-        )));
-        let _guard = ResetProbe;
-
         let env = test_env();
+        let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+            WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT),
+        ));
         let repo_url = "https://github.com/acme/wsl-pack.git";
         seed_skill(&env.store, "s-active-wsl", repo_url, &[]);
         seed_skill(&env.store, "s-inactive-wsl", repo_url, &[]);

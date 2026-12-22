@@ -74,7 +74,34 @@ pub struct ProvenanceHintDto {
 pub enum TargetRootAccessibility {
     Accessible,
     WslDistroStopped(String),
+    WslProbeTimedOut { distro: String, timeout: Duration },
+    WslProbeUnavailable { distro: String, detail: String },
     Inaccessible,
+}
+
+impl TargetRootAccessibility {
+    /// True when access was refused by the non-waking WSL guard (either the
+    /// distro is confirmed stopped or the status probe timed out / failed).
+    pub fn is_wsl_blocked(&self) -> bool {
+        matches!(
+            self,
+            Self::WslDistroStopped(_)
+                | Self::WslProbeTimedOut { .. }
+                | Self::WslProbeUnavailable { .. }
+        )
+    }
+
+    fn from_wsl_block(block: WslPathAccessBlock) -> Self {
+        match block {
+            WslPathAccessBlock::DistroStopped(distro) => Self::WslDistroStopped(distro),
+            WslPathAccessBlock::ProbeTimedOut { distro, timeout } => {
+                Self::WslProbeTimedOut { distro, timeout }
+            }
+            WslPathAccessBlock::ProbeUnavailable { distro, detail } => {
+                Self::WslProbeUnavailable { distro, detail }
+            }
+        }
+    }
 }
 
 // ── RFC 1321 MD5 (pure Rust, matches Python hashlib.md5 byte-for-byte) ──
@@ -220,20 +247,17 @@ pub(crate) fn md5_hex(data: &[u8]) -> String {
 /// minutes (`sm-a9x`).
 pub const WSL_RUNNING_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
-/// Short process-wide memoization TTL for the bounded `wsl.exe` probe. Ensures
-/// one CLI pass (`health`, `skills status`, `packs remove-dormant`,
-/// `effective-load`) or burst of Tauri IPC calls spawns `wsl.exe` at most once.
-pub const WSL_RUNNING_PROBE_CACHE_TTL: Duration = Duration::from_secs(4);
-
 /// Outcome of querying currently running WSL distributions via `wsl.exe`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WslRunningProbeResult {
-    /// `wsl.exe -l --running -q` succeeded within the timeout budget and
-    /// returned the exact set of currently running distributions (possibly empty).
+    /// `wsl.exe -l --running -q` succeeded within the timeout budget with
+    /// complete, valid output and returned the exact list of currently running
+    /// distributions (possibly empty).
     Confirmed(Vec<String>),
-    /// `wsl.exe` exceeded the wall-clock timeout and was killed and reaped.
+    /// `wsl.exe` exceeded the wall-clock timeout and was terminated.
     TimedOut(Duration),
-    /// `wsl.exe` could not be started, exited non-zero, or failed to wait.
+    /// `wsl.exe` could not be started, exited non-zero, produced truncated /
+    /// incomplete / malformed output, or failed to wait.
     Unavailable(String),
 }
 
@@ -263,65 +287,215 @@ impl WslPathAccessBlock {
     }
 }
 
-#[cfg(any(windows, test))]
-struct CachedWslProbe {
-    result: WslRunningProbeResult,
-    fetched_at: std::time::Instant,
+/// Shared lazy probe cache scoped to a single logical command or refresh pass
+/// (`CODEX-SMA9X-3`).
+///
+/// The first WSL check in a pass executes at most one bounded probe (coalescing
+/// parallel worker threads under a leaf mutex) and reuses that outcome for the
+/// entire pass regardless of wall-clock duration. When the pass ends, the
+/// result is dropped so a later distinct operation never reuses a prior
+/// operation's positive `Confirmed` result after a distro stops.
+#[derive(Clone)]
+pub struct WslProbePass {
+    slot: std::sync::Arc<std::sync::Mutex<Option<WslRunningProbeResult>>>,
+    #[cfg(test)]
+    runner: Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
+    #[cfg(test)]
+    fallback_override: Option<WslRunningProbeResult>,
 }
 
-#[cfg(any(windows, test))]
-static WSL_RUNNING_PROBE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedWslProbe>>> =
-    std::sync::OnceLock::new();
+impl WslProbePass {
+    fn new_for_current_thread() -> Self {
+        Self {
+            slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            runner: TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow().clone()),
+            #[cfg(test)]
+            fallback_override: TEST_RUNNING_WSL_PROBE.with(|slot| slot.borrow().clone()),
+        }
+    }
 
-#[cfg(any(windows, test))]
-fn wsl_probe_cache() -> &'static std::sync::Mutex<Option<CachedWslProbe>> {
-    WSL_RUNNING_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(None))
-}
+    fn resolve(&self) -> WslRunningProbeResult {
+        let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+        let result = self.run_uncached();
+        *guard = Some(result.clone());
+        result
+    }
 
-/// Drop any cached `wsl.exe -l --running -q` probe result so the next query
-/// runs a fresh bounded probe.
-pub fn invalidate_wsl_running_probe_cache() {
-    #[cfg(any(windows, test))]
-    {
-        let mut cache = wsl_probe_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *cache = None;
+    fn run_uncached(&self) -> WslRunningProbeResult {
+        #[cfg(test)]
+        {
+            if let Some(ref runner) = self.runner {
+                return runner();
+            }
+            if let Some(ref result) = self.fallback_override {
+                return result.clone();
+            }
+            if let Some(result) = TEST_RUNNING_WSL_PROBE.with(|slot| slot.borrow().clone()) {
+                return result;
+            }
+            return WslRunningProbeResult::Confirmed(Vec::new());
+        }
+
+        #[cfg(not(test))]
+        run_production_wsl_running_probe()
     }
 }
 
-#[cfg(test)]
-static TEST_RUNNING_WSL_PROBE: std::sync::OnceLock<std::sync::Mutex<Option<WslRunningProbeResult>>> =
-    std::sync::OnceLock::new();
+thread_local! {
+    static ACTIVE_WSL_PROBE_PASS: std::cell::RefCell<Option<WslProbePass>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-/// Test hook overriding the list of running WSL distributions so unit tests
-/// never spawn `wsl.exe` or touch real WSL shares.
+struct ActiveWslProbePassGuard {
+    previous: Option<WslProbePass>,
+}
+
+impl Drop for ActiveWslProbePassGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_WSL_PROBE_PASS.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Run `f` inside a pass-scoped WSL probe memoization boundary.
+///
+/// Nested calls reuse the enclosing pass so a compound operation (such as
+/// `health_report`, `skills status`, `packs remove-dormant`, `effective-load`,
+/// or `skills update`) spawns `wsl.exe` at most once across all nested checks,
+/// while separate top-level operations always start fresh (`CODEX-SMA9X-3`).
+pub fn with_wsl_probe_pass<T>(f: impl FnOnce() -> T) -> T {
+    let already_active = ACTIVE_WSL_PROBE_PASS.with(|slot| slot.borrow().is_some());
+    if already_active {
+        return f();
+    }
+    let pass = WslProbePass::new_for_current_thread();
+    with_shared_wsl_probe_pass(pass, f)
+}
+
+/// Capture the current thread's active [`WslProbePass`], if any, so scoped
+/// worker threads inside the same command can share its coalesced probe slot.
+pub fn current_wsl_probe_pass() -> Option<WslProbePass> {
+    ACTIVE_WSL_PROBE_PASS.with(|slot| slot.borrow().clone())
+}
+
+/// Bind `pass` onto the current thread for the duration of `f`, restoring any
+/// previous pass on exit or panic.
+pub fn with_shared_wsl_probe_pass<T>(pass: WslProbePass, f: impl FnOnce() -> T) -> T {
+    let previous = ACTIVE_WSL_PROBE_PASS.with(|slot| slot.borrow_mut().replace(pass));
+    let _guard = ActiveWslProbePassGuard { previous };
+    f()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RUNNING_WSL_PROBE: std::cell::RefCell<Option<WslRunningProbeResult>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_WSL_PROBE_RUNNER: std::cell::RefCell<
+        Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard restoring the current thread's WSL probe override on drop
+/// (`AGY-SMA9X-1`, `CODEX-SMA9X-7`).
+#[cfg(test)]
+pub(crate) struct TestWslProbeGuard {
+    previous: Option<WslRunningProbeResult>,
+}
+
+#[cfg(test)]
+impl Drop for TestWslProbeGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        TEST_RUNNING_WSL_PROBE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Install a thread-local WSL probe override and restore the previous value on
+/// drop. Safe under parallel multi-threaded `cargo test` (`P4`).
+#[cfg(test)]
+pub(crate) fn scoped_test_running_wsl_probe(
+    result: Option<WslRunningProbeResult>,
+) -> TestWslProbeGuard {
+    let previous = TEST_RUNNING_WSL_PROBE.with(|slot| {
+        let mut cell = slot.borrow_mut();
+        std::mem::replace(&mut *cell, result)
+    });
+    TestWslProbeGuard { previous }
+}
+
+/// RAII guard restoring the current thread's injectable WSL probe runner on drop.
+#[cfg(test)]
+pub(crate) struct TestWslProbeRunnerGuard {
+    previous: Option<std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>>,
+}
+
+#[cfg(test)]
+impl Drop for TestWslProbeRunnerGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        TEST_WSL_PROBE_RUNNER.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Install a thread-local injectable probe runner exercised through the real
+/// [`WslProbePass`] memoization and pass-boundary lifecycle (`CODEX-SMA9X-3`).
+#[cfg(test)]
+pub(crate) fn scoped_test_wsl_probe_runner(
+    runner: std::sync::Arc<dyn Fn() -> WslRunningProbeResult + Send + Sync>,
+) -> TestWslProbeRunnerGuard {
+    let previous = TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow_mut().replace(runner));
+    TestWslProbeRunnerGuard { previous }
+}
+
+/// Thread-local test hook overriding the list of running WSL distributions so
+/// unit tests never spawn `wsl.exe`, never touch real WSL shares, and never
+/// race across parallel `cargo test` threads (`AGY-SMA9X-1`, `CODEX-SMA9X-7`).
 #[cfg(test)]
 pub(crate) fn set_test_running_wsl_distros(distros: Option<Vec<String>>) {
     set_test_running_wsl_probe_result(distros.map(WslRunningProbeResult::Confirmed));
 }
 
-/// Test hook overriding the full tri-state WSL probe outcome (`Confirmed`,
-/// `TimedOut`, or `Unavailable`) so unit tests can verify fail-closed handling
-/// without invoking `wsl.exe`.
+/// Thread-local test hook overriding the full tri-state WSL probe outcome.
 #[cfg(test)]
 pub(crate) fn set_test_running_wsl_probe_result(result: Option<WslRunningProbeResult>) {
-    let mut guard = TEST_RUNNING_WSL_PROBE
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *guard = result;
+    TEST_RUNNING_WSL_PROBE.with(|slot| {
+        *slot.borrow_mut() = result;
+    });
 }
 
-/// Decode `wsl.exe -l --running -q` output (handles both Windows default
-/// UTF-16LE with/without BOM and UTF-8 when `WSL_UTF8=1`).
-pub fn parse_wsl_running_output(raw: &[u8]) -> Vec<String> {
-    let is_utf16le = raw.starts_with(&[0xFF, 0xFE])
-        || (!raw.starts_with(&[0xEF, 0xBB, 0xBF])
-            && raw.len() >= 2
-            && raw.len() % 2 == 0
-            && raw.iter().skip(1).step_by(2).any(|&b| b == 0));
-    let decoded = if is_utf16le {
+fn is_likely_bomless_utf16le(raw: &[u8]) -> bool {
+    if raw.len() < 2 || raw.len() % 2 != 0 || raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return false;
+    }
+    let pairs = raw.len() / 2;
+    let mut odd_zeros = 0usize;
+    let mut has_nonzero_even = false;
+    for pair in raw.chunks_exact(2) {
+        if pair[0] != 0 {
+            has_nonzero_even = true;
+        }
+        if pair[1] == 0 {
+            odd_zeros += 1;
+        }
+    }
+    has_nonzero_even && odd_zeros * 2 >= pairs
+}
+
+/// Lossily decode UTF-16LE or UTF-8 `wsl.exe` diagnostic text (such as stderr),
+/// stripping BOMs and NUL bytes so error messages never leak `\0` (`AGY-SMA9X-3`).
+#[cfg(any(windows, test))]
+pub(crate) fn decode_wsl_text_lossy(raw: &[u8]) -> String {
+    let decoded = if raw.starts_with(&[0xFF, 0xFE]) || is_likely_bomless_utf16le(raw) {
         let start = if raw.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
         let units: Vec<u16> = raw[start..]
             .chunks_exact(2)
@@ -329,16 +503,118 @@ pub fn parse_wsl_running_output(raw: &[u8]) -> Vec<String> {
             .collect();
         String::from_utf16_lossy(&units)
     } else {
-        String::from_utf8_lossy(raw).into_owned()
+        let start = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
+        String::from_utf8_lossy(&raw[start..]).into_owned()
     };
 
     decoded
         .trim_start_matches('\u{feff}')
-        .lines()
-        .map(|line| line.trim().trim_matches('\0'))
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
+        .replace('\0', "")
+        .trim()
+        .to_string()
+}
+
+/// Strictly decode `wsl.exe -l --running -q` stdout (handles Windows UTF-16LE
+/// with/without BOM and UTF-8 with/without BOM). Rejects odd-length UTF-16LE,
+/// invalid UTF-8/UTF-16 sequences, and unexpected interior NULs (`AGY-SMA9X-4`,
+/// `CODEX-SMA9X-5`).
+pub(crate) fn parse_wsl_running_output_strict(raw: &[u8]) -> std::result::Result<Vec<String>, String> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let decoded = if raw.starts_with(&[0xFF, 0xFE]) {
+        let body = &raw[2..];
+        if body.len() % 2 != 0 {
+            return Err("truncated or odd-length UTF-16LE WSL output".to_string());
+        }
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| "invalid UTF-16LE sequence in WSL output".to_string())?
+    } else if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        std::str::from_utf8(&raw[3..])
+            .map_err(|_| "invalid UTF-8 sequence in WSL output".to_string())?
+            .to_string()
+    } else if is_likely_bomless_utf16le(raw) {
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| "invalid UTF-16LE sequence in WSL output".to_string())?
+    } else {
+        std::str::from_utf8(raw)
+            .map_err(|_| "invalid UTF-8 sequence in WSL output".to_string())?
+            .to_string()
+    };
+
+    let mut out = Vec::new();
+    for raw_line in decoded.trim_start_matches('\u{feff}').lines() {
+        let trimmed = raw_line.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains('\0') {
+            return Err("unexpected interior NUL byte in WSL distro line".to_string());
+        }
+        out.push(trimmed.to_string());
+    }
+    Ok(out)
+}
+
+/// Decode `wsl.exe -l --running -q` output (handles both Windows default
+/// UTF-16LE with/without BOM and UTF-8 when `WSL_UTF8=1`).
+pub fn parse_wsl_running_output(raw: &[u8]) -> Vec<String> {
+    parse_wsl_running_output_strict(raw).unwrap_or_default()
+}
+
+/// Validate a [`process::BoundedOutput`] from `wsl.exe -l --running -q`,
+/// failing closed with [`WslRunningProbeResult::Unavailable`] on truncation,
+/// reader I/O errors, drain timeout, non-zero exit, or malformed output
+/// (`CODEX-SMA9X-5`, `AGY-SMA9X-2`, `AGY-SMA9X-3`).
+#[cfg(any(windows, test))]
+pub(crate) fn interpret_wsl_running_probe_output(
+    out: process::BoundedOutput,
+) -> WslRunningProbeResult {
+    if !out.status.success() {
+        let stderr = decode_wsl_text_lossy(&out.stderr);
+        let detail = if stderr.is_empty() {
+            format!("wsl.exe exited with status {}", out.status)
+        } else {
+            format!("wsl.exe exited with status {}: {stderr}", out.status)
+        };
+        log::warn!("WSL running-distro probe failed: {detail}");
+        return WslRunningProbeResult::Unavailable(detail);
+    }
+
+    if out.drain_timed_out {
+        let detail = "wsl.exe exited but stdout did not close before deadline".to_string();
+        log::warn!("WSL running-distro probe incomplete: {detail}");
+        return WslRunningProbeResult::Unavailable(detail);
+    }
+    if let Some(io_err) = out.stdout_io_error {
+        let detail = format!("failed reading wsl.exe stdout: {io_err}");
+        log::warn!("WSL running-distro probe incomplete: {detail}");
+        return WslRunningProbeResult::Unavailable(detail);
+    }
+    if out.stdout_truncated {
+        let detail = "wsl.exe stdout exceeded capture limit; refusing partial distro list".to_string();
+        log::warn!("WSL running-distro probe truncated: {detail}");
+        return WslRunningProbeResult::Unavailable(detail);
+    }
+
+    match parse_wsl_running_output_strict(&out.stdout) {
+        Ok(distros) => WslRunningProbeResult::Confirmed(distros),
+        Err(detail) => {
+            log::warn!("WSL running-distro probe output malformed: {detail}");
+            WslRunningProbeResult::Unavailable(detail)
+        }
+    }
 }
 
 /// Execute a prepared `wsl.exe` (or test stub) command under `timeout`,
@@ -348,20 +624,17 @@ pub(crate) fn run_wsl_running_probe_command(
     cmd: std::process::Command,
     timeout: Duration,
 ) -> WslRunningProbeResult {
-    match process::run_output_bounded(cmd, timeout) {
-        Ok(out) if out.status.success() => {
-            WslRunningProbeResult::Confirmed(parse_wsl_running_output(&out.stdout))
-        }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let detail = if stderr.is_empty() {
-                format!("wsl.exe exited with status {}", out.status)
-            } else {
-                format!("wsl.exe exited with status {}: {stderr}", out.status)
-            };
-            log::warn!("WSL running-distro probe failed: {detail}");
-            WslRunningProbeResult::Unavailable(detail)
-        }
+    run_wsl_running_probe_command_with_cap(cmd, timeout, process::BOUNDED_STDOUT_CAP)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn run_wsl_running_probe_command_with_cap(
+    cmd: std::process::Command,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> WslRunningProbeResult {
+    match process::run_output_bounded_with_cap(cmd, timeout, stdout_cap) {
+        Ok(out) => interpret_wsl_running_probe_output(out),
         Err(process::ProcessError::TimedOut(elapsed)) => {
             log::warn!(
                 "WSL running-distro probe timed out after {}ms; failing closed",
@@ -376,71 +649,43 @@ pub(crate) fn run_wsl_running_probe_command(
     }
 }
 
-/// Memoize a probe result inside `cache_mutex` for `ttl` using `clock`.
-///
-/// Holding this leaf mutex across the bounded probe also collapses concurrent
-/// cold callers (e.g., parallel IPC calls) into a single child invocation, and
-/// caching `TimedOut`/`Unavailable` for the short TTL prevents repeated multi-
-/// second stalls within the same CLI pass.
-#[cfg(any(windows, test))]
-fn probe_running_wsl_distros_cached_with<C, F>(
-    cache_mutex: &std::sync::Mutex<Option<CachedWslProbe>>,
-    ttl: Duration,
-    clock: C,
-    runner: F,
-) -> WslRunningProbeResult
-where
-    C: Fn() -> std::time::Instant,
-    F: FnOnce() -> WslRunningProbeResult,
-{
-    let mut cache = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
-    let before = clock();
-    if let Some(entry) = cache.as_ref() {
-        if before.saturating_duration_since(entry.fetched_at) < ttl {
-            return entry.result.clone();
-        }
-    }
-    let result = runner();
-    *cache = Some(CachedWslProbe {
-        result: result.clone(),
-        fetched_at: clock(),
-    });
-    result
-}
-
-/// Query currently running WSL distributions with a strict bounded timeout and
-/// short-TTL in-process memoization, distinguishing confirmed results from
-/// timeout or probe unavailability.
-pub fn probe_running_wsl_distros() -> WslRunningProbeResult {
-    #[cfg(test)]
+#[cfg(not(test))]
+fn run_production_wsl_running_probe() -> WslRunningProbeResult {
+    #[cfg(windows)]
     {
-        let guard = TEST_RUNNING_WSL_PROBE
-            .get_or_init(|| std::sync::Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        return guard
-            .clone()
-            .unwrap_or_else(|| WslRunningProbeResult::Confirmed(Vec::new()));
+        let mut cmd = process::hidden_command("wsl.exe");
+        cmd.env("WSL_UTF8", "1").args(["-l", "--running", "-q"]);
+        run_wsl_running_probe_command(cmd, WSL_RUNNING_PROBE_TIMEOUT)
     }
 
-    #[cfg(all(windows, not(test)))]
-    {
-        probe_running_wsl_distros_cached_with(
-            wsl_probe_cache(),
-            WSL_RUNNING_PROBE_CACHE_TTL,
-            std::time::Instant::now,
-            || {
-                let mut cmd = process::hidden_command("wsl.exe");
-                cmd.env("WSL_UTF8", "1").args(["-l", "--running", "-q"]);
-                run_wsl_running_probe_command(cmd, WSL_RUNNING_PROBE_TIMEOUT)
-            },
-        )
-    }
-
-    #[cfg(all(not(windows), not(test)))]
+    #[cfg(not(windows))]
     {
         WslRunningProbeResult::Confirmed(Vec::new())
     }
+}
+
+/// Query currently running WSL distributions with a strict bounded timeout.
+///
+/// Inside [`with_wsl_probe_pass`], reuses the pass's single lazy probe result
+/// for the entire command/refresh. Outside a pass, performs a fresh single
+/// probe without leaking cached positive state across distinct operations.
+pub fn probe_running_wsl_distros() -> WslRunningProbeResult {
+    if let Some(pass) = current_wsl_probe_pass() {
+        return pass.resolve();
+    }
+
+    #[cfg(test)]
+    {
+        if let Some(runner) = TEST_WSL_PROBE_RUNNER.with(|slot| slot.borrow().clone()) {
+            return runner();
+        }
+        return TEST_RUNNING_WSL_PROBE
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(|| WslRunningProbeResult::Confirmed(Vec::new()));
+    }
+
+    #[cfg(not(test))]
+    run_production_wsl_running_probe()
 }
 
 /// List currently running WSL distributions without starting any stopped distro.
@@ -522,34 +767,35 @@ pub fn ensure_wsl_path_running(path: &str) -> Result<()> {
 
 /// Check whether `skills_dir` can be read right now without waking a dormant WSL
 /// distribution. Always validates component-by-component via the non-waking
-/// resolver before issuing any directory read.
+/// resolver before issuing any directory read, and preserves the tri-state WSL
+/// block reason (`CODEX-SMA9X-6`).
 pub fn check_target_root_accessibility(skills_dir: &str) -> TargetRootAccessibility {
-    if let Some(distro) = wsl_distro_from_unc_path(skills_dir) {
-        if !is_wsl_distro_running(&distro) {
-            return TargetRootAccessibility::WslDistroStopped(distro);
+    with_wsl_probe_pass(|| {
+        if let Some(block) = check_wsl_path_block(skills_dir) {
+            return TargetRootAccessibility::from_wsl_block(block);
         }
-    }
-    match skill_identity::resolve_path_non_waking(Path::new(skills_dir), true, false) {
-        NonWakingPathStatus::Resolved {
-            resolved_path,
-            is_dir: true,
-            ..
-        } => {
-            if std::fs::read_dir(&resolved_path).is_ok() {
-                TargetRootAccessibility::Accessible
-            } else {
-                TargetRootAccessibility::Inaccessible
+        match skill_identity::resolve_path_non_waking(Path::new(skills_dir), true, false) {
+            NonWakingPathStatus::Resolved {
+                resolved_path,
+                is_dir: true,
+                ..
+            } => {
+                if std::fs::read_dir(&resolved_path).is_ok() {
+                    TargetRootAccessibility::Accessible
+                } else {
+                    TargetRootAccessibility::Inaccessible
+                }
             }
-        }
-        NonWakingPathStatus::UnavailableOffline { .. } => {
-            if let Some(distro) = wsl_distro_from_unc_path(skills_dir) {
-                TargetRootAccessibility::WslDistroStopped(distro)
-            } else {
-                TargetRootAccessibility::Inaccessible
+            NonWakingPathStatus::UnavailableOffline { .. } => {
+                if let Some(block) = check_wsl_path_block(skills_dir) {
+                    TargetRootAccessibility::from_wsl_block(block)
+                } else {
+                    TargetRootAccessibility::Inaccessible
+                }
             }
+            _ => TargetRootAccessibility::Inaccessible,
         }
-        _ => TargetRootAccessibility::Inaccessible,
-    }
+    })
 }
 
 // ── Hermes home root & named profile auto-discovery ──
@@ -2530,128 +2776,321 @@ not valid json
             utf16_no_bom.extend_from_slice(&ch.to_le_bytes());
         }
         assert_eq!(
-            parse_wsl_running_output(&utf16_no_bom),
+            parse_wsl_running_output_strict(&utf16_no_bom).unwrap(),
             vec!["Ubuntu-24.04".to_string(), "openclaw".to_string()]
         );
 
-        let utf8_with_bom_and_nuls = b"\xEF\xBB\xBFopenclaw\0\r\n\r\nfreehand\0\n";
+        let utf8_with_bom_and_nuls = b"\xEF\xBB\xBF\0 openclaw \0\r\n\r\nfreehand\0\n";
         assert_eq!(
-            parse_wsl_running_output(utf8_with_bom_and_nuls),
+            parse_wsl_running_output_strict(utf8_with_bom_and_nuls).unwrap(),
             vec!["openclaw".to_string(), "freehand".to_string()]
         );
+
+        // Even-length un-BOMed UTF-8 with an isolated trailing NUL at an odd offset
+        // must NOT be misclassified as UTF-16LE mojibake (`AGY-SMA9X-4`).
+        let utf8_even_odd_nul = b"opencla\0\r\n";
+        assert_eq!(
+            parse_wsl_running_output_strict(utf8_even_odd_nul).unwrap(),
+            vec!["opencla".to_string()]
+        );
+
+        // Interior NUL inside a distro name, odd-length UTF-16LE, and invalid UTF-8
+        // MUST fail closed (`Err`) rather than returning partial/mojibake names.
+        assert!(parse_wsl_running_output_strict(b"open\0claw\r\n").is_err());
+        assert!(parse_wsl_running_output_strict(b"\xFF\xFE\x00").is_err());
+        assert!(parse_wsl_running_output_strict(b"\x80\x81\x82").is_err());
+
+        // Legitimate empty 0-byte clean EOF remains Confirmed([]) (empty Vec).
+        assert_eq!(parse_wsl_running_output_strict(b"").unwrap(), Vec::<String>::new());
+
+        // UTF-16LE stderr decodes cleanly with zero embedded NUL bytes (`AGY-SMA9X-3`).
+        let mut utf16_err = vec![0xFFu8, 0xFE];
+        for ch in "WslService unavailable\r\n".encode_utf16() {
+            utf16_err.extend_from_slice(&ch.to_le_bytes());
+        }
+        let decoded_err = decode_wsl_text_lossy(&utf16_err);
+        assert_eq!(decoded_err, "WslService unavailable");
+        assert!(!decoded_err.contains('\0'));
     }
 
     #[test]
-    fn probe_running_wsl_distros_memoizes_within_ttl_and_refreshes_after_expiry_or_reset() {
+    fn interpret_wsl_running_probe_output_rejects_truncation_mid_name_split_io_error_and_drain_timeout()
+    {
+        #[cfg(windows)]
+        let ok_status = process::tests::shell("exit /b 0").status().unwrap();
+        #[cfg(not(windows))]
+        let ok_status = process::tests::shell("exit 0").status().unwrap();
+
+        // 1. Legitimate empty 0-byte clean EOF -> Confirmed([]).
+        let empty = interpret_wsl_running_probe_output(process::BoundedOutput {
+            status: ok_status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stdout_io_error: None,
+            drain_timed_out: false,
+        });
+        assert_eq!(empty, WslRunningProbeResult::Confirmed(Vec::new()));
+
+        // 2. Truncated output sliced mid-name (`Ubuntu-24.04` -> `Ubuntu`) MUST
+        //    return Unavailable, NEVER Confirmed(["Ubuntu"]) (`CODEX-SMA9X-5`, `AGY-SMA9X-2`).
+        let mut sliced = Vec::with_capacity(262_144);
+        while sliced.len() + 6 <= 262_138 {
+            sliced.extend_from_slice(b"alpha\n");
+        }
+        while sliced.len() < 262_138 {
+            sliced.push(b'\n');
+        }
+        sliced.extend_from_slice(b"Ubuntu");
+        assert_eq!(sliced.len(), 262_144);
+        let truncated = interpret_wsl_running_probe_output(process::BoundedOutput {
+            status: ok_status,
+            stdout: sliced,
+            stderr: Vec::new(),
+            stdout_truncated: true,
+            stdout_io_error: None,
+            drain_timed_out: false,
+        });
+        assert!(
+            matches!(truncated, WslRunningProbeResult::Unavailable(ref m) if m.contains("exceeded capture limit")),
+            "truncated stdout must return Unavailable, got {truncated:?}"
+        );
+
+        // 3. Reader I/O error -> Unavailable.
+        let io_err = interpret_wsl_running_probe_output(process::BoundedOutput {
+            status: ok_status,
+            stdout: b"openclaw\n".to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stdout_io_error: Some("broken pipe".to_string()),
+            drain_timed_out: false,
+        });
+        assert!(
+            matches!(io_err, WslRunningProbeResult::Unavailable(ref m) if m.contains("broken pipe")),
+            "stdout I/O error must return Unavailable, got {io_err:?}"
+        );
+
+        // 4. Parent exited 0 while descendant held stdout open past deadline -> Unavailable.
+        let drain_timeout = interpret_wsl_running_probe_output(process::BoundedOutput {
+            status: ok_status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stdout_io_error: None,
+            drain_timed_out: true,
+        });
+        assert!(
+            matches!(drain_timeout, WslRunningProbeResult::Unavailable(ref m) if m.contains("did not close")),
+            "drain timeout must return Unavailable, got {drain_timeout:?}"
+        );
+
+        // 5. Non-zero exit with UTF-16LE stderr produces clean NUL-free Unavailable detail.
+        #[cfg(windows)]
+        let fail_status = process::tests::shell("exit /b 1").status().unwrap();
+        #[cfg(not(windows))]
+        let fail_status = process::tests::shell("exit 1").status().unwrap();
+        let mut utf16_stderr = vec![0xFFu8, 0xFE];
+        for ch in "Access denied\r\n".encode_utf16() {
+            utf16_stderr.extend_from_slice(&ch.to_le_bytes());
+        }
+        let failed = interpret_wsl_running_probe_output(process::BoundedOutput {
+            status: fail_status,
+            stdout: Vec::new(),
+            stderr: utf16_stderr,
+            stdout_truncated: false,
+            stdout_io_error: None,
+            drain_timed_out: false,
+        });
+        match failed {
+            WslRunningProbeResult::Unavailable(detail) => {
+                assert!(detail.contains("Access denied"), "got: {detail}");
+                assert!(!detail.contains('\0'), "stderr leaked NUL bytes: {detail:?}");
+            }
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wsl_probe_pass_reuses_single_probe_past_four_seconds_and_reprobes_fresh_on_next_operation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
         use std::time::Instant;
 
-        let cache: Mutex<Option<CachedWslProbe>> = Mutex::new(None);
-        let ttl = Duration::from_secs(4);
-        let base = Instant::now();
-        let clock_now = Mutex::new(base);
-        let calls = AtomicUsize::new(0);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(WslRunningProbeResult::Confirmed(vec![
+            "openclaw".to_string(),
+        ])));
+        let logical_clock = Arc::new(Mutex::new(Instant::now()));
 
-        let run_once = |result: WslRunningProbeResult| {
-            probe_running_wsl_distros_cached_with(
-                &cache,
-                ttl,
-                || *clock_now.lock().unwrap(),
-                || {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    result
-                },
-            )
-        };
+        let calls_ref = Arc::clone(&calls);
+        let state_ref = Arc::clone(&state);
+        let _runner_guard = scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            state_ref.lock().unwrap().clone()
+        }));
 
-        // 1. Cold call populates cache (count = 1).
-        let first = run_once(WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()]));
+        let wsl_path = r"\\wsl.localhost\openclaw\home\u\.hermes\skills";
+
+        // Pass 1: multiple checks + nested `with_wsl_probe_pass` + advancing the
+        // logical clock > 4 seconds mid-pass MUST execute the runner EXACTLY ONCE.
+        with_wsl_probe_pass(|| {
+            assert_eq!(check_wsl_path_block(wsl_path), None);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            *logical_clock.lock().unwrap() += Duration::from_secs(10);
+            *state.lock().unwrap() = WslRunningProbeResult::Confirmed(Vec::new());
+
+            with_wsl_probe_pass(|| {
+                assert_eq!(check_wsl_path_block(wsl_path), None);
+                assert!(is_wsl_distro_running("openclaw"));
+            });
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "single pass must not re-probe mid-pass even past 4 seconds"
+            );
+        });
+
+        // Immediate back-to-back Pass 2 (0ms gap) after distro stopped MUST
+        // re-probe cleanly and refuse the share (zero stale positive reuse!).
+        with_wsl_probe_pass(|| {
+            assert_eq!(
+                check_wsl_path_block(wsl_path),
+                Some(WslPathAccessBlock::DistroStopped("openclaw".to_string()))
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        });
+
+        // Immediate Pass 3 with TimedOut also probes once and caches TimedOut within the pass.
+        *state.lock().unwrap() = WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT);
+        with_wsl_probe_pass(|| {
+            assert!(matches!(
+                check_wsl_path_block(wsl_path),
+                Some(WslPathAccessBlock::ProbeTimedOut { .. })
+            ));
+            assert!(matches!(
+                check_target_root_accessibility(wsl_path),
+                TargetRootAccessibility::WslProbeTimedOut { .. }
+            ));
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    #[test]
+    fn scoped_test_wsl_probe_overrides_are_isolated_across_parallel_threads() {
+        use std::sync::{Arc, Barrier};
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let t1 = std::thread::spawn(move || {
+            let _guard = scoped_test_running_wsl_probe(Some(WslRunningProbeResult::Confirmed(
+                vec!["openclaw".to_string()],
+            )));
+            b1.wait();
+            assert_eq!(
+                probe_running_wsl_distros(),
+                WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()])
+            );
+            assert!(is_wsl_distro_running("openclaw"));
+            b1.wait();
+        });
+
+        let t2 = std::thread::spawn(move || {
+            let _guard = scoped_test_running_wsl_probe(Some(WslRunningProbeResult::TimedOut(
+                WSL_RUNNING_PROBE_TIMEOUT,
+            )));
+            b2.wait();
+            assert_eq!(
+                probe_running_wsl_distros(),
+                WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT)
+            );
+            assert!(!is_wsl_distro_running("openclaw"));
+            b2.wait();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        // Current thread remained completely unaffected.
         assert_eq!(
-            first,
-            WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()])
+            probe_running_wsl_distros(),
+            WslRunningProbeResult::Confirmed(Vec::new())
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // 2. Repeated calls before TTL expiry (including ttl - 1ms) reuse cache (count stays 1).
-        *clock_now.lock().unwrap() = base + Duration::from_millis(3_999);
-        let cached = run_once(WslRunningProbeResult::Confirmed(vec!["different".to_string()]));
-        assert_eq!(
-            cached,
-            WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()])
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // 3. At exact TTL boundary (base + 4s), cache expires and refreshes with TimedOut (count = 2).
-        *clock_now.lock().unwrap() = base + ttl;
-        let timed_out = run_once(WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT));
-        assert_eq!(
-            timed_out,
-            WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // 4. TimedOut is also memoized within the TTL window so bursts do not stall repeatedly.
-        *clock_now.lock().unwrap() = base + ttl + Duration::from_millis(1_500);
-        let cached_timeout = run_once(WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()]));
-        assert_eq!(
-            cached_timeout,
-            WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT)
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-
-        // 5. Explicit cache clear forces immediate refresh on next call (count = 3).
-        *cache.lock().unwrap() = None;
-        let refreshed = run_once(WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()]));
-        assert_eq!(
-            refreshed,
-            WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()])
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]
     fn timed_out_wsl_probe_fails_closed_for_wsl_paths_and_leaves_local_paths_allowed() {
-        struct ResetProbe;
-        impl Drop for ResetProbe {
-            fn drop(&mut self) {
-                set_test_running_wsl_probe_result(None);
-            }
-        }
-        set_test_running_wsl_probe_result(Some(WslRunningProbeResult::TimedOut(
-            WSL_RUNNING_PROBE_TIMEOUT,
-        )));
-        let _guard = ResetProbe;
-
-        assert!(running_wsl_distros().is_empty());
-        assert!(!is_wsl_distro_running("openclaw"));
-
         let wsl_path = r"\\wsl.localhost\openclaw\home\u\.hermes\skills";
-        let block = check_wsl_path_block(wsl_path).expect("WSL path must fail closed on timeout");
-        assert_eq!(
-            block,
-            WslPathAccessBlock::ProbeTimedOut {
-                distro: "openclaw".to_string(),
-                timeout: WSL_RUNNING_PROBE_TIMEOUT,
-            }
-        );
-        assert_eq!(block.short_reason(), "wsl_probe_timed_out:openclaw");
-        assert_eq!(is_stopped_wsl_path(wsl_path).as_deref(), Some("openclaw"));
-
-        let err = ensure_wsl_path_running(wsl_path).unwrap_err().to_string();
-        assert!(err.contains("timed out"), "expected timeout reason, got: {err}");
-        assert!(
-            err.contains("stopped"),
-            "expected non-wake stopped context, got: {err}"
-        );
-        assert_eq!(
-            check_target_root_accessibility(wsl_path),
-            TargetRootAccessibility::WslDistroStopped("openclaw".to_string())
-        );
-
-        // Local non-WSL paths remain unaffected even when the WSL probe timed out.
         let local_path = r"C:\Users\alice\.claude\skills";
-        assert_eq!(check_wsl_path_block(local_path), None);
-        assert!(ensure_wsl_path_running(local_path).is_ok());
+
+        // 1. TimedOut probe preserves timeout reason distinctly (`CODEX-SMA9X-6`).
+        {
+            let _guard = scoped_test_running_wsl_probe(Some(WslRunningProbeResult::TimedOut(
+                WSL_RUNNING_PROBE_TIMEOUT,
+            )));
+            assert!(running_wsl_distros().is_empty());
+            assert!(!is_wsl_distro_running("openclaw"));
+
+            let block =
+                check_wsl_path_block(wsl_path).expect("WSL path must fail closed on timeout");
+            assert_eq!(
+                block,
+                WslPathAccessBlock::ProbeTimedOut {
+                    distro: "openclaw".to_string(),
+                    timeout: WSL_RUNNING_PROBE_TIMEOUT,
+                }
+            );
+            assert_eq!(block.short_reason(), "wsl_probe_timed_out:openclaw");
+            assert_eq!(is_stopped_wsl_path(wsl_path).as_deref(), Some("openclaw"));
+
+            let err = ensure_wsl_path_running(wsl_path).unwrap_err().to_string();
+            assert!(err.contains("timed out"), "expected timeout reason, got: {err}");
+            assert_eq!(
+                check_target_root_accessibility(wsl_path),
+                TargetRootAccessibility::WslProbeTimedOut {
+                    distro: "openclaw".to_string(),
+                    timeout: WSL_RUNNING_PROBE_TIMEOUT,
+                }
+            );
+            assert_eq!(check_wsl_path_block(local_path), None);
+            assert!(ensure_wsl_path_running(local_path).is_ok());
+        }
+
+        // 2. Unavailable probe preserves unavailable reason distinctly (`CODEX-SMA9X-6`).
+        {
+            let _guard = scoped_test_running_wsl_probe(Some(WslRunningProbeResult::Unavailable(
+                "wsl service down".to_string(),
+            )));
+            assert_eq!(
+                check_wsl_path_block(wsl_path),
+                Some(WslPathAccessBlock::ProbeUnavailable {
+                    distro: "openclaw".to_string(),
+                    detail: "wsl service down".to_string(),
+                })
+            );
+            assert_eq!(
+                check_target_root_accessibility(wsl_path),
+                TargetRootAccessibility::WslProbeUnavailable {
+                    distro: "openclaw".to_string(),
+                    detail: "wsl service down".to_string(),
+                }
+            );
+        }
+
+        // 3. Confirmed empty running list reports genuine WslDistroStopped (`CODEX-SMA9X-6`).
+        {
+            let _guard = scoped_test_running_wsl_probe(Some(WslRunningProbeResult::Confirmed(
+                Vec::new(),
+            )));
+            assert_eq!(
+                check_wsl_path_block(wsl_path),
+                Some(WslPathAccessBlock::DistroStopped("openclaw".to_string()))
+            );
+            assert_eq!(
+                check_target_root_accessibility(wsl_path),
+                TargetRootAccessibility::WslDistroStopped("openclaw".to_string())
+            );
+        }
     }
 }

@@ -162,7 +162,7 @@ enum UpdateOutcome {
 }
 
 /// Everything a replacement would take away — from the library and from every
-/// copy-mode deployment of this skill.
+/// eligible copy-mode deployment of this skill.
 ///
 /// `staged` is the tree about to be installed, or `None` when the library keeps
 /// what it already has. Even then the deployments are torn down and rebuilt from
@@ -171,10 +171,22 @@ enum UpdateOutcome {
 /// Compared against the *staged* tree rather than the source it came from: the
 /// installer drops `.git` and every symlink, so anything else would report a
 /// path as surviving that the swap goes on to remove.
+#[cfg(test)]
 pub(crate) fn pending_removals_for(
     store: &SkillStore,
     skill: &SkillRecord,
     staged: Option<&Path>,
+) -> Result<Vec<PendingRemoval>, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        let copy_plan = build_copy_resync_preflight_plan(store, &skill.id)?;
+        pending_removals_for_with_plan(skill, staged, &copy_plan)
+    })
+}
+
+fn pending_removals_for_with_plan(
+    skill: &SkillRecord,
+    staged: Option<&Path>,
+    copy_plan: &CopyResyncPreflightPlan,
 ) -> Result<Vec<PendingRemoval>, AppError> {
     let library = Path::new(&skill.central_path);
     let mut pending = Vec::new();
@@ -196,20 +208,14 @@ pub(crate) fn pending_removals_for(
         None => crate::core::baseline::replaced_ignore_files(&skill.id).map_err(AppError::io)?,
     };
     let effective_new = staged.unwrap_or(library);
-    for target in store
-        .get_targets_for_skill(&skill.id)
-        .map_err(AppError::db)?
-    {
-        if target.mode != "copy" {
-            continue;
-        }
+    for target in &copy_plan.eligible_targets {
         let target_path = Path::new(&target.target_path);
         let mut removed = crate::core::removals::removed_paths(target_path, effective_new)
             .map_err(AppError::io)?;
         // With no new version, only the copies that are behind are rewritten.
         let is_rewritten = staged.is_some()
             || !scenario_service::recorded_target_is_current(
-                Some(&target),
+                Some(target),
                 library,
                 target_path,
                 sync_engine::SyncMode::Copy,
@@ -3004,59 +3010,63 @@ fn relink_local_skill_internal(
         .update_skill_update_status(skill_id, "updating")
         .map_err(AppError::db)?;
 
-    let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
-        let _lock = RepoLock::acquire_foreground("relink local skill").map_err(AppError::db)?;
-        let stage = StagedSkill::new(&skill.central_path)?;
-        let staged_path = stage.contents();
-        let install_result = installer::install_from_local_to_destination(
-            &path,
-            Some(&skill.name),
-            &staged_path,
-        )
-        .map_err(AppError::io)?;
-        ensure_replacement_keeps_local_only("Relink", &skill, &staged_path, true)?;
-
-        // Picking a new source says which source to follow. It does not say
-        // to discard whatever has accumulated in the library since — same
-        // replacement, same guard.
-        let pending = pending_removals_for(store, &skill, Some(&staged_path))?;
-        let approval = removal_approval_token(source_path, &pending);
-        if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
-            // Put back exactly what was there. Hardcoding a status loses
-            // `source_missing` — the only state relink is reachable from —
-            // so declining would hide the Relink and Detach buttons on the
-            // next refresh, and `check_state` would also clear the recorded
-            // error and check time that nothing here has re-established.
-            store
-                .update_skill_update_status(&skill.id, &skill.update_status)
-                .map_err(AppError::db)?;
-            return Ok((pending, Some(approval)));
-        }
-
-        swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
-        store
-            .update_skill_after_reinstall(
-                &skill.id,
-                &skill.name,
-                install_result.description.as_deref(),
-                &skill.source_type,
-                Some(source_path),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(&install_result.content_hash),
-                "local_only",
+    let result = crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        (|| -> Result<(Vec<PendingRemoval>, Option<String>), AppError> {
+            let _lock = RepoLock::acquire_foreground("relink local skill").map_err(AppError::db)?;
+            let stage = StagedSkill::new(&skill.central_path)?;
+            let staged_path = stage.contents();
+            let install_result = installer::install_from_local_to_destination(
+                &path,
+                Some(&skill.name),
+                &staged_path,
             )
-            .map_err(AppError::db)?;
-        resync_copy_targets(store, &skill.id)?;
-        sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
-            .map_err(AppError::db)?;
-        // A hold against the old source is over (sm-2eo.2).
-        audit_policy::end_hold(store, &skill.id);
-        Ok((Vec::new(), None))
-    })();
+            .map_err(AppError::io)?;
+            ensure_replacement_keeps_local_only("Relink", &skill, &staged_path, true)?;
+
+            // Picking a new source says which source to follow. It does not say
+            // to discard whatever has accumulated in the library since — same
+            // replacement, same guard. Preflight copy targets non-waking BEFORE
+            // inspecting removals and carry exclusions into resync (`CODEX-SMA9X-1`).
+            let copy_plan = build_copy_resync_preflight_plan(store, &skill.id)?;
+            let pending = pending_removals_for_with_plan(&skill, Some(&staged_path), &copy_plan)?;
+            let approval = removal_approval_token(source_path, &pending);
+            if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
+                // Put back exactly what was there. Hardcoding a status loses
+                // `source_missing` — the only state relink is reachable from —
+                // so declining would hide the Relink and Detach buttons on the
+                // next refresh, and `check_state` would also clear the recorded
+                // error and check time that nothing here has re-established.
+                store
+                    .update_skill_update_status(&skill.id, &skill.update_status)
+                    .map_err(AppError::db)?;
+                return Ok((pending, Some(approval)));
+            }
+
+            swap_skill_directory(&staged_path, Path::new(&skill.central_path))?;
+            store
+                .update_skill_after_reinstall(
+                    &skill.id,
+                    &skill.name,
+                    install_result.description.as_deref(),
+                    &skill.source_type,
+                    Some(source_path),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&install_result.content_hash),
+                    "local_only",
+                )
+                .map_err(AppError::db)?;
+            resync_copy_targets_with_plan(store, &skill.id, Some(&copy_plan))?;
+            sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
+                .map_err(AppError::db)?;
+            // A hold against the old source is over (sm-2eo.2).
+            audit_policy::end_hold(store, &skill.id);
+            Ok((Vec::new(), None))
+        })()
+    });
 
     match result {
         Ok((pending_removals, removal_approval)) => Ok(ReimportSkillResult {
@@ -3739,6 +3749,33 @@ fn apply_git_skill_update(
     merge: crate::core::skill_update_merge::MergeMode,
     proxy_url: Option<&str>,
 ) -> Result<UpdateSkillResult, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        apply_git_skill_update_in_pass(
+            store,
+            skill,
+            binding,
+            git_source,
+            temp_dir,
+            remote_revision,
+            approved_removals,
+            merge,
+            proxy_url,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_git_skill_update_in_pass(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    binding: &Binding,
+    git_source: &GitSkillSource,
+    temp_dir: &Path,
+    remote_revision: &str,
+    approved_removals: Option<&str>,
+    merge: crate::core::skill_update_merge::MergeMode,
+    proxy_url: Option<&str>,
+) -> Result<UpdateSkillResult, AppError> {
     let skill_id = skill.id.as_str();
     let mut merge_report = None;
     // Held from the final checks to the last write, and kept past a failure
@@ -3872,7 +3909,8 @@ fn apply_git_skill_update(
             None
         };
         let staged_path = staged_install.as_ref().map(|(stage, _)| stage.contents());
-        let pending = pending_removals_for(store, skill, staged_path.as_deref())?;
+        let copy_plan = build_copy_resync_preflight_plan(store, &skill.id)?;
+        let pending = pending_removals_for_with_plan(skill, staged_path.as_deref(), &copy_plan)?;
         // A merged tree carries over local changes, and a metadata-only update
         // never replaces them.
         let overwrites = match staged_path.as_deref() {
@@ -3974,7 +4012,7 @@ fn apply_git_skill_update(
                     "up_to_date",
                 )
                 .map_err(AppError::db)?;
-            resync_copies_after_update(store, &skill.id, library)?;
+            resync_copies_after_update_with_plan(store, &skill.id, library, Some(&copy_plan))?;
             // sm-2eo.7 R11: accepting a revision is no choice of source.
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
@@ -3997,7 +4035,7 @@ fn apply_git_skill_update(
             store
                 .update_skill_check_state(&skill.id, Some(remote_revision), "up_to_date", None)
                 .map_err(AppError::db)?;
-            resync_copies_after_update(store, &skill.id, library)?;
+            resync_copies_after_update_with_plan(store, &skill.id, library, Some(&copy_plan))?;
             let fetched = SkillEdit::FetchedUpdate { before: skill };
             sync_metadata::write_skill_edit_unlocked(store, &skill.id, fetched)
                 .map_err(AppError::db)?;
@@ -4299,7 +4337,9 @@ pub fn set_git_source_internal(
         source_committed.set(true);
         // A hold against the old source is over (sm-2eo.2).
         audit_policy::end_hold(store, &skill.id);
-        resync_copy_targets(store, &skill.id)?;
+        crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+            resync_copy_targets(store, &skill.id)
+        })?;
         sync_metadata::write_skill_edit_unlocked(store, &skill.id, SkillEdit::Source)
             .map_err(AppError::db)?;
         crate::core::baseline::on_upstream_accepted_unlocked(&skill.id, &skill.name, &remote_revision, crate::core::baseline::Origin::Install, &skill_dir);
@@ -4583,59 +4623,67 @@ fn attempt_reimport(
 
     // When it decided, for its audit entry (sm-2eo.2).
     let mut decided = None;
-    let result = (|| -> Result<(Vec<PendingRemoval>, Option<String>, bool), AppError> {
-        let _lock = RepoLock::acquire_foreground("reimport local skill").map_err(AppError::db)?;
-        decided = audit_policy::decide(store, skill_id);
-        let stage = StagedSkill::new(&skill.central_path)?;
-        let staged_path = stage.contents();
-        let install_result =
-            installer::install_from_local_to_destination(&path, Some(&skill.name), &staged_path)
-                .map_err(AppError::io)?;
-        ensure_replacement_keeps_local_only("Re-import", &skill, &staged_path, true)?;
-
-        // Same replacement, same guard. Re-importing is explicit about the
-        // *source*, not about discarding whatever has accumulated in the
-        // library since — and for a local skill the "update" button runs this,
-        // so leaving it uncovered would guard one path and not its twin.
-        let pending = pending_removals_for(store, &skill, Some(&staged_path))?;
-        // Bound to the set itself, not to a constant. A constant would match on
-        // the approving call no matter what the recomputed list said, so a file
-        // written while the dialog was open would be deleted having never been
-        // shown — which is the whole failure this is here to prevent.
-        let approval = removal_approval_token(REIMPORT_APPROVAL_DOMAIN, &pending);
-        if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
-            // Restore the status this started from rather than asserting one:
-            // declining changed nothing, so nothing about the skill's state
-            // should read differently afterwards.
-            store
-                .update_skill_update_status(&skill.id, &skill.update_status)
-                .map_err(AppError::db)?;
-            return Ok((pending, Some(approval), false));
-        }
-
-        // A source that matches the library copy exactly leaves the copy in
-        // place, and the re-import changed something only if it put a drifted
-        // deployed copy right (sm-2eo.2).
-        let library = Path::new(&skill.central_path);
-        let library_changed = !trees_match(&staged_path, library);
-        if library_changed {
-            swap_skill_directory(&staged_path, library)?;
-        }
-        store
-            .update_skill_after_install(
-                &skill.id,
-                &skill.name,
-                install_result.description.as_deref(),
-                None,
-                None,
-                Some(&install_result.content_hash),
-                "local_only",
+    let result = crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        (|| -> Result<(Vec<PendingRemoval>, Option<String>, bool), AppError> {
+            let _lock =
+                RepoLock::acquire_foreground("reimport local skill").map_err(AppError::db)?;
+            decided = audit_policy::decide(store, skill_id);
+            let stage = StagedSkill::new(&skill.central_path)?;
+            let staged_path = stage.contents();
+            let install_result = installer::install_from_local_to_destination(
+                &path,
+                Some(&skill.name),
+                &staged_path,
             )
-            .map_err(AppError::db)?;
-        let copies_rewritten = resync_stale_copies(store, &skill.id)?;
-        sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
-        Ok((Vec::new(), None, library_changed || copies_rewritten > 0))
-    })();
+            .map_err(AppError::io)?;
+            ensure_replacement_keeps_local_only("Re-import", &skill, &staged_path, true)?;
+
+            // Same replacement, same guard. Re-importing is explicit about the
+            // *source*, not about discarding whatever has accumulated in the
+            // library since — and for a local skill the "update" button runs this,
+            // so leaving it uncovered would guard one path and not its twin.
+            let copy_plan = build_copy_resync_preflight_plan(store, &skill.id)?;
+            let pending = pending_removals_for_with_plan(&skill, Some(&staged_path), &copy_plan)?;
+            // Bound to the set itself, not to a constant. A constant would match on
+            // the approving call no matter what the recomputed list said, so a file
+            // written while the dialog was open would be deleted having never been
+            // shown — which is the whole failure this is here to prevent.
+            let approval = removal_approval_token(REIMPORT_APPROVAL_DOMAIN, &pending);
+            if !pending.is_empty() && approved_removals != Some(approval.as_str()) {
+                // Restore the status this started from rather than asserting one:
+                // declining changed nothing, so nothing about the skill's state
+                // should read differently afterwards.
+                store
+                    .update_skill_update_status(&skill.id, &skill.update_status)
+                    .map_err(AppError::db)?;
+                return Ok((pending, Some(approval), false));
+            }
+
+            // A source that matches the library copy exactly leaves the copy in
+            // place, and the re-import changed something only if it put a drifted
+            // deployed copy right (sm-2eo.2).
+            let library = Path::new(&skill.central_path);
+            let library_changed = !trees_match(&staged_path, library);
+            if library_changed {
+                swap_skill_directory(&staged_path, library)?;
+            }
+            store
+                .update_skill_after_install(
+                    &skill.id,
+                    &skill.name,
+                    install_result.description.as_deref(),
+                    None,
+                    None,
+                    Some(&install_result.content_hash),
+                    "local_only",
+                )
+                .map_err(AppError::db)?;
+            let copies_rewritten =
+                resync_stale_copies_with_plan(store, &skill.id, Some(&copy_plan))?;
+            sync_metadata::write_all_from_db_unlocked(store).map_err(AppError::db)?;
+            Ok((Vec::new(), None, library_changed || copies_rewritten > 0))
+        })()
+    });
 
     match result {
         Ok((pending_removals, removal_approval, content_changed)) => Ok(ReimportSkillResult {
@@ -5460,7 +5508,15 @@ fn permissions_match(left: &std::fs::Permissions, right: &std::fs::Permissions) 
 }
 
 pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), AppError> {
-    resync_stale_copies(store, skill_id).map(|_| ())
+    resync_copy_targets_with_plan(store, skill_id, None)
+}
+
+fn resync_copy_targets_with_plan(
+    store: &SkillStore,
+    skill_id: &str,
+    preflight_plan: Option<&CopyResyncPreflightPlan>,
+) -> Result<(), AppError> {
+    resync_stale_copies_with_plan(store, skill_id, preflight_plan).map(|_| ())
 }
 
 /// [`resync_copy_targets`] after an update of the library copy at `library`
@@ -5472,25 +5528,35 @@ pub fn resync_copy_targets(store: &SkillStore, skill_id: &str) -> Result<(), App
 /// any other `.gitignore` files was edited where it is deployed, and keeps
 /// them. The record of replaced files is kept until every copy could be
 /// read and checked or rewritten (Codex #21).
+#[cfg(test)]
 fn resync_copies_after_update(
     store: &SkillStore,
     skill_id: &str,
     library: &Path,
+) -> Result<(), AppError> {
+    resync_copies_after_update_with_plan(store, skill_id, library, None)
+}
+
+fn resync_copies_after_update_with_plan(
+    store: &SkillStore,
+    skill_id: &str,
+    library: &Path,
+    preflight_plan: Option<&CopyResyncPreflightPlan>,
 ) -> Result<(), AppError> {
     use crate::core::baseline::{
         forget_replaced_ignore_files, ignore_manifest_of, replaced_ignore_files,
     };
     let replaced = replaced_ignore_files(skill_id).map_err(AppError::io)?;
     if replaced.is_empty() {
-        return resync_copy_targets(store, skill_id);
+        return resync_copy_targets_with_plan(store, skill_id, preflight_plan);
     }
     let current = ignore_manifest_of(library).map_err(AppError::io)?;
-    let outcome = resync_copies_where(store, skill_id, |target| {
+    let outcome = resync_copies_where_with_plan(store, skill_id, preflight_plan, |target| {
         Ok(copy_ignore_manifest(target)?
             .is_some_and(|rules| rules != current && replaced.contains(&rules)))
     })?;
-    // Keep the replaced-ignore-files record if any offline copy target was
-    // skipped so it is still checked once its WSL distro or root returns.
+    // Keep the replaced-ignore-files record if any offline/deferred copy target
+    // was skipped so it is still checked once its WSL distro or root returns.
     if outcome.skipped_offline == 0 {
         forget_replaced_ignore_files(skill_id).map_err(AppError::io)?;
     }
@@ -5521,37 +5587,131 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
+enum CopyTargetAccessVerdict {
+    /// Every ancestor and leaf was validated online, non-WSL-blocked, and
+    /// within `MAX_LINK_HOPS` (either resolved or proven safe missing tail).
+    Eligible,
+    /// Offline root, stopped/timed-out/unavailable WSL, or over-budget symlink
+    /// chain (`HopLimitOrLoop`) — defer cleanly without touching disk.
+    Defer(String),
+    /// Broken link or indeterminate I/O error — refuse directly without
+    /// falling back to raw OS filesystem traversal (`CODEX-SMA9X-2`).
+    Refuse(String),
+}
+
+struct CopyResyncPreflightPlan {
+    eligible_targets: Vec<SkillTargetRecord>,
+    excluded_target_ids: HashSet<String>,
+}
+
+impl CopyResyncPreflightPlan {
+    fn is_excluded(&self, target_id: &str) -> bool {
+        self.excluded_target_ids.contains(target_id)
+    }
+
+    fn has_exclusions(&self) -> bool {
+        !self.excluded_target_ids.is_empty()
+    }
+}
+
 struct ResyncCopiesOutcome {
     rewritten: usize,
     skipped_offline: usize,
 }
 
-/// Non-waking guard for copy-mode resync targets: returns `Some(reason)` when
-/// `target_path` lies inside a stopped WSL distribution, a timed-out/unavailable
-/// WSL status probe, or an offline root (directly or via an ancestor/leaf link).
-fn offline_copy_resync_reason(target_path: &Path) -> Option<String> {
+/// Strict non-waking eligibility check for copy-mode deployment targets
+/// (`CODEX-SMA9X-2`). Permits OS inspection/writes ONLY when `resolve_path_non_waking`
+/// confirms a validated online resolution or proven safe missing tail; defers
+/// offline/stopped WSL and over-budget symlink chains (`HopLimitOrLoop`), and
+/// refuses indeterminate `IoError` / broken links directly without raw OS fallback.
+fn classify_copy_target_access(target_path: &Path) -> CopyTargetAccessVerdict {
     let raw = target_path.to_string_lossy();
     if let Some(reason) = crate::core::skill_identity::is_offline_or_stopped_wsl_path(&raw) {
-        return Some(reason);
+        return CopyTargetAccessVerdict::Defer(reason);
     }
     match crate::core::skill_identity::resolve_path_non_waking(target_path, true, true) {
-        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
-            Some(reason)
+        crate::core::skill_identity::NonWakingPathStatus::Resolved { .. }
+        | crate::core::skill_identity::NonWakingPathStatus::MissingTail { .. } => {
+            CopyTargetAccessVerdict::Eligible
         }
-        _ => None,
+        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+            CopyTargetAccessVerdict::Defer(reason)
+        }
+        crate::core::skill_identity::NonWakingPathStatus::HopLimitOrLoop { .. } => {
+            CopyTargetAccessVerdict::Defer(format!(
+                "copy target '{}' exceeded symlink hop limit or looped; deferring without raw traversal",
+                target_path.display()
+            ))
+        }
+        crate::core::skill_identity::NonWakingPathStatus::Broken { .. } => {
+            CopyTargetAccessVerdict::Refuse(format!(
+                "Cannot inspect copy target '{}': path is a broken symlink",
+                target_path.display()
+            ))
+        }
+        crate::core::skill_identity::NonWakingPathStatus::IoError(msg) => {
+            CopyTargetAccessVerdict::Refuse(format!(
+                "Cannot inspect copy target '{}': {msg}",
+                target_path.display()
+            ))
+        }
     }
 }
 
+/// Partition legacy `copy` targets into eligible vs deferred BEFORE
+/// `pending_removals_for_with_plan` runs so offline/unverifiable copies are
+/// never touched during removal inspection and cannot be written later in the
+/// same operation without having been reviewed (`CODEX-SMA9X-1`).
+fn build_copy_resync_preflight_plan(
+    store: &SkillStore,
+    skill_id: &str,
+) -> Result<CopyResyncPreflightPlan, AppError> {
+    let targets = store
+        .get_targets_for_skill(skill_id)
+        .map_err(AppError::db)?;
+    let mut eligible_targets = Vec::new();
+    let mut excluded_target_ids = HashSet::new();
+
+    for target in targets {
+        if target.mode != "copy" {
+            continue;
+        }
+        match classify_copy_target_access(Path::new(&target.target_path)) {
+            CopyTargetAccessVerdict::Eligible => eligible_targets.push(target),
+            CopyTargetAccessVerdict::Defer(reason) => {
+                log::warn!(
+                    "Excluding offline/unverifiable copy target '{}' for skill '{}' from removal check and resync: {}",
+                    target.target_path,
+                    skill_id,
+                    reason
+                );
+                excluded_target_ids.insert(target.id);
+            }
+            CopyTargetAccessVerdict::Refuse(reason) => return Err(AppError::io(reason)),
+        }
+    }
+
+    Ok(CopyResyncPreflightPlan {
+        eligible_targets,
+        excluded_target_ids,
+    })
+}
+
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.
-fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
-    Ok(resync_copies_where(store, skill_id, |_| Ok(false))?.rewritten)
+fn resync_stale_copies_with_plan(
+    store: &SkillStore,
+    skill_id: &str,
+    preflight_plan: Option<&CopyResyncPreflightPlan>,
+) -> Result<usize, AppError> {
+    Ok(resync_copies_where_with_plan(store, skill_id, preflight_plan, |_| Ok(false))?.rewritten)
 }
 
 /// Rewrite the deployed copies of `skill_id` that are not current, and those
 /// `outdated_rules` names although they are current by the content hash.
-fn resync_copies_where(
+fn resync_copies_where_with_plan(
     store: &SkillStore,
     skill_id: &str,
+    preflight_plan: Option<&CopyResyncPreflightPlan>,
     outdated_rules: impl Fn(&Path) -> Result<bool, AppError>,
 ) -> Result<ResyncCopiesOutcome, AppError> {
     let skill = store
@@ -5569,16 +5729,24 @@ fn resync_copies_where(
         if target.mode != "copy" {
             continue;
         }
-        let target_path = Path::new(&target.target_path);
-        if let Some(reason) = offline_copy_resync_reason(target_path) {
-            log::warn!(
-                "Skipping copy resync for skill '{}' at offline target '{}': {}",
-                skill.name,
-                target.target_path,
-                reason
-            );
+        if preflight_plan.is_some_and(|plan| plan.is_excluded(&target.id)) {
             skipped_offline += 1;
             continue;
+        }
+        let target_path = Path::new(&target.target_path);
+        match classify_copy_target_access(target_path) {
+            CopyTargetAccessVerdict::Eligible => {}
+            CopyTargetAccessVerdict::Defer(reason) => {
+                log::warn!(
+                    "Skipping copy resync for skill '{}' at offline target '{}': {}",
+                    skill.name,
+                    target.target_path,
+                    reason
+                );
+                skipped_offline += 1;
+                continue;
+            }
+            CopyTargetAccessVerdict::Refuse(reason) => return Err(AppError::io(reason)),
         }
 
         // An update that changed no content leaves the copies alone.
@@ -5591,6 +5759,24 @@ fn resync_copies_where(
         ) && !outdated_rules(target_path)?
         {
             continue;
+        }
+
+        // Recheck non-waking safety immediately before mutating disk so a target
+        // that went offline or was swapped to an over-budget link chain cannot
+        // be touched (`CODEX-SMA9X-1`, `CODEX-SMA9X-2`).
+        match classify_copy_target_access(target_path) {
+            CopyTargetAccessVerdict::Eligible => {}
+            CopyTargetAccessVerdict::Defer(reason) => {
+                log::warn!(
+                    "Skipping copy write for skill '{}' at offline target '{}': {}",
+                    skill.name,
+                    target.target_path,
+                    reason
+                );
+                skipped_offline += 1;
+                continue;
+            }
+            CopyTargetAccessVerdict::Refuse(reason) => return Err(AppError::io(reason)),
         }
 
         // Recorded: this walks existing rows, so each path is one we wrote.
@@ -5617,6 +5803,10 @@ fn resync_copies_where(
         };
         store.insert_target(&updated_target).map_err(AppError::db)?;
         rewritten += 1;
+    }
+
+    if preflight_plan.is_some_and(CopyResyncPreflightPlan::has_exclusions) && skipped_offline == 0 {
+        skipped_offline = 1;
     }
 
     Ok(ResyncCopiesOutcome {
@@ -6440,18 +6630,14 @@ mod tests {
             ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files,
         };
         use crate::core::skill_identity::OfflineRootGuard;
-        use crate::core::target_registry::hermes_profiles;
-
-        struct ResetWsl;
-        impl Drop for ResetWsl {
-            fn drop(&mut self) {
-                hermes_profiles::set_test_running_wsl_distros(None);
-            }
-        }
-        hermes_profiles::set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
-        let _wsl_guard = ResetWsl;
+        use crate::core::target_registry::{
+            hermes_profiles, DeploymentRecord, DeploymentTargetRecord, TargetKind,
+        };
 
         let repo = test_repo();
+        let _wsl_guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+            hermes_profiles::WslRunningProbeResult::Confirmed(vec!["openclaw".to_string()]),
+        ));
         let central = write_skill_dir("wsl-copy-skill");
         fs::write(central.join("SKILL.md"), "---\nname: wsl-copy-skill\n---\nupdated body\n")
             .unwrap();
@@ -6569,18 +6755,433 @@ mod tests {
             vec![replaced.clone()]
         );
 
-        // Also verify fail-closed skip when the WSL probe itself times out (even for a
-        // distro that might otherwise have been running).
-        hermes_profiles::set_test_running_wsl_probe_result(Some(
+        // Also verify fail-closed skip on an ISOLATED WSL-only skill with a
+        // seeded non-null `deployments.deployed_tree_oid` when the WSL probe
+        // itself times out (without any local offline sibling present).
+        drop(_offline_guard);
+        let iso_central = write_skill_dir("wsl-iso-skill");
+        fs::write(iso_central.join("SKILL.md"), "---\nname: wsl-iso-skill\n---\nv2\n").unwrap();
+        fs::write(iso_central.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        let iso_hash = crate::core::content_hash::hash_directory(&iso_central).unwrap();
+        repo.store
+            .insert_skill(&SkillRecord {
+                content_hash: Some(iso_hash),
+                ..sample_skill("skill-wsl-iso", "wsl-iso-skill", &iso_central)
+            })
+            .unwrap();
+        let iso_wsl_root = r"\\wsl.localhost\openclaw\home\u\.freehand\skills";
+        let iso_wsl_slot = r"\\wsl.localhost\openclaw\home\u\.freehand\skills\wsl-iso-skill";
+        repo.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:freehand".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "freehand".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Freehand".to_string(),
+                skills_dir: iso_wsl_root.to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        repo.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-wsl-iso".to_string(),
+                skill_id: "skill-wsl-iso".to_string(),
+                target_id: "global:freehand".to_string(),
+                relative_path: "wsl-iso-skill".to_string(),
+                target_path: iso_wsl_slot.to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("iso-old-hash".to_string()),
+                deployed_tree_oid: Some("deadbeef00000000000000000000000000000001".to_string()),
+            })
+            .unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-wsl-iso".to_string(),
+                skill_id: "skill-wsl-iso".to_string(),
+                tool: "freehand".to_string(),
+                target_path: iso_wsl_slot.to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("iso-old-hash".to_string()),
+            })
+            .unwrap();
+        remember_replaced_ignore_files(
+            "skill-wsl-iso",
+            &replaced,
+            &ignore_manifest_of(&iso_central).unwrap(),
+        )
+        .unwrap();
+
+        let _timeout_guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
             hermes_profiles::WslRunningProbeResult::TimedOut(
                 hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
             ),
         ));
-        resync_copies_after_update(&repo.store, "skill-wsl-copy", &central)
-            .expect("resync should also fail closed and skip WSL copy targets on probe timeout");
+        resync_copies_after_update(&repo.store, "skill-wsl-iso", &iso_central)
+            .expect("isolated WSL copy target must skip cleanly on probe timeout");
+        let iso_target = repo
+            .store
+            .get_targets_for_skill("skill-wsl-iso")
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "t-wsl-iso")
+            .unwrap();
+        assert_eq!(iso_target.source_hash.as_deref(), Some("iso-old-hash"));
+        let iso_dep = repo.store.get_deployment("dep-wsl-iso").unwrap().unwrap();
         assert_eq!(
-            replaced_ignore_files("skill-wsl-copy").unwrap(),
+            iso_dep.deployed_tree_oid.as_deref(),
+            Some("deadbeef00000000000000000000000000000001")
+        );
+        assert_eq!(
+            replaced_ignore_files("skill-wsl-iso").unwrap(),
             vec![replaced]
+        );
+    }
+
+    #[test]
+    fn update_skill_skips_offline_copy_in_pending_removals_and_resync_including_unchanged_retry() {
+        use crate::core::baseline::{
+            ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files, Origin,
+        };
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use crate::core::target_registry::{
+            self, DeploymentRecord, DeploymentTargetRecord, TargetKind,
+        };
+
+        let repo = test_repo();
+        let (dir, url, first_rev) = monorepo(&repo);
+        insert_monorepo_skill(&repo.store, "a", &url, Some("skills/a"), &first_rev);
+        let central = central_repo::skills_dir().join("a");
+        fs::write(central.join(".gitignore"), "dist/\n").unwrap();
+        let v1_hash = crate::core::content_hash::hash_directory(&central).unwrap();
+        repo.store
+            .update_skill_after_install(
+                "a",
+                "a",
+                None,
+                Some(&first_rev),
+                Some(&first_rev),
+                Some(&v1_hash),
+                "up_to_date",
+            )
+            .unwrap();
+        crate::core::baseline::record("a", &first_rev, Origin::Install, &central).unwrap();
+
+        // 1. Offline copy root with an EXTRA file (`user-note.txt`) that would
+        //    trigger a spurious pending-removal approval if `pending_removals_for`
+        //    inspected it, plus a seeded `deployed_tree_oid`.
+        let offline_root = repo._tmp.path().join("offline-copy-root");
+        let offline_copy = offline_root.join("a");
+        fs::create_dir_all(&offline_copy).unwrap();
+        fs::copy(central.join("SKILL.md"), offline_copy.join("SKILL.md")).unwrap();
+        fs::write(offline_copy.join(".gitignore"), "dist/\n").unwrap();
+        fs::write(offline_copy.join("user-note.txt"), "do not inspect or delete").unwrap();
+        let old_ignore_manifest = ignore_manifest_of(&offline_copy).unwrap();
+
+        // 2. Healthy stale local sibling copy (positive control: MUST update to v2).
+        let healthy_copy = repo._tmp.path().join("healthy-agent/a");
+        fs::create_dir_all(&healthy_copy).unwrap();
+        fs::copy(central.join("SKILL.md"), healthy_copy.join("SKILL.md")).unwrap();
+        fs::write(healthy_copy.join(".gitignore"), "dist/\n").unwrap();
+
+        repo.store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:offline_copy".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "offline_copy".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Offline Copy".to_string(),
+                skills_dir: offline_root.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "custom_tool".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        repo.store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-offline-update".to_string(),
+                skill_id: "a".to_string(),
+                target_id: "global:offline_copy".to_string(),
+                relative_path: "a".to_string(),
+                target_path: offline_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some(v1_hash.clone()),
+                deployed_tree_oid: Some("cafebabe00000000000000000000000000000002".to_string()),
+            })
+            .unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-offline-update".to_string(),
+                skill_id: "a".to_string(),
+                tool: "offline_copy".to_string(),
+                target_path: offline_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some(v1_hash.clone()),
+            })
+            .unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-healthy-update".to_string(),
+                skill_id: "a".to_string(),
+                tool: "cursor".to_string(),
+                target_path: healthy_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some(v1_hash.clone()),
+            })
+            .unwrap();
+
+        // Advance upstream monorepo to v2 (updating SKILL.md and .gitignore).
+        fs::write(dir.join("skills/a/.gitignore"), "dist/\nbuild/\n").unwrap();
+        let second_rev = commit_file(
+            &dir,
+            "skills/a/SKILL.md",
+            "---\nname: a\ndescription: v2\n---\nv2 body\n",
+        );
+        git_in(&dir, &["add", "skills/a/.gitignore"]);
+        git_in(&dir, &["commit", "-qm", "gitignore v2"]);
+        let v2_rev = git_in(&dir, &["rev-parse", "HEAD"]);
+        assert_ne!(second_rev, v2_rev);
+
+        let new_ignore_manifest = ignore_manifest_of(&dir.join("skills/a")).unwrap();
+        remember_replaced_ignore_files("a", &old_ignore_manifest, &new_ignore_manifest).unwrap();
+
+        // Guard offline root + record every test FS access (`CODEX-SMA9X-1`).
+        let _offline_guard = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        // Run 1: content-changing `apply_git_skill_update` (v1 -> v2).
+        let stored_v1 = stored_skill(&repo.store, "a");
+        let source = git_source_from_skill(&stored_v1).unwrap();
+        let res1 = apply_fetched(&repo.store, &stored_v1, &source, &dir, &v2_rev);
+        assert!(
+            res1.pending_removals.is_empty(),
+            "offline copy must not produce spurious removal approval: {:?}",
+            res1.pending_removals
+        );
+        assert!(res1.removal_approval.is_none());
+
+        // Run 2: unchanged-content retry at the exact same v2 revision (`staged_path == None`).
+        let stored_v2 = stored_skill(&repo.store, "a");
+        let res2 = apply_fetched(&repo.store, &stored_v2, &source, &dir, &v2_rev);
+        assert!(
+            res2.pending_removals.is_empty(),
+            "unchanged-content retry must not inspect offline copy: {:?}",
+            res2.pending_removals
+        );
+
+        // Verify ZERO FS accesses touched the offline root across BOTH runs.
+        let offline_str = offline_root.to_string_lossy();
+        for probed in access_log.snapshot() {
+            let ps = probed.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "update/retry must record ZERO accesses inside offline root; saw {}",
+                probed.display()
+            );
+        }
+
+        // Also prove a copy excluded from preflight is NEVER written during resync
+        // even if its offline root becomes reachable mid-operation (`CODEX-SMA9X-1`).
+        let mid_op_plan = build_copy_resync_preflight_plan(&repo.store, "a").unwrap();
+        assert!(mid_op_plan.is_excluded("t-offline-update"));
+
+        // Release offline guard so the path is now reachable on disk.
+        drop(_offline_guard);
+        resync_copies_after_update_with_plan(&repo.store, "a", &central, Some(&mid_op_plan))
+            .expect("resync with preflight exclusion must still skip newly reachable copy");
+        assert_eq!(
+            fs::read_to_string(offline_copy.join("user-note.txt")).unwrap(),
+            "do not inspect or delete"
+        );
+        assert!(!fs::read_to_string(offline_copy.join("SKILL.md"))
+            .unwrap()
+            .contains("v2 body"));
+
+        // Healthy sibling copy refreshed to v2!
+        assert!(fs::read_to_string(healthy_copy.join("SKILL.md"))
+            .unwrap()
+            .contains("v2 body"));
+        assert_eq!(
+            fs::read_to_string(healthy_copy.join(".gitignore")).unwrap(),
+            "dist/\nbuild/\n"
+        );
+
+        // Skipped offline row preserves old `source_hash`, `deployed_tree_oid`, and `replaced_ignore_files`.
+        let targets_after = repo.store.get_targets_for_skill("a").unwrap();
+        let off_row = targets_after
+            .iter()
+            .find(|t| t.id == "t-offline-update")
+            .unwrap();
+        assert_eq!(off_row.source_hash.as_deref(), Some(v1_hash.as_str()));
+        let dep_after = repo
+            .store
+            .get_deployment("dep-offline-update")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dep_after.deployed_tree_oid.as_deref(),
+            Some("cafebabe00000000000000000000000000000002")
+        );
+        assert_eq!(
+            replaced_ignore_files("a").unwrap(),
+            vec![old_ignore_manifest]
+        );
+    }
+
+    #[test]
+    fn copy_preflight_and_resync_defer_over_budget_17_hop_link_chain_without_touching_offline_root()
+    {
+        use crate::core::baseline::{
+            ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files,
+        };
+        use crate::core::skill_identity::{FsAccessLogGuard, OfflineRootGuard};
+        use crate::core::target_registry;
+
+        let repo = test_repo();
+        let central = write_skill_dir("hop17-skill");
+        fs::write(central.join("SKILL.md"), "---\nname: hop17-skill\n---\nv2\n").unwrap();
+        fs::write(central.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        let new_hash = crate::core::content_hash::hash_directory(&central).unwrap();
+        repo.store
+            .insert_skill(&SkillRecord {
+                content_hash: Some(new_hash),
+                ..sample_skill("skill-hop17", "hop17-skill", &central)
+            })
+            .unwrap();
+
+        let offline_root = repo._tmp.path().join("offline-hop17-root");
+        let offline_copy = offline_root.join("hop17-skill");
+        fs::create_dir_all(&offline_copy).unwrap();
+        fs::write(
+            offline_copy.join("SKILL.md"),
+            "---\nname: hop17-skill\n---\nuntouched v1\n",
+        )
+        .unwrap();
+        fs::write(offline_copy.join("extra-user.txt"), "keep me").unwrap();
+        fs::write(offline_copy.join(".gitignore"), "dist/\n").unwrap();
+        let old_rules = ignore_manifest_of(&offline_copy).unwrap();
+        remember_replaced_ignore_files(
+            "skill-hop17",
+            &old_rules,
+            &ignore_manifest_of(&central).unwrap(),
+        )
+        .unwrap();
+
+        // Build a 17-hop ancestor symlink/junction chain:
+        // hop_0 -> offline_root, hop_1 -> hop_0, ..., hop_16 -> hop_15 (17 links total).
+        let links_dir = repo._tmp.path().join("hop-chain");
+        fs::create_dir_all(&links_dir).unwrap();
+        let mut prev_target = offline_root.clone();
+        for i in 0..17 {
+            let link_path = links_dir.join(format!("hop_{i}"));
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(&prev_target, &link_path).is_err() {
+                    junction::create(&prev_target, &link_path).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&prev_target, &link_path).unwrap();
+            }
+            prev_target = link_path;
+        }
+        let deep_copy_path = prev_target.join("hop17-skill");
+
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-hop17".to_string(),
+                skill_id: "skill-hop17".to_string(),
+                tool: "deep_agent".to_string(),
+                target_path: deep_copy_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("old-hop17-hash".to_string()),
+            })
+            .unwrap();
+
+        let _offline_guard = OfflineRootGuard::new(vec![offline_root.clone()]);
+        let access_log = FsAccessLogGuard::start();
+
+        let skill = stored_skill(&repo.store, "skill-hop17");
+        let copy_plan = build_copy_resync_preflight_plan(&repo.store, "skill-hop17")
+            .expect("over-budget 17-hop chain must defer cleanly");
+        assert!(copy_plan.is_excluded("t-hop17"));
+
+        let pending = pending_removals_for_with_plan(&skill, None, &copy_plan)
+            .expect("pending_removals must skip deferred 17-hop chain");
+        assert!(pending.is_empty());
+
+        resync_copies_after_update_with_plan(&repo.store, "skill-hop17", &central, Some(&copy_plan))
+            .expect("resync must skip deferred 17-hop chain without raw OS fallback");
+
+        // Zero raw accesses touched `offline_root`!
+        let offline_str = offline_root.to_string_lossy();
+        for probed in access_log.snapshot() {
+            let ps = probed.to_string_lossy();
+            assert!(
+                !target_registry::same_platform_path(&ps, &offline_str)
+                    && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
+                "17-hop chain must never reach offline root; saw {}",
+                probed.display()
+            );
+        }
+
+        drop(_offline_guard);
+        assert_eq!(
+            fs::read_to_string(offline_copy.join("SKILL.md")).unwrap(),
+            "---\nname: hop17-skill\n---\nuntouched v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(offline_copy.join("extra-user.txt")).unwrap(),
+            "keep me"
+        );
+        let row = repo
+            .store
+            .get_targets_for_skill("skill-hop17")
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == "t-hop17")
+            .unwrap();
+        assert_eq!(row.source_hash.as_deref(), Some("old-hop17-hash"));
+        assert_eq!(
+            replaced_ignore_files("skill-hop17").unwrap(),
+            vec![old_rules]
         );
     }
 

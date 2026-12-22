@@ -28,11 +28,16 @@ const STDERR_CAP: usize = 64 * 1024;
 
 /// How much stdout [`run_output_bounded`] keeps. The rest is drained and
 /// dropped so a noisy child never blocks on a full OS pipe buffer.
-const BOUNDED_STDOUT_CAP: usize = 256 * 1024;
+pub(crate) const BOUNDED_STDOUT_CAP: usize = 256 * 1024;
 
 /// Poll step for short-lived bounded probes (keeps fast commands responsive
 /// without spinning the CPU).
 const BOUNDED_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Maximum wall-clock time [`run_output_bounded`] spends tearing down a timed-out
+/// child tree and reaping the direct child before handing any lingering reap to
+/// a detached reaper thread (`CODEX-SMA9X-4`).
+pub(crate) const BOUNDED_CLEANUP_ALLOWANCE: Duration = Duration::from_millis(400);
 
 /// Raw output captured by [`run_output_bounded`].
 #[derive(Debug, Clone)]
@@ -40,6 +45,15 @@ pub struct BoundedOutput {
     pub status: std::process::ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// True when stdout exceeded the capture cap and trailing bytes were
+    /// drained and discarded (`CODEX-SMA9X-5`, `AGY-SMA9X-2`).
+    pub stdout_truncated: bool,
+    /// Non-`Interrupted` I/O error encountered while reading stdout, if any.
+    pub stdout_io_error: Option<String>,
+    /// True when the child exited but stdout did not reach EOF before the
+    /// single shared wall-clock deadline elapsed (for example, a descendant
+    /// inherited the write end of stdout).
+    pub drain_timed_out: bool,
 }
 
 /// How long to wait, after the child exits, for its output pipes to close. A
@@ -242,18 +256,135 @@ fn read_lines(stdout: impl Read, tx: mpsc::Sender<String>) {
     }
 }
 
-/// Run `cmd` to completion under a strict wall-clock deadline and return raw
-/// (un-decoded) stdout/stderr bytes so callers can decode UTF-16LE or UTF-8
-/// without lossy line splitting.
+struct PipeReadResult {
+    bytes: Vec<u8>,
+    truncated: bool,
+    io_error: Option<String>,
+}
+
+/// Run `cmd` to completion under a single wall-clock deadline covering spawn,
+/// execution, and pipe collection, returning raw (un-decoded) stdout/stderr
+/// bytes plus completeness metadata (`CODEX-SMA9X-4`, `CODEX-SMA9X-5`).
 ///
 /// Stdin is attached to null; stdout and stderr are drained concurrently on
-/// background reader threads (capped in memory, drained to EOF) so the child
-/// cannot deadlock on a full OS pipe buffer. If `timeout` expires before exit,
-/// the entire process tree is killed and reaped via [`kill_tree`].
+/// background reader threads (capped in memory, drained to EOF, retrying
+/// `Interrupted`) so the child cannot deadlock on a full OS pipe buffer.
+/// If `timeout` expires before exit, cleanup runs under a bounded allowance
+/// ([`BOUNDED_CLEANUP_ALLOWANCE`]) with a direct-child fallback and detached
+/// reap handoff so callers and locks are never wedged.
 pub fn run_output_bounded(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
 ) -> Result<BoundedOutput, ProcessError> {
+    run_output_bounded_with_cap(cmd, timeout, BOUNDED_STDOUT_CAP)
+}
+
+pub(crate) fn run_output_bounded_with_cap(
+    cmd: Command,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<BoundedOutput, ProcessError> {
+    run_output_bounded_with_options(
+        cmd,
+        timeout,
+        stdout_cap,
+        BOUNDED_CLEANUP_ALLOWANCE,
+        None::<fn(u32, Instant)>,
+    )
+}
+
+#[cfg(windows)]
+struct WindowsJobGuard {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl WindowsJobGuard {
+    /// Attach `child` to a Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so terminating or closing the job
+    /// kills the entire descendant tree atomically in the kernel without
+    /// spawning `taskkill.exe` (`CODEX-SMA9X-4`).
+    fn assign(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Win32 kernel32 Job Object creation with null attributes/name.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: POD Win32 struct zero-initialized before setting LimitFlags.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok_limit = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok_limit == 0 {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        let ok_assign = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) };
+        if ok_assign == 0 {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self { handle })
+    }
+
+    fn terminate_and_close(mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.handle.is_null() {
+            // SAFETY: Valid owned Job Object handle; terminates all processes in the job.
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            // SAFETY: Closes owned Job Object handle (also kills remaining members via KILL_ON_JOB_CLOSE).
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+pub(crate) fn run_output_bounded_with_options<K>(
+    mut cmd: Command,
+    timeout: Duration,
+    stdout_cap: usize,
+    cleanup_allowance: Duration,
+    custom_tree_killer: Option<K>,
+) -> Result<BoundedOutput, ProcessError>
+where
+    K: FnOnce(u32, Instant),
+{
+    let deadline = Instant::now().checked_add(timeout);
+
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -264,27 +395,28 @@ pub fn run_output_bounded(
     }
 
     let mut child = cmd.spawn().map_err(ProcessError::Spawn)?;
+    #[cfg(windows)]
+    let job_guard = WindowsJobGuard::assign(&child);
 
-    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    let (stdout_tx, stdout_rx) = mpsc::channel::<PipeReadResult>();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            let _ = stdout_tx.send(read_bytes_capped(stdout, BOUNDED_STDOUT_CAP));
+            let _ = stdout_tx.send(read_bytes_capped_status(stdout, stdout_cap));
         });
     } else {
         drop(stdout_tx);
     }
 
-    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    let (stderr_tx, stderr_rx) = mpsc::channel::<PipeReadResult>();
     if let Some(stderr) = child.stderr.take() {
         std::thread::spawn(move || {
-            let _ = stderr_tx.send(read_bytes_capped(stderr, STDERR_CAP));
+            let _ = stderr_tx.send(read_bytes_capped_status(stderr, STDERR_CAP));
         });
     } else {
         drop(stderr_tx);
     }
 
-    let deadline = Instant::now().checked_add(timeout);
-    let mut stdout_bytes: Option<Vec<u8>> = None;
+    let mut stdout_done: Option<Option<PipeReadResult>> = None;
 
     let status = loop {
         match child.try_wait() {
@@ -292,64 +424,256 @@ pub fn run_output_bounded(
             Ok(None) => {
                 let now = Instant::now();
                 if deadline.is_some_and(|d| now >= d) {
-                    kill_tree(&mut child);
+                    kill_tree_bounded(
+                        child,
+                        #[cfg(windows)]
+                        job_guard,
+                        cleanup_allowance,
+                        custom_tree_killer,
+                    );
                     return Err(ProcessError::TimedOut(timeout));
                 }
                 let step = deadline
                     .map(|d| d.saturating_duration_since(now).min(BOUNDED_POLL_INTERVAL))
                     .unwrap_or(BOUNDED_POLL_INTERVAL);
-                if stdout_bytes.is_none() {
+                if stdout_done.is_none() {
                     match stdout_rx.recv_timeout(step) {
-                        Ok(bytes) => stdout_bytes = Some(bytes),
+                        Ok(res) => stdout_done = Some(Some(res)),
                         Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => stdout_bytes = Some(Vec::new()),
+                        Err(RecvTimeoutError::Disconnected) => stdout_done = Some(None),
                     }
                 } else {
                     std::thread::sleep(step);
                 }
             }
             Err(e) => {
-                kill_tree(&mut child);
+                kill_tree_bounded(
+                    child,
+                    #[cfg(windows)]
+                    job_guard,
+                    cleanup_allowance,
+                    custom_tree_killer,
+                );
                 return Err(ProcessError::Wait(e));
             }
         }
     };
 
-    let drain_deadline = Instant::now() + DRAIN_GRACE;
-    let stdout = match stdout_bytes {
-        Some(bytes) => bytes,
+    // Reuse the single elapsed deadline for pipe collection instead of granting
+    // a fresh grace window after `timeout` (`CODEX-SMA9X-4`, `CODEX-SMA9X-5`).
+    let (stdout, stdout_truncated, stdout_io_error, drain_timed_out) = match stdout_done {
+        Some(Some(res)) => (res.bytes, res.truncated, res.io_error, false),
+        Some(None) => (Vec::new(), false, None, true),
         None => {
-            let wait = drain_deadline.saturating_duration_since(Instant::now());
-            stdout_rx.recv_timeout(wait).unwrap_or_default()
+            let wait = deadline
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .unwrap_or(DRAIN_GRACE);
+            match stdout_rx.recv_timeout(wait) {
+                Ok(res) => (res.bytes, res.truncated, res.io_error, false),
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                    (Vec::new(), false, None, true)
+                }
+            }
         }
     };
-    let stderr_wait = drain_deadline.saturating_duration_since(Instant::now());
-    let stderr = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
+
+    let stderr_wait = deadline
+        .map(|d| d.saturating_duration_since(Instant::now()))
+        .unwrap_or(DRAIN_GRACE);
+    let stderr = match stderr_rx.recv_timeout(stderr_wait) {
+        Ok(res) => res.bytes,
+        Err(_) => Vec::new(),
+    };
 
     Ok(BoundedOutput {
         status,
         stdout,
         stderr,
+        stdout_truncated,
+        stdout_io_error,
+        drain_timed_out,
     })
 }
 
-fn read_bytes_capped(mut source: impl Read, cap: usize) -> Vec<u8> {
+fn read_bytes_capped_status(mut source: impl Read, cap: usize) -> PipeReadResult {
     let mut kept = Vec::new();
+    let mut truncated = false;
+    let mut io_error = None;
     let mut chunk = [0u8; 8192];
     loop {
         match source.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
                 let room = cap.saturating_sub(kept.len());
-                kept.extend_from_slice(&chunk[..n.min(room)]);
+                let take = n.min(room);
+                if take > 0 {
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+                if take < n {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                io_error = Some(err.to_string());
+                break;
             }
         }
     }
-    kept
+    PipeReadResult {
+        bytes: kept,
+        truncated,
+        io_error,
+    }
 }
 
 fn read_capped(source: impl Read, cap: usize) -> String {
-    String::from_utf8_lossy(&read_bytes_capped(source, cap)).into_owned()
+    String::from_utf8_lossy(&read_bytes_capped_status(source, cap).bytes).into_owned()
+}
+
+fn reap_child_in_background(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("sm-child-reaper".to_string())
+        .spawn(move || {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+}
+
+/// Wait on `helper` until `deadline`; if it stalls past `deadline`, terminate it
+/// (and its job tree on Windows) and transfer reaping to a detached worker so
+/// cleanup never blocks indefinitely.
+#[cfg(any(windows, test))]
+pub(crate) fn run_cleanup_helper_bounded(mut cmd: Command, deadline: Instant) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut helper) = cmd.spawn() else {
+        return;
+    };
+    #[cfg(windows)]
+    let helper_job = WindowsJobGuard::assign(&helper);
+    loop {
+        match helper.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    #[cfg(windows)]
+                    if let Some(job) = helper_job {
+                        job.terminate_and_close();
+                    }
+                    let _ = helper.kill();
+                    reap_child_in_background(helper);
+                    return;
+                }
+                let step = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
+                std::thread::sleep(step);
+            }
+            Err(_) => {
+                #[cfg(windows)]
+                if let Some(job) = helper_job {
+                    job.terminate_and_close();
+                }
+                let _ = helper.kill();
+                reap_child_in_background(helper);
+                return;
+            }
+        }
+    }
+}
+
+fn default_bounded_tree_kill(pid: u32, helper_deadline: Instant) {
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let taskkill = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("taskkill.exe");
+        let mut cmd = hidden_command(taskkill);
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+        run_cleanup_helper_bounded(cmd, helper_deadline);
+    }
+    #[cfg(unix)]
+    {
+        let _ = helper_deadline;
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if let Ok(pgid) = i32::try_from(pid) {
+            // SAFETY: plain libc call; negative PID targets the process group
+            // the child leads (`cmd.process_group(0)`).
+            unsafe {
+                kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+/// Bounded tree kill with Job Object termination (Windows), direct-child
+/// fallback, and explicit reap ownership transfer (`CODEX-SMA9X-4`). Never
+/// blocks callers past `allowance`.
+fn kill_tree_bounded<K>(
+    mut child: Child,
+    #[cfg(windows)] job_guard: Option<WindowsJobGuard>,
+    allowance: Duration,
+    custom_tree_killer: Option<K>,
+) where
+    K: FnOnce(u32, Instant),
+{
+    let cleanup_start = Instant::now();
+    let cleanup_deadline = cleanup_start + allowance;
+    let helper_budget = allowance
+        .checked_mul(2)
+        .map(|d| d / 3)
+        .unwrap_or(allowance)
+        .min(Duration::from_millis(250));
+    let helper_deadline = cleanup_start + helper_budget;
+
+    // `child` is still unreaped, so its PID / PGID cannot have been reused.
+    if let Some(custom_killer) = custom_tree_killer {
+        custom_killer(child.id(), helper_deadline);
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(job) = job_guard {
+            job.terminate_and_close();
+        } else {
+            default_bounded_tree_kill(child.id(), helper_deadline);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        default_bounded_tree_kill(child.id(), helper_deadline);
+    }
+
+    // Direct-child fallback regardless of tree-kill helper outcome.
+    let _ = child.kill();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= cleanup_deadline {
+                    reap_child_in_background(child);
+                    return;
+                }
+                let step = cleanup_deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(10));
+                std::thread::sleep(step);
+            }
+            Err(_) => {
+                reap_child_in_background(child);
+                return;
+            }
+        }
+    }
 }
 
 /// Kill `child` and everything it started, then reap it.
@@ -634,6 +958,103 @@ pub(crate) mod tests {
         );
     }
 
+    const BOUNDED_PROBE_MODE_ENV: &str = "SKILLS_MANAGER_BOUNDED_OUTPUT_PROBE_MODE";
+
+    /// Helper test entry invoked as a child process by the `run_output_bounded`
+    /// tests below so raw bytes, >64 KiB concurrent stdout+stderr, exact-cap,
+    /// cap+1 mid-name splits, and inherited open pipes are exercised identically
+    /// across Windows, Linux, and macOS without shell encoding quirks.
+    #[test]
+    fn bounded_output_probe_child() {
+        let Some(mode) = std::env::var(BOUNDED_PROBE_MODE_ENV).ok() else {
+            return;
+        };
+        match mode.as_str() {
+            "raw_utf16le" => {
+                let mut bytes = vec![0xFFu8, 0xFE];
+                for ch in "openclaw\r\nfreehand\r\n".encode_utf16() {
+                    bytes.extend_from_slice(&ch.to_le_bytes());
+                }
+                let _ = std::io::stdout().write_all(&bytes);
+                let _ = std::io::stdout().flush();
+            }
+            "large_concurrent" => {
+                // Write >64 KiB to BOTH stdout and stderr concurrently to prove
+                // concurrent reader threads prevent pipe buffer deadlocks.
+                let err_handle = std::thread::spawn(|| {
+                    let payload = vec![b'E'; 96 * 1024];
+                    let _ = std::io::stderr().write_all(&payload);
+                    let _ = std::io::stderr().flush();
+                });
+                let out_payload = vec![b'O'; 100 * 1024];
+                let _ = std::io::stdout().write_all(&out_payload);
+                let _ = std::io::stdout().flush();
+                let _ = err_handle.join();
+            }
+            "exact_cap" => {
+                let cap: usize = std::env::var("SKILLS_MANAGER_BOUNDED_PROBE_CAP")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let payload = vec![b'a'; cap];
+                let _ = std::io::stdout().write_all(&payload);
+                let _ = std::io::stdout().flush();
+            }
+            "cap_plus_one_split" => {
+                // Fill up to `cap - 6`, then write `Ubuntu-24.04\r\n` so slicing
+                // at `cap` would leave a bogus trailing `Ubuntu` token.
+                let cap: usize = std::env::var("SKILLS_MANAGER_BOUNDED_PROBE_CAP")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let line = b"alpha\n";
+                let mut buf = Vec::with_capacity(cap + 16);
+                while buf.len() + line.len() <= cap.saturating_sub(6) {
+                    buf.extend_from_slice(line);
+                }
+                while buf.len() < cap.saturating_sub(6) {
+                    buf.push(b'\n');
+                }
+                buf.extend_from_slice(b"Ubuntu-24.04\r\n");
+                let _ = std::io::stdout().write_all(&buf);
+                let _ = std::io::stdout().flush();
+            }
+            "inherit_open_pipe" => {
+                // Spawn a sleeping child that inherits our stdout handle, record
+                // its PID so the test can clean it up, then exit 0 immediately!
+                let exe = std::env::current_exe().unwrap();
+                let filter = concat!(module_path!(), "::process_tree_probe")
+                    .split_once("::")
+                    .unwrap()
+                    .1;
+                let mut child_cmd = hidden_command(exe);
+                child_cmd
+                    .args(["--exact", filter, "--nocapture", "--test-threads=1"])
+                    .env(PROBE_ENV, "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::null());
+                if let Some(pid_file) = std::env::var_os(PROBE_PID_FILE_ENV) {
+                    child_cmd.env(PROBE_PID_FILE_ENV, pid_file);
+                }
+                let _ = child_cmd.spawn();
+            }
+            _ => {}
+        }
+    }
+
+    fn bounded_probe_command(mode: &str) -> Command {
+        let exe = std::env::current_exe().unwrap();
+        let filter = concat!(module_path!(), "::bounded_output_probe_child")
+            .split_once("::")
+            .unwrap()
+            .1;
+        let mut cmd = hidden_command(exe);
+        cmd.args(["--exact", filter, "--nocapture", "--test-threads=1"])
+            .env(BOUNDED_PROBE_MODE_ENV, mode);
+        cmd
+    }
+
     #[test]
     fn run_output_bounded_captures_raw_bytes_and_kills_process_tree_on_timeout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -661,5 +1082,229 @@ pub(crate) mod tests {
             gone_within(pid, Duration::from_secs(5)),
             "grandchild {pid} survived run_output_bounded timeout"
         );
+    }
+
+    #[test]
+    fn run_output_bounded_preserves_raw_utf16le_nul_bytes_and_drains_large_stdout_stderr() {
+        // 1. Raw UTF-16LE with BOM and embedded NUL bytes preserved verbatim.
+        let raw_out =
+            run_output_bounded(bounded_probe_command("raw_utf16le"), Duration::from_secs(15))
+                .expect("raw_utf16le probe should succeed");
+        assert!(raw_out.status.success());
+        assert!(!raw_out.stdout_truncated);
+        assert!(raw_out.stdout_io_error.is_none());
+        assert!(!raw_out.drain_timed_out);
+        let mut expected = vec![0xFFu8, 0xFE];
+        for ch in "openclaw\r\nfreehand\r\n".encode_utf16() {
+            expected.extend_from_slice(&ch.to_le_bytes());
+        }
+        // libtest adds its own banner around stdout; verify the exact raw
+        // UTF-16LE NUL-bearing byte sequence appears intact without lossy UTF-8 conversion.
+        assert!(
+            raw_out
+                .stdout
+                .windows(expected.len())
+                .any(|w| w == expected.as_slice()),
+            "raw UTF-16LE bytes must be preserved verbatim without lossy decoding"
+        );
+
+        // 2. Concurrent >64 KiB stdout + >64 KiB stderr drains cleanly without pipe deadlock.
+        let large_out = run_output_bounded(
+            bounded_probe_command("large_concurrent"),
+            Duration::from_secs(15),
+        )
+        .expect("large concurrent stdout+stderr must drain without deadlock");
+        assert!(large_out.status.success());
+        assert!(!large_out.stdout_truncated);
+        assert!(large_out.stdout.len() >= 100 * 1024);
+        assert_eq!(large_out.stderr.len(), STDERR_CAP);
+    }
+
+    #[test]
+    fn run_output_bounded_reports_exact_cap_clean_and_cap_plus_one_truncated() {
+        // Use a custom cap on a small predictable payload via direct pipe reader
+        // AND via a real child process with `run_output_bounded_with_cap`.
+        let exact_bytes = vec![b'x'; 256 * 1024];
+        let exact_res = read_bytes_capped_status(std::io::Cursor::new(&exact_bytes), 256 * 1024);
+        assert_eq!(exact_res.bytes.len(), 256 * 1024);
+        assert!(!exact_res.truncated, "exact cap must NOT set truncated");
+        assert!(exact_res.io_error.is_none());
+
+        let over_bytes = vec![b'x'; 256 * 1024 + 1];
+        let over_res = read_bytes_capped_status(std::io::Cursor::new(&over_bytes), 256 * 1024);
+        assert_eq!(over_res.bytes.len(), 256 * 1024);
+        assert!(over_res.truncated, "cap + 1 must set truncated");
+        assert!(over_res.io_error.is_none());
+
+        // Real child exceeding cap (mid-name split of `Ubuntu-24.04\r\n` at cap).
+        let mut cmd = bounded_probe_command("cap_plus_one_split");
+        cmd.env("SKILLS_MANAGER_BOUNDED_PROBE_CAP", "262144");
+        let out = run_output_bounded_with_cap(cmd, Duration::from_secs(15), 262_144)
+            .expect("over-cap child must still drain cleanly without deadlock");
+        assert!(out.status.success());
+        assert!(
+            out.stdout_truncated,
+            "child exceeding 256 KiB cap must set stdout_truncated=true"
+        );
+        assert_eq!(out.stdout.len(), 262_144);
+    }
+
+    #[test]
+    fn read_bytes_capped_retries_interrupted_and_surfaces_io_error() {
+        struct FlakyReader {
+            steps: Vec<std::io::Result<Vec<u8>>>,
+            pos: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.steps.len() {
+                    return Ok(0);
+                }
+                let step = std::mem::replace(&mut self.steps[self.pos], Ok(Vec::new()));
+                self.pos += 1;
+                match step {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
+
+        // 1. Interrupted errors are retried cleanly until EOF.
+        let retry_reader = FlakyReader {
+            steps: vec![
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "ein1")),
+                Ok(b"open".to_vec()),
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "ein2")),
+                Ok(b"claw\n".to_vec()),
+            ],
+            pos: 0,
+        };
+        let ok = read_bytes_capped_status(retry_reader, 1024);
+        assert_eq!(ok.bytes, b"openclaw\n");
+        assert!(!ok.truncated);
+        assert!(ok.io_error.is_none());
+
+        // 2. Non-Interrupted I/O fault is recorded distinctly instead of treated as clean EOF.
+        let fault_reader = FlakyReader {
+            steps: vec![
+                Ok(b"openclaw\n".to_vec()),
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe read fault")),
+            ],
+            pos: 0,
+        };
+        let err = read_bytes_capped_status(fault_reader, 1024);
+        assert!(
+            err.io_error
+                .as_deref()
+                .is_some_and(|m| m.contains("pipe read fault")),
+            "expected recorded io_error, got: {:?}",
+            err.io_error
+        );
+    }
+
+    #[test]
+    fn run_output_bounded_marks_drain_timed_out_when_descendant_holds_stdout_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("leaked-pipe.pid");
+        let mut cmd = bounded_probe_command("inherit_open_pipe");
+        cmd.env(PROBE_PID_FILE_ENV, &pid_file);
+
+        let started = Instant::now();
+        let out = run_output_bounded(cmd, Duration::from_secs(3))
+            .expect("parent exited 0; should return BoundedOutput with drain_timed_out");
+        let elapsed = started.elapsed();
+
+        assert!(out.status.success());
+        assert!(
+            out.drain_timed_out,
+            "descendant holding stdout open past deadline must set drain_timed_out=true"
+        );
+        assert!(
+            elapsed < Duration::from_secs(12),
+            "must share single deadline instead of blocking 60s; took {elapsed:?}"
+        );
+
+        // Clean up the sleeping grandchild we spawned for the test.
+        if let Ok(pid_raw) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_raw.trim().parse::<u32>() {
+                default_bounded_tree_kill(pid, Instant::now() + Duration::from_secs(2));
+                assert!(
+                    gone_within(pid, Duration::from_secs(5)),
+                    "test cleanup should terminate grandchild {pid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_output_bounded_stalled_and_failing_cleanup_helpers_remain_bounded_and_unblock_second_caller()
+    {
+        #[cfg(windows)]
+        let slow_child_script = "ping -n 61 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let slow_child_script = "sleep 60";
+
+        // 1. Stalled cleanup helper (sleeps 60s) is aborted within cleanup allowance,
+        //    direct child fallback still kills & reaps the child promptly.
+        let started_stalled = Instant::now();
+        let stalled_res = run_output_bounded_with_options(
+            shell(slow_child_script),
+            Duration::from_millis(150),
+            BOUNDED_STDOUT_CAP,
+            Duration::from_millis(350),
+            Some(|_pid, helper_deadline| {
+                run_cleanup_helper_bounded(shell(slow_child_script), helper_deadline);
+            }),
+        );
+        assert!(
+            matches!(stalled_res, Err(ProcessError::TimedOut(d)) if d == Duration::from_millis(150)),
+            "expected TimedOut, got {stalled_res:?}"
+        );
+        assert!(
+            started_stalled.elapsed() < Duration::from_secs(8),
+            "stalled cleanup helper must not stall caller; took {:?}",
+            started_stalled.elapsed()
+        );
+
+        // 2. Failing cleanup helper (exits non-zero without killing anything) still
+        //    falls back to direct child kill & reap cleanly.
+        #[cfg(windows)]
+        let fail_helper_script = "exit /b 1";
+        #[cfg(not(windows))]
+        let fail_helper_script = "exit 1";
+
+        let started_failing = Instant::now();
+        let failing_res = run_output_bounded_with_options(
+            shell(slow_child_script),
+            Duration::from_millis(150),
+            BOUNDED_STDOUT_CAP,
+            Duration::from_millis(350),
+            Some(|_pid, helper_deadline| {
+                run_cleanup_helper_bounded(shell(fail_helper_script), helper_deadline);
+            }),
+        );
+        assert!(
+            matches!(failing_res, Err(ProcessError::TimedOut(d)) if d == Duration::from_millis(150)),
+            "expected TimedOut, got {failing_res:?}"
+        );
+        assert!(
+            started_failing.elapsed() < Duration::from_secs(8),
+            "failing cleanup helper must not stall caller; took {:?}",
+            started_failing.elapsed()
+        );
+
+        // 3. A second caller progresses immediately without being wedged.
+        #[cfg(windows)]
+        let fast_script = "echo ok";
+        #[cfg(not(windows))]
+        let fast_script = "printf 'ok\\n'";
+        let second = run_output_bounded(shell(fast_script), Duration::from_secs(5))
+            .expect("second caller must succeed immediately after bounded cleanup");
+        assert!(second.status.success());
+        assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), "ok");
     }
 }

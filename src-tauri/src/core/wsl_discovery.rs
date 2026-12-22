@@ -179,13 +179,28 @@ pub fn discover_running_wsl_targets(
     store: &SkillStore,
     opts: WslDiscoveryOptions,
 ) -> Result<WslDiscoveryReportDto, AppError> {
-    let running = hermes_profiles::running_wsl_distros();
-    discover_wsl_targets_with_provider(
-        store,
-        &running,
-        |distro| PathBuf::from(format!(r"\\wsl.localhost\{distro}")),
-        opts,
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let running = match hermes_profiles::probe_running_wsl_distros() {
+            hermes_profiles::WslRunningProbeResult::Confirmed(distros) => distros,
+            hermes_profiles::WslRunningProbeResult::TimedOut(timeout) => {
+                return Err(AppError::io(format!(
+                    "WSL status probe timed out after {}ms; could not list running WSL distributions",
+                    timeout.as_millis()
+                )));
+            }
+            hermes_profiles::WslRunningProbeResult::Unavailable(detail) => {
+                return Err(AppError::io(format!(
+                    "Could not query running WSL distributions: {detail}"
+                )));
+            }
+        };
+        discover_wsl_targets_with_provider(
+            store,
+            &running,
+            |distro| PathBuf::from(format!(r"\\wsl.localhost\{distro}")),
+            opts,
+        )
+    })
 }
 
 /// Injectable-provider discovery entrypoint used by both `discover_running_wsl_targets`
@@ -985,6 +1000,54 @@ mod tests {
                     && target_registry::strip_lexical_prefix(&ps, &offline_str).is_none(),
                 "wsl_discovery must not probe offline root via aliased local target, saw {}",
                 p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn discover_running_wsl_targets_distinguishes_confirmed_empty_from_timeout_and_unavailable() {
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+
+        // 1. Confirmed empty running list returns Ok with zero distros.
+        {
+            let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+                hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new()),
+            ));
+            let report =
+                discover_running_wsl_targets(&store, WslDiscoveryOptions { dry_run: true })
+                    .expect("confirmed empty running distro list must succeed");
+            assert!(report.running_distros.is_empty());
+            assert!(report.discovered.is_empty());
+        }
+
+        // 2. TimedOut probe returns explicit Err instead of empty list (`CODEX-SMA9X-6`).
+        {
+            let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+                hermes_profiles::WslRunningProbeResult::TimedOut(
+                    hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
+                ),
+            ));
+            let err = discover_running_wsl_targets(&store, WslDiscoveryOptions { dry_run: true })
+                .expect_err("timed-out WSL probe must surface an error in discovery");
+            assert!(
+                err.message.contains("timed out"),
+                "expected timeout message, got: {}",
+                err.message
+            );
+        }
+
+        // 3. Unavailable probe returns explicit Err instead of empty list (`CODEX-SMA9X-6`).
+        {
+            let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+                hermes_profiles::WslRunningProbeResult::Unavailable("WslService failed".to_string()),
+            ));
+            let err = discover_running_wsl_targets(&store, WslDiscoveryOptions { dry_run: true })
+                .expect_err("unavailable WSL probe must surface an error in discovery");
+            assert!(
+                err.message.contains("WslService failed"),
+                "expected unavailable detail, got: {}",
+                err.message
             );
         }
     }

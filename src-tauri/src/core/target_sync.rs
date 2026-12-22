@@ -348,6 +348,22 @@ pub fn forget_deployment_locked_checked(
     mark_external_owned: bool,
     require_missing_on_disk: bool,
 ) -> std::result::Result<Option<DeploymentRecord>, crate::core::error::AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        forget_deployment_locked_checked_in_pass(
+            store,
+            deployment_id,
+            mark_external_owned,
+            require_missing_on_disk,
+        )
+    })
+}
+
+fn forget_deployment_locked_checked_in_pass(
+    store: &SkillStore,
+    deployment_id: &str,
+    mark_external_owned: bool,
+    require_missing_on_disk: bool,
+) -> std::result::Result<Option<DeploymentRecord>, crate::core::error::AppError> {
     use crate::core::error::{AppError, TargetConflictDetail};
     use crate::core::skill_identity::{self, NonWakingPathStatus};
 
@@ -3233,6 +3249,33 @@ impl SiblingCopyPlan {
 
 #[allow(clippy::too_many_arguments)]
 fn plan_sibling_copy_refreshes(
+    store: &SkillStore,
+    skill_id: &str,
+    origin_deployment_id: &str,
+    central_dir: &Path,
+    candidate_library: &Path,
+    pre_lib_managed: &DirManifest,
+    post_lib_managed: &DirManifest,
+    base_ignore_files: Option<&[IgnoreFile]>,
+    base_content_manifest: Option<&[BaselineFile]>,
+) -> Result<SiblingCopyPlan> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        plan_sibling_copy_refreshes_in_pass(
+            store,
+            skill_id,
+            origin_deployment_id,
+            central_dir,
+            candidate_library,
+            pre_lib_managed,
+            post_lib_managed,
+            base_ignore_files,
+            base_content_manifest,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sibling_copy_refreshes_in_pass(
     store: &SkillStore,
     skill_id: &str,
     origin_deployment_id: &str,

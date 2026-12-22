@@ -1947,18 +1947,10 @@ fn forget_deployment_locked_checked_refuses_wsl_deployment_when_probe_times_out(
         self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
     };
 
-    struct ResetProbe;
-    impl Drop for ResetProbe {
-        fn drop(&mut self) {
-            hermes_profiles::set_test_running_wsl_probe_result(None);
-        }
-    }
-    hermes_profiles::set_test_running_wsl_probe_result(Some(WslRunningProbeResult::TimedOut(
-        WSL_RUNNING_PROBE_TIMEOUT,
-    )));
-    let _guard = ResetProbe;
-
     let fx = Fixture::new();
+    let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
+        WslRunningProbeResult::TimedOut(WSL_RUNNING_PROBE_TIMEOUT),
+    ));
     let skill = fx.create_skill(
         "skill-wsl-forget",
         "wsl-forget-skill",

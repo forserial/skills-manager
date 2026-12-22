@@ -570,6 +570,7 @@ struct StatBatchWork {
     wide_dir_prefix: Vec<u16>,
     items: Vec<(usize, PathBuf)>,
     root_label: String,
+    wsl_probe_pass: Option<hermes_profiles::WslProbePass>,
     cursor: std::sync::atomic::AtomicUsize,
     results: Mutex<Vec<(usize, SkillMdProbe)>>,
     completed: std::sync::atomic::AtomicUsize,
@@ -643,31 +644,38 @@ fn stat_worker_pool() -> &'static Mutex<StatWorkerPool> {
                 .name("sm-eval-stat".to_string())
                 .spawn(move || {
                     while let Ok(work) = rx.recv() {
-                        const CHUNK: usize = 2;
-                        let total = work.items.len();
-                        let mut batch_guard = WorkerBatchGuard::new(&work);
-                        loop {
-                            let start = work
-                                .cursor
-                                .fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
-                            if start >= total {
-                                break;
+                        let run_batch = || {
+                            const CHUNK: usize = 2;
+                            let total = work.items.len();
+                            let mut batch_guard = WorkerBatchGuard::new(&work);
+                            loop {
+                                let start = work
+                                    .cursor
+                                    .fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+                                if start >= total {
+                                    break;
+                                }
+                                let end = (start + CHUNK).min(total);
+                                batch_guard.record_claim(end - start);
+                                for i in start..end {
+                                    let (idx, ref child_path) = work.items[i];
+                                    #[cfg(windows)]
+                                    let probe = find_skill_md_with_wide_prefix(
+                                        &work.wide_dir_prefix,
+                                        child_path,
+                                        &work.root_label,
+                                    );
+                                    #[cfg(not(windows))]
+                                    let probe =
+                                        find_skill_md_non_waking(child_path, &work.root_label);
+                                    batch_guard.push_result(idx, probe);
+                                }
                             }
-                            let end = (start + CHUNK).min(total);
-                            batch_guard.record_claim(end - start);
-                            for i in start..end {
-                                let (idx, ref child_path) = work.items[i];
-                                #[cfg(windows)]
-                                let probe = find_skill_md_with_wide_prefix(
-                                    &work.wide_dir_prefix,
-                                    child_path,
-                                    &work.root_label,
-                                );
-                                #[cfg(not(windows))]
-                                let probe =
-                                    find_skill_md_non_waking(child_path, &work.root_label);
-                                batch_guard.push_result(idx, probe);
-                            }
+                        };
+                        if let Some(pass) = work.wsl_probe_pass.clone() {
+                            hermes_profiles::with_shared_wsl_probe_pass(pass, run_batch);
+                        } else {
+                            run_batch();
                         }
                     }
                 });
@@ -698,6 +706,7 @@ fn probe_plain_dirs_parallel(
         wide_dir_prefix: encode_wide_dir_prefix(parent_dir),
         items,
         root_label: root_label.to_string(),
+        wsl_probe_pass: hermes_profiles::current_wsl_probe_pass(),
         cursor: std::sync::atomic::AtomicUsize::new(0),
         results: Mutex::new(Vec::with_capacity(total)),
         completed: std::sync::atomic::AtomicUsize::new(0),
@@ -3075,18 +3084,20 @@ pub fn evaluate_surface(
     surface_id: &str,
     opts: &EffectiveLoadOptions,
 ) -> Result<EffectiveLoadReportDto, AppError> {
-    let snapshot = EvalStoreSnapshot::load(store, opts.project_id.as_deref())?;
-    let surface = agent_surfaces::get_agent_surface_with_targets(
-        store,
-        surface_id,
-        &snapshot.all_targets,
-        Some(&snapshot.surface_overrides),
-    )
-    .map_err(|err| AppError::internal(format!("{err:#}")))?
-    .ok_or_else(|| AppError::not_found(format!("Unknown agent surface: {surface_id}")))?;
-    Ok(evaluate_surface_with_snapshot(
-        store, &snapshot, &surface, opts,
-    ))
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let snapshot = EvalStoreSnapshot::load(store, opts.project_id.as_deref())?;
+        let surface = agent_surfaces::get_agent_surface_with_targets(
+            store,
+            surface_id,
+            &snapshot.all_targets,
+            Some(&snapshot.surface_overrides),
+        )
+        .map_err(|err| AppError::internal(format!("{err:#}")))?
+        .ok_or_else(|| AppError::not_found(format!("Unknown agent surface: {surface_id}")))?;
+        Ok(evaluate_surface_with_snapshot(
+            store, &snapshot, &surface, opts,
+        ))
+    })
 }
 
 /// Evaluate the effective skill load across all visible (non-hidden) surfaces.
@@ -3094,13 +3105,15 @@ pub fn evaluate_all_surfaces(
     store: &SkillStore,
     opts: &EffectiveLoadOptions,
 ) -> Result<Vec<EffectiveLoadReportDto>, AppError> {
-    let snapshot = EvalStoreSnapshot::load(store, opts.project_id.as_deref())?;
-    let surfaces = agent_surfaces::list_agent_surfaces(store, false)
-        .map_err(|err| AppError::internal(format!("{err:#}")))?;
-    Ok(surfaces
-        .iter()
-        .map(|surface| evaluate_surface_with_snapshot(store, &snapshot, surface, opts))
-        .collect())
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let snapshot = EvalStoreSnapshot::load(store, opts.project_id.as_deref())?;
+        let surfaces = agent_surfaces::list_agent_surfaces(store, false)
+            .map_err(|err| AppError::internal(format!("{err:#}")))?;
+        Ok(surfaces
+            .iter()
+            .map(|surface| evaluate_surface_with_snapshot(store, &snapshot, surface, opts))
+            .collect())
+    })
 }
 
 /// Shared precedence, collision-policy, DMI, and token-accounting input consumed
@@ -12419,6 +12432,7 @@ stamp = 2026-12-19T08:30Z
                 (3, serial_root.join("d")),
             ],
             root_label: "test-pool".to_string(),
+            wsl_probe_pass: None,
             cursor: std::sync::atomic::AtomicUsize::new(0),
             results: Mutex::new(Vec::new()),
             completed: std::sync::atomic::AtomicUsize::new(0),
@@ -15799,21 +15813,13 @@ stamp = 2026-12-19T08:30Z
 
     #[test]
     fn effective_load_skips_wsl_root_fail_closed_on_probe_timeout() {
-        struct ResetProbe;
-        impl Drop for ResetProbe {
-            fn drop(&mut self) {
-                hermes_profiles::set_test_running_wsl_probe_result(None);
-            }
-        }
-        hermes_profiles::set_test_running_wsl_probe_result(Some(
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let _guard = hermes_profiles::scoped_test_running_wsl_probe(Some(
             hermes_profiles::WslRunningProbeResult::TimedOut(
                 hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
             ),
         ));
-        let _guard = ResetProbe;
-
-        let scratch = central_repo::Scratch::new();
-        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
         let wsl_root = r"\\wsl.localhost\timeout-el-sm-a9x\home\u\.hermes\skills";
         store
             .upsert_deployment_target(&DeploymentTargetRecord {
