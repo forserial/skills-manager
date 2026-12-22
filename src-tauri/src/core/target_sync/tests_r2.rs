@@ -1940,3 +1940,92 @@ fn m3_explicit_status_keeps_paused_target_inventory() {
         "zero filesystem probes may touch a stopped WSL UNC root; saw: {probes:?}"
     );
 }
+
+#[test]
+fn forget_deployment_locked_checked_refuses_wsl_deployment_when_probe_times_out() {
+    use crate::core::target_registry::hermes_profiles::{
+        self, WslRunningProbeResult, WSL_RUNNING_PROBE_TIMEOUT,
+    };
+
+    struct ResetProbe;
+    impl Drop for ResetProbe {
+        fn drop(&mut self) {
+            hermes_profiles::set_test_running_wsl_probe_result(None);
+        }
+    }
+    hermes_profiles::set_test_running_wsl_probe_result(Some(WslRunningProbeResult::TimedOut(
+        WSL_RUNNING_PROBE_TIMEOUT,
+    )));
+    let _guard = ResetProbe;
+
+    let fx = Fixture::new();
+    let skill = fx.create_skill(
+        "skill-wsl-forget",
+        "wsl-forget-skill",
+        "local",
+        &[("SKILL.md", "---\nname: wsl-forget-skill\n---\nv1\n")],
+    );
+    let now = chrono::Utc::now().timestamp_millis();
+    let wsl_root = r"\\wsl.localhost\timeout-forget-sm-a9x\home\u\.freehand\skills";
+    let wsl_slot = r"\\wsl.localhost\timeout-forget-sm-a9x\home\u\.freehand\skills\wsl-forget-skill";
+
+    fx.store
+        .upsert_deployment_target(&DeploymentTargetRecord {
+            id: "global:freehand".to_string(),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "freehand".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "Freehand".to_string(),
+            skills_dir: wsl_root.to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "custom_tool".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    fx.store
+        .upsert_deployment(&DeploymentRecord {
+            id: "dep-wsl-forget-timeout".to_string(),
+            skill_id: skill.id.clone(),
+            target_id: "global:freehand".to_string(),
+            relative_path: "wsl-forget-skill".to_string(),
+            target_path: wsl_slot.to_string(),
+            mode: "copy".to_string(),
+            enabled: true,
+            status: "ok".to_string(),
+            synced_at: Some(now),
+            last_error: None,
+            source_hash: skill.content_hash.clone(),
+            deployed_tree_oid: None,
+        })
+        .unwrap();
+
+    let _ = safety::take_fs_probes();
+    let err = forget_deployment_locked_checked(&fx.store, "dep-wsl-forget-timeout", true, true)
+        .expect_err("checked forget must fail closed when WSL probe times out");
+    assert!(
+        err.message.contains("timed out"),
+        "expected timeout conflict message, got: {}",
+        err.message
+    );
+    assert!(
+        fx.store
+            .get_deployment("dep-wsl-forget-timeout")
+            .unwrap()
+            .is_some(),
+        "deployment row must be preserved when WSL probe times out"
+    );
+    let probes = safety::take_fs_probes();
+    assert!(
+        !probes
+            .iter()
+            .any(|p| p.to_string_lossy().to_lowercase().contains("timeout-forget-sm-a9x")),
+        "zero filesystem probes may touch a WSL UNC path on timeout; saw: {probes:?}"
+    );
+}

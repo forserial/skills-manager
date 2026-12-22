@@ -1192,8 +1192,8 @@ fn increment_summary_class(summary: &mut TargetScanSummaryDto, class: OwnershipC
 }
 
 fn check_scan_root_non_waking(effective_root: &str) -> Result<(), String> {
-    if let Some(distro) = hermes_profiles::is_stopped_wsl_path(effective_root) {
-        return Err(format!("wsl_distro_stopped:{distro}"));
+    if let Some(block) = hermes_profiles::check_wsl_path_block(effective_root) {
+        return Err(block.short_reason());
     }
     match skill_identity::resolve_path_non_waking(Path::new(effective_root), true, false) {
         NonWakingPathStatus::Resolved { is_dir: true, .. } => Ok(()),
@@ -4485,11 +4485,11 @@ fn inspect_deployment_pointers_plan(
         }
 
         // Validate target root non-waking BEFORE touching any deployment path.
-        if let Some(distro) = hermes_profiles::is_stopped_wsl_path(&effective_root) {
+        if let Some(block) = hermes_profiles::check_wsl_path_block(&effective_root) {
             skipped_targets.push(SkippedReconcileTargetDto {
                 target_id: target.id.clone(),
                 display_name: target.display_name.clone(),
-                reason: format!("wsl_distro_stopped:{distro}"),
+                reason: block.short_reason(),
             });
             continue;
         }

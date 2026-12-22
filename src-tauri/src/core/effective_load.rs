@@ -15796,4 +15796,63 @@ stamp = 2026-12-19T08:30Z
             "dormant exclusion on shadowed entry must be marked ad-hoc"
         );
     }
+
+    #[test]
+    fn effective_load_skips_wsl_root_fail_closed_on_probe_timeout() {
+        struct ResetProbe;
+        impl Drop for ResetProbe {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_probe_result(None);
+            }
+        }
+        hermes_profiles::set_test_running_wsl_probe_result(Some(
+            hermes_profiles::WslRunningProbeResult::TimedOut(
+                hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
+            ),
+        ));
+        let _guard = ResetProbe;
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        let wsl_root = r"\\wsl.localhost\timeout-el-sm-a9x\home\u\.hermes\skills";
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "instance:hermes:wsl:timeout-el-sm-a9x".to_string(),
+                kind: TargetKind::AgentInstance,
+                agent_key: "hermes".to_string(),
+                instance_key: Some("wsl:timeout-el-sm-a9x".to_string()),
+                project_id: None,
+                display_name: "Hermes (WSL timeout-el-sm-a9x)".to_string(),
+                skills_dir: wsl_root.to_string(),
+                disabled_dir: None,
+                recursive_scan: true,
+                sync_mode_override: Some("copy".to_string()),
+                auto_link_identical: false,
+                discovery_source: "wsl_manual".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let report = evaluate_surface(
+            &store,
+            "wsl:timeout-el-sm-a9x:hermes",
+            &EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !report.incomplete_roots.is_empty(),
+            "timed-out WSL probe must record an incomplete_root rather than treating root as empty"
+        );
+        assert!(
+            report
+                .incomplete_roots
+                .iter()
+                .any(|r| r.kind == "wsl_stopped" && r.message.contains("timed out")),
+            "expected wsl_stopped skip with timeout message, got: {:?}",
+            report.incomplete_roots
+        );
+    }
 }

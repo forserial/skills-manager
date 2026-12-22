@@ -5485,11 +5485,16 @@ fn resync_copies_after_update(
         return resync_copy_targets(store, skill_id);
     }
     let current = ignore_manifest_of(library).map_err(AppError::io)?;
-    resync_copies_where(store, skill_id, |target| {
+    let outcome = resync_copies_where(store, skill_id, |target| {
         Ok(copy_ignore_manifest(target)?
             .is_some_and(|rules| rules != current && replaced.contains(&rules)))
     })?;
-    forget_replaced_ignore_files(skill_id).map_err(AppError::io)
+    // Keep the replaced-ignore-files record if any offline copy target was
+    // skipped so it is still checked once its WSL distro or root returns.
+    if outcome.skipped_offline == 0 {
+        forget_replaced_ignore_files(skill_id).map_err(AppError::io)?;
+    }
+    Ok(())
 }
 
 /// The `.gitignore` files of the deployed copy at `target`, `None` when they
@@ -5516,9 +5521,30 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
+struct ResyncCopiesOutcome {
+    rewritten: usize,
+    skipped_offline: usize,
+}
+
+/// Non-waking guard for copy-mode resync targets: returns `Some(reason)` when
+/// `target_path` lies inside a stopped WSL distribution, a timed-out/unavailable
+/// WSL status probe, or an offline root (directly or via an ancestor/leaf link).
+fn offline_copy_resync_reason(target_path: &Path) -> Option<String> {
+    let raw = target_path.to_string_lossy();
+    if let Some(reason) = crate::core::skill_identity::is_offline_or_stopped_wsl_path(&raw) {
+        return Some(reason);
+    }
+    match crate::core::skill_identity::resolve_path_non_waking(target_path, true, true) {
+        crate::core::skill_identity::NonWakingPathStatus::UnavailableOffline { reason } => {
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
 /// [`resync_copy_targets`], returning how many deployed copies it rewrote.
 fn resync_stale_copies(store: &SkillStore, skill_id: &str) -> Result<usize, AppError> {
-    resync_copies_where(store, skill_id, |_| Ok(false))
+    Ok(resync_copies_where(store, skill_id, |_| Ok(false))?.rewritten)
 }
 
 /// Rewrite the deployed copies of `skill_id` that are not current, and those
@@ -5527,7 +5553,7 @@ fn resync_copies_where(
     store: &SkillStore,
     skill_id: &str,
     outdated_rules: impl Fn(&Path) -> Result<bool, AppError>,
-) -> Result<usize, AppError> {
+) -> Result<ResyncCopiesOutcome, AppError> {
     let skill = store
         .get_skill_by_id(skill_id)
         .map_err(AppError::db)?
@@ -5538,18 +5564,31 @@ fn resync_copies_where(
         .map_err(AppError::db)?;
 
     let mut rewritten = 0;
+    let mut skipped_offline = 0;
     for target in targets {
         if target.mode != "copy" {
             continue;
         }
+        let target_path = Path::new(&target.target_path);
+        if let Some(reason) = offline_copy_resync_reason(target_path) {
+            log::warn!(
+                "Skipping copy resync for skill '{}' at offline target '{}': {}",
+                skill.name,
+                target.target_path,
+                reason
+            );
+            skipped_offline += 1;
+            continue;
+        }
+
         // An update that changed no content leaves the copies alone.
         if scenario_service::recorded_target_is_current(
             Some(&target),
             &source,
-            Path::new(&target.target_path),
+            target_path,
             sync_engine::SyncMode::Copy,
             skill.content_hash.as_deref(),
-        ) && !outdated_rules(Path::new(&target.target_path))?
+        ) && !outdated_rules(target_path)?
         {
             continue;
         }
@@ -5559,7 +5598,7 @@ fn resync_copies_where(
         // refuses if what is on disk no longer matches that record.
         sync_engine::sync_skill(
             &source,
-            Path::new(&target.target_path),
+            target_path,
             sync_engine::SyncMode::Copy,
             sync_engine::ReplacePolicy::Recorded {
                 mode: target.mode.as_str(),
@@ -5580,7 +5619,10 @@ fn resync_copies_where(
         rewritten += 1;
     }
 
-    Ok(rewritten)
+    Ok(ResyncCopiesOutcome {
+        rewritten,
+        skipped_offline,
+    })
 }
 
 #[tauri::command]
@@ -6390,6 +6432,156 @@ mod tests {
             "dist/\nbuild/\n"
         );
         assert!(replaced_ignore_files("skill-1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn resync_copies_after_update_skips_offline_and_stopped_wsl_copy_targets_without_touching_disk() {
+        use crate::core::baseline::{
+            ignore_manifest_of, remember_replaced_ignore_files, replaced_ignore_files,
+        };
+        use crate::core::skill_identity::OfflineRootGuard;
+        use crate::core::target_registry::hermes_profiles;
+
+        struct ResetWsl;
+        impl Drop for ResetWsl {
+            fn drop(&mut self) {
+                hermes_profiles::set_test_running_wsl_distros(None);
+            }
+        }
+        hermes_profiles::set_test_running_wsl_distros(Some(vec!["openclaw".to_string()]));
+        let _wsl_guard = ResetWsl;
+
+        let repo = test_repo();
+        let central = write_skill_dir("wsl-copy-skill");
+        fs::write(central.join("SKILL.md"), "---\nname: wsl-copy-skill\n---\nupdated body\n")
+            .unwrap();
+        fs::write(central.join(".gitignore"), "dist/\nbuild/\n").unwrap();
+        let new_hash = crate::core::content_hash::hash_directory(&central).unwrap();
+        repo.store
+            .insert_skill(&SkillRecord {
+                content_hash: Some(new_hash.clone()),
+                ..sample_skill("skill-wsl-copy", "wsl-copy-skill", &central)
+            })
+            .unwrap();
+
+        // 1. Online local copy target (positive control: MUST be updated).
+        let online_copy = repo._tmp.path().join("online-agent/wsl-copy-skill");
+        fs::create_dir_all(&online_copy).unwrap();
+        fs::write(
+            online_copy.join("SKILL.md"),
+            "---\nname: wsl-copy-skill\n---\nstale body\n",
+        )
+        .unwrap();
+        fs::write(online_copy.join(".gitignore"), "dist/\n").unwrap();
+
+        // 2. Simulated offline root copy target (MUST NOT be modified on disk).
+        let offline_root = repo._tmp.path().join("offline-wsl-root");
+        let offline_copy = offline_root.join("wsl-copy-skill");
+        fs::create_dir_all(&offline_copy).unwrap();
+        fs::write(
+            offline_copy.join("SKILL.md"),
+            "---\nname: wsl-copy-skill\n---\nuntouched offline body\n",
+        )
+        .unwrap();
+        fs::write(offline_copy.join(".gitignore"), "dist/\n").unwrap();
+        let replaced = ignore_manifest_of(&offline_copy).unwrap();
+        remember_replaced_ignore_files(
+            "skill-wsl-copy",
+            &replaced,
+            &ignore_manifest_of(&central).unwrap(),
+        )
+        .unwrap();
+
+        // 3. Stopped WSL UNC copy target (synthetic non-existent distro name so
+        //    no real WSL distro is ever referenced in tests).
+        let stopped_wsl_copy =
+            r"\\wsl.localhost\stopped-test-distro-sm-a9x\home\u\.freehand\skills\wsl-copy-skill";
+
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-offline".to_string(),
+                skill_id: "skill-wsl-copy".to_string(),
+                tool: "offline_sim".to_string(),
+                target_path: offline_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("old-hash".to_string()),
+            })
+            .unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-wsl-stopped".to_string(),
+                skill_id: "skill-wsl-copy".to_string(),
+                tool: "freehand".to_string(),
+                target_path: stopped_wsl_copy.to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("old-hash".to_string()),
+            })
+            .unwrap();
+        repo.store
+            .insert_target(&SkillTargetRecord {
+                id: "t-online".to_string(),
+                skill_id: "skill-wsl-copy".to_string(),
+                tool: "cursor".to_string(),
+                target_path: online_copy.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: Some("old-hash".to_string()),
+            })
+            .unwrap();
+
+        let _offline_guard = OfflineRootGuard::new(vec![offline_root]);
+        resync_copies_after_update(&repo.store, "skill-wsl-copy", &central)
+            .expect("resync should succeed while skipping offline/stopped WSL copy targets");
+
+        // Positive control: online local copy was updated.
+        assert!(
+            fs::read_to_string(online_copy.join("SKILL.md"))
+                .unwrap()
+                .contains("updated body"),
+            "online local copy target must still be resynced"
+        );
+        // Forbidden side effect check: offline copy was NOT touched on disk.
+        assert!(
+            fs::read_to_string(offline_copy.join("SKILL.md"))
+                .unwrap()
+                .contains("untouched offline body"),
+            "offline copy target must not be touched on disk"
+        );
+        // DB state check: skipped targets retain their old source_hash (still marked stale).
+        let stored = repo.store.get_targets_for_skill("skill-wsl-copy").unwrap();
+        let wsl_row = stored.iter().find(|t| t.id == "t-wsl-stopped").unwrap();
+        assert_eq!(wsl_row.source_hash.as_deref(), Some("old-hash"));
+        let offline_row = stored.iter().find(|t| t.id == "t-offline").unwrap();
+        assert_eq!(offline_row.source_hash.as_deref(), Some("old-hash"));
+        let online_row = stored.iter().find(|t| t.id == "t-online").unwrap();
+        assert_eq!(online_row.source_hash.as_deref(), Some(new_hash.as_str()));
+        // Replaced ignore files record MUST be retained until offline copies are checked.
+        assert_eq!(
+            replaced_ignore_files("skill-wsl-copy").unwrap(),
+            vec![replaced.clone()]
+        );
+
+        // Also verify fail-closed skip when the WSL probe itself times out (even for a
+        // distro that might otherwise have been running).
+        hermes_profiles::set_test_running_wsl_probe_result(Some(
+            hermes_profiles::WslRunningProbeResult::TimedOut(
+                hermes_profiles::WSL_RUNNING_PROBE_TIMEOUT,
+            ),
+        ));
+        resync_copies_after_update(&repo.store, "skill-wsl-copy", &central)
+            .expect("resync should also fail closed and skip WSL copy targets on probe timeout");
+        assert_eq!(
+            replaced_ignore_files("skill-wsl-copy").unwrap(),
+            vec![replaced]
+        );
     }
 
     /// Codex #11: updating an owner-only skill folder copies its private

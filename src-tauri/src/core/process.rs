@@ -26,6 +26,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// blocks on a full pipe.
 const STDERR_CAP: usize = 64 * 1024;
 
+/// How much stdout [`run_output_bounded`] keeps. The rest is drained and
+/// dropped so a noisy child never blocks on a full OS pipe buffer.
+const BOUNDED_STDOUT_CAP: usize = 256 * 1024;
+
+/// Poll step for short-lived bounded probes (keeps fast commands responsive
+/// without spinning the CPU).
+const BOUNDED_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
+/// Raw output captured by [`run_output_bounded`].
+#[derive(Debug, Clone)]
+pub struct BoundedOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
 /// How long to wait, after the child exits, for its output pipes to close. A
 /// grandchild that inherited the pipes can hold them open forever; past this
 /// the remaining output is abandoned rather than hanging the caller.
@@ -226,7 +242,98 @@ fn read_lines(stdout: impl Read, tx: mpsc::Sender<String>) {
     }
 }
 
-fn read_capped(mut source: impl Read, cap: usize) -> String {
+/// Run `cmd` to completion under a strict wall-clock deadline and return raw
+/// (un-decoded) stdout/stderr bytes so callers can decode UTF-16LE or UTF-8
+/// without lossy line splitting.
+///
+/// Stdin is attached to null; stdout and stderr are drained concurrently on
+/// background reader threads (capped in memory, drained to EOF) so the child
+/// cannot deadlock on a full OS pipe buffer. If `timeout` expires before exit,
+/// the entire process tree is killed and reaped via [`kill_tree`].
+pub fn run_output_bounded(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<BoundedOutput, ProcessError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(ProcessError::Spawn)?;
+
+    let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let _ = stdout_tx.send(read_bytes_capped(stdout, BOUNDED_STDOUT_CAP));
+        });
+    } else {
+        drop(stdout_tx);
+    }
+
+    let (stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let _ = stderr_tx.send(read_bytes_capped(stderr, STDERR_CAP));
+        });
+    } else {
+        drop(stderr_tx);
+    }
+
+    let deadline = Instant::now().checked_add(timeout);
+    let mut stdout_bytes: Option<Vec<u8>> = None;
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if deadline.is_some_and(|d| now >= d) {
+                    kill_tree(&mut child);
+                    return Err(ProcessError::TimedOut(timeout));
+                }
+                let step = deadline
+                    .map(|d| d.saturating_duration_since(now).min(BOUNDED_POLL_INTERVAL))
+                    .unwrap_or(BOUNDED_POLL_INTERVAL);
+                if stdout_bytes.is_none() {
+                    match stdout_rx.recv_timeout(step) {
+                        Ok(bytes) => stdout_bytes = Some(bytes),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => stdout_bytes = Some(Vec::new()),
+                    }
+                } else {
+                    std::thread::sleep(step);
+                }
+            }
+            Err(e) => {
+                kill_tree(&mut child);
+                return Err(ProcessError::Wait(e));
+            }
+        }
+    };
+
+    let drain_deadline = Instant::now() + DRAIN_GRACE;
+    let stdout = match stdout_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let wait = drain_deadline.saturating_duration_since(Instant::now());
+            stdout_rx.recv_timeout(wait).unwrap_or_default()
+        }
+    };
+    let stderr_wait = drain_deadline.saturating_duration_since(Instant::now());
+    let stderr = stderr_rx.recv_timeout(stderr_wait).unwrap_or_default();
+
+    Ok(BoundedOutput {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn read_bytes_capped(mut source: impl Read, cap: usize) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -238,7 +345,11 @@ fn read_capped(mut source: impl Read, cap: usize) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&kept).into_owned()
+    kept
+}
+
+fn read_capped(source: impl Read, cap: usize) -> String {
+    String::from_utf8_lossy(&read_bytes_capped(source, cap)).into_owned()
 }
 
 /// Kill `child` and everything it started, then reap it.
@@ -310,6 +421,7 @@ pub(crate) mod tests {
     }
 
     const PROBE_ENV: &str = "SKILLS_MANAGER_PROCESS_TREE_PROBE";
+    const PROBE_PID_FILE_ENV: &str = "SKILLS_MANAGER_PROCESS_TREE_PROBE_PID_FILE";
 
     /// Not a real test: the process-tree tests below run this binary again,
     /// filtered to this function, as a grandchild that reports its PID and
@@ -319,7 +431,11 @@ pub(crate) mod tests {
         if std::env::var_os(PROBE_ENV).is_none() {
             return;
         }
-        println!("PROBE_PID={}", std::process::id());
+        let pid = std::process::id();
+        if let Some(pid_file) = std::env::var_os(PROBE_PID_FILE_ENV) {
+            let _ = std::fs::write(pid_file, pid.to_string());
+        }
+        println!("PROBE_PID={pid}");
         std::thread::sleep(Duration::from_secs(60));
     }
 
@@ -515,6 +631,35 @@ pub(crate) mod tests {
         assert!(
             gone_within(pid, Duration::from_secs(5)),
             "grandchild {pid} survived the timeout"
+        );
+    }
+
+    #[test]
+    fn run_output_bounded_captures_raw_bytes_and_kills_process_tree_on_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("probe.pid");
+        let mut cmd = shell_with_probe_grandchild();
+        cmd.env(PROBE_PID_FILE_ENV, &pid_file);
+
+        let started = Instant::now();
+        let result = run_output_bounded(cmd, Duration::from_secs(4));
+        assert!(
+            matches!(result, Err(ProcessError::TimedOut(d)) if d == Duration::from_secs(4)),
+            "expected TimedOut(4s), got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "bounded run must abort promptly instead of waiting 60s; took {:?}",
+            started.elapsed()
+        );
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild should have recorded its PID before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            gone_within(pid, Duration::from_secs(5)),
+            "grandchild {pid} survived run_output_bounded timeout"
         );
     }
 }
