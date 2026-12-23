@@ -175,6 +175,9 @@ pub fn effective_target_skills_dir(
 std::thread_local! {
     static TEST_OFFLINE_ROOTS: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+std::thread_local! {
     static TEST_FS_ACCESS_LOG: std::cell::RefCell<Option<Vec<PathBuf>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -377,26 +380,25 @@ impl Drop for OfflineRootGuard {
 }
 
 /// RAII test guard recording every path passed to OS filesystem calls inside
-/// the non-waking resolver (`R2-05`).
-#[cfg(test)]
-pub(crate) struct FsAccessLogGuard {
+/// the non-waking resolver (`R2-05`). Exposed hidden for binary integration
+/// tests (such as `skills-manager-cli`, `CODEX-SMD1J-4`).
+#[doc(hidden)]
+pub struct FsAccessLogGuard {
     prev: Option<Vec<PathBuf>>,
 }
 
-#[cfg(test)]
 impl FsAccessLogGuard {
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         let prev = TEST_FS_ACCESS_LOG
             .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), Some(Vec::new())));
         Self { prev }
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<PathBuf> {
+    pub fn snapshot(&self) -> Vec<PathBuf> {
         TEST_FS_ACCESS_LOG.with(|slot| slot.borrow().clone().unwrap_or_default())
     }
 }
 
-#[cfg(test)]
 impl Drop for FsAccessLogGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
@@ -418,14 +420,11 @@ pub(crate) fn has_test_offline_roots() -> bool {
 
 #[inline]
 fn record_test_fs_access(path: &Path) {
-    #[cfg(test)]
     TEST_FS_ACCESS_LOG.with(|slot| {
         if let Some(ref mut log) = *slot.borrow_mut() {
             log.push(path.to_path_buf());
         }
     });
-    #[cfg(not(test))]
-    let _ = path;
 }
 
 /// Strip Windows verbatim/NT device prefixes (`\\?\`, `\??\`, `\\?\UNC\`) for

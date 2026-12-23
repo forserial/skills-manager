@@ -4829,17 +4829,24 @@ fn run_skill_target_undeploy_in_pass(
     let mut failed = Vec::new();
     let mut changed_count = 0usize;
 
-    for (target, _) in &resolved_targets {
+    // Share one read-only physical-path cache across unified-target dry-run
+    // planning, or one continuous `RepoLock` + fresh post-lock cache per target
+    // batch in live mode, dropping both before any legacy `--agent` work
+    // (`CODEX-SMD1J-1`, `CODEX-SMD1J-4`, `AGY-SMD1J-2`).
+    let run_target_skills = |target_id: &str,
+                             undeployed: &mut Vec<app_lib::core::target_deploy::TargetUndeployOutcome>,
+                             failed: &mut Vec<SkillTargetUndeployFailure>,
+                             changed_count: &mut usize| {
         for skill in &skills {
             match target_deploy_cmd::undeploy_skill_from_target_internal(
                 store,
                 &skill.id,
-                &target.id,
+                target_id,
                 opts.clone(),
             ) {
                 Ok(outcome) => {
                     if outcome.changed {
-                        changed_count += 1;
+                        *changed_count += 1;
                         if !opts.dry_run {
                             store.log_audit(
                                 AuditDraft::new("undeploy")
@@ -4854,9 +4861,46 @@ fn run_skill_target_undeploy_in_pass(
                 Err(err) => {
                     failed.push(SkillTargetUndeployFailure {
                         skill_id: skill.id.clone(),
-                        target_id: target.id.clone(),
+                        target_id: target_id.to_string(),
                         message: err.to_string(),
                     });
+                }
+            }
+        }
+    };
+
+    if !resolved_targets.is_empty() && !skills.is_empty() {
+        if opts.dry_run {
+            let _ = app_lib::core::target_deploy::with_target_undeploy_batch_scope(
+                true,
+                "undeploy skills from target",
+                || {
+                    for (target, _) in &resolved_targets {
+                        run_target_skills(&target.id, &mut undeployed, &mut failed, &mut changed_count);
+                    }
+                },
+            );
+        } else {
+            for (target, _) in &resolved_targets {
+                if let Err(err) = app_lib::core::target_deploy::with_target_undeploy_batch_scope(
+                    false,
+                    "undeploy skills from target",
+                    || {
+                        run_target_skills(
+                            &target.id,
+                            &mut undeployed,
+                            &mut failed,
+                            &mut changed_count,
+                        )
+                    },
+                ) {
+                    for skill in &skills {
+                        failed.push(SkillTargetUndeployFailure {
+                            skill_id: skill.id.clone(),
+                            target_id: target.id.clone(),
+                            message: err.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -11026,6 +11070,429 @@ mod project_tests {
                 !local_skills_dir.join(sid).exists(),
                 "live presets sync must remove excluded skill {sid}"
             );
+        }
+    }
+
+    #[test]
+    fn cli_preset_bindings_and_skills_target_undeploy_dedup_disjoint_rows_dry_and_live() {
+        use app_lib::core::skill_identity::FsAccessLogGuard;
+        use app_lib::core::skill_store::{ScenarioRecord, SkillRecord, SkillTargetRecord};
+        use app_lib::core::target_registry::hermes_profiles::{self, WslRunningProbeResult};
+        use app_lib::core::target_registry::{
+            DeploymentRecord, DeploymentTargetRecord, TargetKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _runtime_guard = CliRuntimeOverrideGuard::acquire();
+        // Install the fake stopped WSL probe runner BEFORE any target setup or
+        // seed deploys so binary tests never spawn real `wsl.exe` (`CODEX-SMD1J-5`).
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        let scratch = tempfile::tempdir().unwrap();
+        let scratch_canon = dunce::canonicalize(scratch.path()).unwrap();
+        let base = scratch_canon.join("base");
+        let home = scratch_canon.join("home");
+        let skills_dir = base.join("skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills_dir.clone()));
+        central_repo::set_runtime_home_dir_override(Some(home));
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        // Primary target from which K=4 skills will be undeployed via both
+        // `skills undeploy` and `presets undeploy`.
+        let primary_dir = scratch_canon.join("primary-skills");
+        fs::create_dir_all(&primary_dir).unwrap();
+        let primary_target = DeploymentTargetRecord {
+            id: "instance:codex:profile:primary".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("profile:primary".to_string()),
+            project_id: None,
+            display_name: "Primary Local".to_string(),
+            skills_dir: primary_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Disjoint ordinary target (3 existing rows + 1 missing-tail row).
+        let ordinary_dir = scratch_canon.join("ordinary-skills");
+        fs::create_dir_all(&ordinary_dir).unwrap();
+        let ordinary_target = DeploymentTargetRecord {
+            id: "instance:codex:profile:ordinary".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("profile:ordinary".to_string()),
+            project_id: None,
+            display_name: "Ordinary Disjoint".to_string(),
+            skills_dir: ordinary_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Disjoint parent-aliased target (3 existing rows + 1 missing-tail row).
+        let aliased_real_parent = scratch_canon.join("aliased-real-parent");
+        let aliased_real_dir = aliased_real_parent.join("skills");
+        fs::create_dir_all(&aliased_real_dir).unwrap();
+        let aliased_link_parent = scratch_canon.join("aliased-link-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&aliased_real_parent, &aliased_link_parent)
+                .is_err()
+            {
+                junction::create(&aliased_real_parent, &aliased_link_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&aliased_real_parent, &aliased_link_parent).unwrap();
+        }
+        let aliased_link_dir = aliased_link_parent.join("skills");
+        let aliased_target = DeploymentTargetRecord {
+            id: "instance:codex:profile:aliased".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("profile:aliased".to_string()),
+            project_id: None,
+            display_name: "Aliased Disjoint".to_string(),
+            skills_dir: aliased_link_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Synthetic stopped WSL target.
+        let wsl_freehand = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        store.upsert_deployment_target(&primary_target).unwrap();
+        store.upsert_deployment_target(&ordinary_target).unwrap();
+        store.upsert_deployment_target(&aliased_target).unwrap();
+        store.upsert_deployment_target(&wsl_freehand).unwrap();
+
+        let add_skill = |id: &str| {
+            let dir = central_repo::skills_dir().join(id);
+            write_skill(&dir, id, &format!("# {id}"));
+            let hash = app_lib::core::content_hash::hash_directory(&dir).ok();
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: Some(format!("Skill {id}")),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: hash,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        };
+
+        let batch_skills: Vec<String> = (0..4).map(|i| format!("batch-rm-{i}")).collect();
+        for sid in &batch_skills {
+            add_skill(sid);
+        }
+
+        // Seed stable ordinary rows (3 existing + 1 missing).
+        let mut ordinary_existing_paths = Vec::new();
+        for idx in 0..3 {
+            let sid = format!("ord-keep-{idx}");
+            add_skill(&sid);
+            app_lib::core::target_deploy::deploy_skill_to_target(
+                &store,
+                &sid,
+                &ordinary_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            ordinary_existing_paths.push(ordinary_dir.join(&sid));
+        }
+        let ord_missing_sid = "ord-missing-0";
+        add_skill(ord_missing_sid);
+        let ord_missing_path = ordinary_dir.join(ord_missing_sid);
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-ord-missing-0".to_string(),
+                skill_id: ord_missing_sid.to_string(),
+                target_id: ordinary_target.id.clone(),
+                relative_path: ord_missing_sid.to_string(),
+                target_path: ord_missing_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Seed stable parent-aliased rows (3 existing + 1 missing).
+        let mut aliased_real_existing_paths = Vec::new();
+        for idx in 0..3 {
+            let sid = format!("alias-keep-{idx}");
+            add_skill(&sid);
+            app_lib::core::target_deploy::deploy_skill_to_target(
+                &store,
+                &sid,
+                &aliased_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            aliased_real_existing_paths.push(aliased_real_dir.join(&sid));
+        }
+        let alias_missing_sid = "alias-missing-0";
+        add_skill(alias_missing_sid);
+        let alias_missing_link_path = aliased_link_dir.join(alias_missing_sid);
+        let alias_missing_real_path = aliased_real_dir.join(alias_missing_sid);
+        store
+            .upsert_deployment(&DeploymentRecord {
+                id: "dep-alias-missing-0".to_string(),
+                skill_id: alias_missing_sid.to_string(),
+                target_id: aliased_target.id.clone(),
+                relative_path: alias_missing_sid.to_string(),
+                target_path: alias_missing_link_path.to_string_lossy().to_string(),
+                mode: "copy".to_string(),
+                enabled: true,
+                status: "ok".to_string(),
+                synced_at: Some(1),
+                last_error: None,
+                source_hash: None,
+                deployed_tree_oid: None,
+            })
+            .unwrap();
+
+        // Seed synthetic stopped WSL rows across both `deployments` and `skill_targets`.
+        for idx in 0..4 {
+            let sid = format!("wsl-row-{idx}");
+            add_skill(&sid);
+            let wsl_path = format!(r"\\wsl.localhost\freehand\home\u\.hermes\skills\{sid}");
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-batch-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: wsl_freehand.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: wsl_path.clone(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: format!("leg-batch-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    tool: "hermes".to_string(),
+                    target_path: wsl_path,
+                    mode: "copy".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+
+        // Helper verifying positive cold observations bounded independently of K=4.
+        let assert_disjoint_leaf_reads_bounded = |phase: &str, probed: &[PathBuf]| {
+            for p in &ordinary_existing_paths {
+                let hits = probed.iter().filter(|x| *x == p).count();
+                assert!(
+                    (1..=2).contains(&hits),
+                    "{phase}: ordinary disjoint leaf {} expected 1..=2 probes across K=4 removals, got {hits}",
+                    p.display()
+                );
+            }
+            for p in &aliased_real_existing_paths {
+                let hits = probed.iter().filter(|x| *x == p).count();
+                assert!(
+                    (1..=2).contains(&hits),
+                    "{phase}: parent-aliased disjoint leaf {} expected 1..=2 probes across K=4 removals, got {hits}",
+                    p.display()
+                );
+            }
+            let ord_miss_hits = probed.iter().filter(|x| *x == &ord_missing_path).count();
+            assert_eq!(
+                ord_miss_hits, 1,
+                "{phase}: ordinary missing-tail row expected exactly 1 probe across K=4 removals, got {ord_miss_hits}"
+            );
+            let alias_miss_hits = probed
+                .iter()
+                .filter(|x| *x == &alias_missing_real_path)
+                .count();
+            assert_eq!(
+                alias_miss_hits, 1,
+                "{phase}: parent-aliased missing-tail row expected exactly 1 probe across K=4 removals, got {alias_miss_hits}"
+            );
+        };
+
+        // Helper deploying all K=4 batch skills into `primary_target`.
+        let deploy_batch_skills = || {
+            for sid in &batch_skills {
+                app_lib::core::target_deploy::deploy_skill_to_target(
+                    &store,
+                    sid,
+                    &primary_target.id,
+                    TargetDeployOptions::default(),
+                )
+                .unwrap();
+            }
+        };
+
+        deploy_batch_skills();
+        assert!(probe_calls.swap(0, Ordering::SeqCst) >= 1);
+
+        // (1) `skills undeploy s0 s1 s2 s3 --target T --dry-run`
+        let fs_log = FsAccessLogGuard::start();
+        let skills_dry = run_skill_target_undeploy(
+            &store,
+            &batch_skills,
+            &[],
+            std::slice::from_ref(&primary_target.id),
+            TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap();
+        let probed = fs_log.snapshot();
+        drop(fs_log);
+        assert!(skills_dry.ok && skills_dry.changed_count == 4);
+        assert_eq!(probe_calls.swap(0, Ordering::SeqCst), 1);
+        assert_disjoint_leaf_reads_bounded("skills undeploy --dry-run", &probed);
+
+        // (2) `skills undeploy s0 s1 s2 s3 --target T` (live)
+        let fs_log = FsAccessLogGuard::start();
+        let skills_live = run_skill_target_undeploy(
+            &store,
+            &batch_skills,
+            &[],
+            std::slice::from_ref(&primary_target.id),
+            TargetUndeployOptions::default(),
+        )
+        .unwrap();
+        let probed = fs_log.snapshot();
+        drop(fs_log);
+        assert!(skills_live.ok && skills_live.changed_count == 4);
+        assert_eq!(probe_calls.swap(0, Ordering::SeqCst), 1);
+        assert_disjoint_leaf_reads_bounded("skills undeploy live", &probed);
+        for sid in &batch_skills {
+            assert!(!primary_dir.join(sid).exists());
+        }
+
+        // Re-deploy K=4 skills and create preset `p-batch-rm` containing them.
+        let preset = ScenarioRecord {
+            id: "p-batch-rm".to_string(),
+            name: "Batch Remove Preset".to_string(),
+            description: None,
+            icon: None,
+            sort_order: 0,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.insert_scenario(&preset).unwrap();
+        for sid in &batch_skills {
+            store.add_skill_to_scenario(&preset.id, sid).unwrap();
+        }
+        deploy_batch_skills();
+        probe_calls.store(0, Ordering::SeqCst);
+
+        // (3) `presets undeploy P --target T --dry-run`
+        let fs_log = FsAccessLogGuard::start();
+        let preset_dry = preset_bindings_cli::execute_preset_deploy_to_resolved_targets(
+            &store,
+            &preset,
+            &batch_skills,
+            vec![primary_target.clone()],
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        let probed = fs_log.snapshot();
+        drop(fs_log);
+        assert!(preset_dry.ok && preset_dry.targets[0].undeploy.len() == 4);
+        assert_eq!(probe_calls.swap(0, Ordering::SeqCst), 1);
+        assert_disjoint_leaf_reads_bounded("presets undeploy --dry-run", &probed);
+
+        // (4) `presets undeploy P --target T` (live)
+        let fs_log = FsAccessLogGuard::start();
+        let preset_live = preset_bindings_cli::execute_preset_deploy_to_resolved_targets(
+            &store,
+            &preset,
+            &batch_skills,
+            vec![primary_target.clone()],
+            false,
+            false,
+            None,
+        )
+        .unwrap();
+        let probed = fs_log.snapshot();
+        drop(fs_log);
+        assert!(preset_live.ok && preset_live.targets[0].undeploy.len() == 4);
+        assert_eq!(probe_calls.swap(0, Ordering::SeqCst), 1);
+        assert_disjoint_leaf_reads_bounded("presets undeploy live", &probed);
+        for sid in &batch_skills {
+            assert!(!primary_dir.join(sid).exists());
         }
     }
 }

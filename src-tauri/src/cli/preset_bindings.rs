@@ -1766,31 +1766,48 @@ fn execute_preset_deploy_to_resolved_targets_in_pass(
         } else {
             // Never short-circuit mid-batch on a single skill/target undeploy
             // failure; preserve every completed receipt before returning
-            // non-zero (`AGY-W9-W2-4`, `CODEX-W9-W2-3`).
+            // non-zero (`AGY-W9-W2-4`, `CODEX-W9-W2-3`). Hold one continuous
+            // `RepoLock` + fresh post-lock cache per target batch in live mode
+            // (and a shared read-only cache in dry-run) so disjoint rows are
+            // not re-resolved `K * N` times (`CODEX-SMD1J-4`).
             let mut outcomes = Vec::new();
             let mut failures = Vec::new();
-            for sid in skill_ids {
-                match target_deploy::undeploy_skill_from_target(
-                    store,
-                    sid,
-                    &target.id,
-                    TargetUndeployOptions {
-                        dry_run,
-                        allow_discard_unpushed_copy_edits: false,
+            if !skill_ids.is_empty() {
+                if let Err(err) = target_deploy::with_target_undeploy_batch_scope(
+                    dry_run,
+                    "undeploy preset from target",
+                    || {
+                        for sid in skill_ids {
+                            match target_deploy::undeploy_skill_from_target(
+                                store,
+                                sid,
+                                &target.id,
+                                TargetUndeployOptions {
+                                    dry_run,
+                                    allow_discard_unpushed_copy_edits: false,
+                                },
+                            ) {
+                                Ok(o) => {
+                                    if o.changed {
+                                        outcomes.push(o);
+                                    }
+                                }
+                                Err(err) => {
+                                    all_ok = false;
+                                    failures.push(PresetTargetUndeployFailure {
+                                        skill_id: sid.clone(),
+                                        message: err.message,
+                                    });
+                                }
+                            }
+                        }
                     },
                 ) {
-                    Ok(o) => {
-                        if o.changed {
-                            outcomes.push(o);
-                        }
-                    }
-                    Err(err) => {
-                        all_ok = false;
-                        failures.push(PresetTargetUndeployFailure {
-                            skill_id: sid.clone(),
-                            message: err.message,
-                        });
-                    }
+                    all_ok = false;
+                    failures.push(PresetTargetUndeployFailure {
+                        skill_id: String::new(),
+                        message: err.message,
+                    });
                 }
             }
             let target_ok = failures.is_empty();

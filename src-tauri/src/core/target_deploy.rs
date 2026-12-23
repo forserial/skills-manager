@@ -1015,6 +1015,35 @@ pub fn undeploy_deployments_from_target(
     undeploy_skill_from_target_filtered(store, skill_id, target_id, Some(deployment_ids), opts)
 }
 
+/// Run a multi-skill unified-target undeploy batch inside a pass-scoped
+/// physical-path cache: read-only shared cache for `dry_run`, or a continuous
+/// `RepoLock` + fresh post-lock cache for live execution (`CODEX-SMD1J-1`,
+/// `CODEX-SMD1J-4`).
+///
+/// Mirrors [`batch_deploy_to_target_with_projected_releases`]: per-skill
+/// `TargetMutationLock` acquisitions still execute inside `f` (re-entering
+/// `RepoLock` and clearing the cache on any lock-expansion retry), and both
+/// the cache and `RepoLock` drop as soon as `f` returns.
+pub fn with_target_undeploy_batch_scope<T>(
+    dry_run: bool,
+    operation: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if dry_run {
+            return Ok(skill_identity::with_physical_path_cache(f));
+        }
+        let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
+        let _repo_lock = crate::core::repo_lock::RepoLock::acquire_foreground(operation)
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        if held_repo_lock_before {
+            Ok(skill_identity::with_physical_path_cache(f))
+        } else {
+            Ok(skill_identity::with_fresh_physical_path_cache(f))
+        }
+    })
+}
+
 fn undeploy_skill_from_target_filtered(
     store: &SkillStore,
     skill_id: &str,
@@ -9984,5 +10013,140 @@ mod tests {
             root_other.join("x-retarget/SKILL.md").is_file(),
             "separate B/x under parent_other must stay intact"
         );
+    }
+
+    #[test]
+    fn agy_smd1j_1_production_prune_empty_parents_through_alias_evicts_real_parent_and_keeps_sibling()
+    {
+        let scratch = central_repo::Scratch::new();
+        let base = dunce::canonicalize(scratch.path()).unwrap();
+        let store = SkillStore::new(&base.join("db.sqlite")).unwrap();
+
+        let real_parent = base.join("real-parent");
+        let real_root = real_parent.join("skills");
+        fs::create_dir_all(&real_root).unwrap();
+
+        let alias_parent = base.join("alias-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_parent, &alias_parent).is_err() {
+                junction::create(&real_parent, &alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        }
+        let alias_root = alias_parent.join("skills");
+
+        let alias_target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:alias-prune",
+            &alias_root,
+            None,
+        );
+        let skill_a = create_skill(&store, "sk-prune-a", "skill-a", "skill-a", "v1");
+        let skill_b = create_skill(&store, "sk-prune-b", "skill-b", "skill-b", "v1");
+
+        let dep_a = deploy_skill_to_target(
+            &store,
+            &skill_a.id,
+            &alias_target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("empty_cat".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dep_a.relative_path, "empty_cat/skill-a");
+
+        let dep_b = deploy_skill_to_target(
+            &store,
+            &skill_b.id,
+            &alias_target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("keep_cat".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dep_b.relative_path, "keep_cat/skill-b");
+
+        let real_empty_cat = real_root.join("empty_cat");
+        let alias_empty_cat = alias_root.join("empty_cat");
+        let real_nested = real_empty_cat.join("nested-probe");
+        let alias_nested = alias_empty_cat.join("nested-probe");
+        let real_keep_skill = real_root.join("keep_cat").join("skill-b");
+        assert!(real_empty_cat.is_dir());
+        assert!(real_keep_skill.is_dir());
+
+        // Execute inside one continuous locked batch cache scope so
+        // `undeploy_skill_from_target` reuses the exact cache warmed here and
+        // its production `prune_empty_parents_up_to` loop must evict
+        // `real_empty_cat` and its warmed descendants when deleting
+        // `alias_empty_cat` (`AGY-SMD1J-1`).
+        with_target_undeploy_batch_scope(false, "test aliased empty parent prune", || {
+            // Warm ONLY the `real_*` spellings (not `alias_*`) plus the
+            // non-empty sibling `keep_cat/skill-b`.
+            assert!(skill_identity::same_physical_dir_root_non_waking(
+                &real_empty_cat,
+                &real_empty_cat
+            ));
+            assert!(!skill_identity::same_physical_entry_non_waking(
+                &real_nested,
+                &real_keep_skill
+            ));
+
+            let un = undeploy_skill_from_target(
+                &store,
+                &skill_a.id,
+                &alias_target.id,
+                TargetUndeployOptions::default(),
+            )
+            .unwrap();
+            assert!(un.ok && un.changed && un.removed_from_disk);
+            assert!(
+                !real_empty_cat.exists(),
+                "production prune_empty_parents_up_to must delete empty_cat through alias"
+            );
+            assert!(
+                real_keep_skill.is_dir(),
+                "non-empty sibling category must remain on disk"
+            );
+
+            // Before leaving the cache scope:
+            // - If pruning skipped eviction, `dir_roots[real_empty_cat]` would
+            //   still hold stale `ResolvedDir` while cold `alias_empty_cat`
+            //   resolves to `MissingTail`, flipping this verdict to `false` and
+            //   recording 0 OS reads on `real_empty_cat`.
+            // - Likewise `entries[real_nested]` would hold stale `MissingTail`
+            //   rooted at deleted `real_empty_cat` instead of `real_root`.
+            let after_log = skill_identity::FsAccessLogGuard::start();
+            assert!(
+                skill_identity::same_physical_dir_root_non_waking(
+                    &real_empty_cat,
+                    &alias_empty_cat
+                ),
+                "evicted real_empty_cat and fresh alias_empty_cat must agree on MissingTail"
+            );
+            assert!(
+                skill_identity::same_physical_entry_non_waking(&real_nested, &alias_nested),
+                "evicted descendant under pruned real_empty_cat must match fresh alias_nested"
+            );
+            assert!(skill_identity::same_physical_entry_non_waking(
+                &real_keep_skill,
+                &real_keep_skill
+            ));
+            let after_probed = after_log.snapshot();
+            assert!(
+                after_probed.iter().any(|p| p == &real_empty_cat),
+                "pruned real_empty_cat must be re-probed after eviction: {after_probed:?}"
+            );
+            assert!(
+                !after_probed.iter().any(|p| p == &real_keep_skill),
+                "non-empty sibling keep_cat/skill-b must remain cached (0 extra reads): {after_probed:?}"
+            );
+        })
+        .unwrap();
     }
 }
