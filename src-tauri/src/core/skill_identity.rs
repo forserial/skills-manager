@@ -2161,6 +2161,74 @@ pub(crate) fn physical_entry_id_no_follow(path: &Path) -> Option<PhysicalEntryId
     physical_entry_file_id_validated(path)
 }
 
+#[cfg(unix)]
+fn system_time_to_epoch_secs_nanos(t: std::time::SystemTime) -> Option<(i128, u32)> {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => Some((i128::from(d.as_secs()), d.subsec_nanos())),
+        Err(err) => {
+            let d = err.duration();
+            let secs = i128::from(d.as_secs());
+            let nanos = d.subsec_nanos();
+            if nanos == 0 {
+                Some((-secs, 0))
+            } else {
+                Some((-secs - 1, 1_000_000_000 - nanos))
+            }
+        }
+    }
+}
+
+fn format_leaf_timestamp_fingerprint(meta: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime = format!("{}:{}", meta.mtime(), meta.mtime_nsec());
+        let btime = meta
+            .created()
+            .ok()
+            .and_then(system_time_to_epoch_secs_nanos)
+            .map(|(s, ns)| format!("{s}:{ns}"));
+        Some(match btime {
+            Some(b) => format!("unix:m={mtime};b={b}"),
+            None => format!("unix:m={mtime}"),
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(format!(
+            "win:c={};m={}",
+            meta.creation_time(),
+            meta.last_write_time()
+        ))
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Compute a rename-invariant timestamp fingerprint for an already-validated
+/// leaf symlink or junction without following it.
+///
+/// Captures `mtime` (plus `btime` / creation time when available) from
+/// `symlink_metadata`, deliberately omitting POSIX `ctime` because same-parent
+/// `rename(2)` during quarantine/rollback updates `st_ctime`. Pairs with
+/// [`PhysicalEntryId`] in `StoredBrokenLinkIdentity` so Linux `ext4`/`tmpfs`
+/// `(dev, ino)` recycling after unlink+recreate is still detected (`sm-a9m`).
+pub(crate) fn broken_link_leaf_timestamp_fingerprint(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || is_offline_or_stopped_wsl_path(&raw).is_some() {
+        return None;
+    }
+    record_test_fs_access(path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    format_leaf_timestamp_fingerprint(&meta)
+}
+
 /// Compute the OS-level [`PhysicalEntryId`] for a leaf entry whose parent
 /// directory has **already** been validated non-waking, avoiding redundant
 /// root-to-parent ancestor walks during per-root scans (`CODEX-W8-W2-18`).

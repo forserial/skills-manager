@@ -5793,6 +5793,13 @@ fn is_broken_link_identity_fresh(
     {
         return false;
     }
+    if stored.leaf_timestamp_fingerprint.is_some() {
+        let live_fp =
+            skill_identity::broken_link_leaf_timestamp_fingerprint(candidate_entry_path);
+        if !stored.matches_leaf_timestamp_fingerprint(live_fp.as_deref()) {
+            return false;
+        }
+    }
     paths_lexically_exact_same(Path::new(&te.found_path), candidate_entry_path)
         || skill_identity::same_physical_entry_non_waking(
             Path::new(&te.found_path),

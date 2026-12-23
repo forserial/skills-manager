@@ -698,6 +698,10 @@ fn walk_target_dir_recursive(
                                 entry_kind: broken_link_kind_str(entry_kind).to_string(),
                                 found_path: found_path.clone(),
                                 link_target: target_str.clone(),
+                                leaf_timestamp_fingerprint:
+                                    skill_identity::broken_link_leaf_timestamp_fingerprint(
+                                        &resolved_entry,
+                                    ),
                             })
                         }
                         _ => {
@@ -3463,8 +3467,15 @@ pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
     let live_parent_id_str = skill_identity::format_physical_entry_id(live_parent_id);
     let live_leaf_id_str = skill_identity::format_physical_entry_id(live_leaf_id);
     let live_kind_str = broken_link_kind_str(live_entry_kind);
+    let leaf_timestamp_ok = if stored_identity.leaf_timestamp_fingerprint.is_some() {
+        let live_fp = skill_identity::broken_link_leaf_timestamp_fingerprint(&leaf_resolved);
+        stored_identity.matches_leaf_timestamp_fingerprint(live_fp.as_deref())
+    } else {
+        true
+    };
     if live_parent_id_str != stored_identity.parent_physical_id
         || live_leaf_id_str != stored_identity.leaf_physical_id
+        || !leaf_timestamp_ok
         || live_kind_str != stored_identity.entry_kind
         || entry.found_path != stored_identity.found_path
         || live_link_target != stored_identity.link_target
@@ -5115,6 +5126,7 @@ struct VerifiedBrokenLinkPlan {
     parent_dir: PathBuf,
     planned_parent_id: PhysicalEntryId,
     planned_leaf_id: PhysicalEntryId,
+    planned_leaf_timestamp_fingerprint: Option<String>,
     planned_entry_kind: EntryKind,
     live_link_target: String,
     stored_identity: StoredBrokenLinkIdentity,
@@ -5583,10 +5595,14 @@ fn validate_broken_link_removal_plan(
 
     let live_parent_id_str = skill_identity::format_physical_entry_id(planned_parent_id);
     let live_leaf_id_str = skill_identity::format_physical_entry_id(planned_leaf_id);
+    let planned_leaf_timestamp_fingerprint =
+        skill_identity::broken_link_leaf_timestamp_fingerprint(&leaf_resolved);
     let live_kind_str = broken_link_kind_str(planned_entry_kind);
 
     if live_parent_id_str != stored_identity.parent_physical_id
         || live_leaf_id_str != stored_identity.leaf_physical_id
+        || !stored_identity
+            .matches_leaf_timestamp_fingerprint(planned_leaf_timestamp_fingerprint.as_deref())
         || live_kind_str != stored_identity.entry_kind
         || entry.found_path != stored_identity.found_path
         || live_link_target != stored_identity.link_target
@@ -5620,6 +5636,7 @@ fn validate_broken_link_removal_plan(
         parent_dir,
         planned_parent_id,
         planned_leaf_id,
+        planned_leaf_timestamp_fingerprint,
         planned_entry_kind,
         live_link_target,
         stored_identity,
@@ -5665,6 +5682,15 @@ fn verify_quarantined_broken_link(
     };
     if actual_leaf != plan.planned_leaf_id {
         return Err("quarantined leaf identity no longer matches planned link".to_string());
+    }
+    if let Some(expected_fp) = plan.planned_leaf_timestamp_fingerprint.as_deref() {
+        let actual_fp = skill_identity::broken_link_leaf_timestamp_fingerprint(&q_resolved);
+        if actual_fp.as_deref() != Some(expected_fp) {
+            return Err(
+                "quarantined leaf timestamp fingerprint no longer matches planned link"
+                    .to_string(),
+            );
+        }
     }
 
     let raw_target = std::fs::read_link(&q_resolved)
@@ -11664,18 +11690,32 @@ mod tests {
                 if entry_id == &entry.id
         )));
 
-        // Delete the dangling link, allocate a dummy file so the OS assigns a fresh
-        // file-index/inode, and recreate a NEW dangling link at the EXACT same path
-        // pointing to the EXACT same missing destination!
-        #[cfg(windows)]
-        let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
-        #[cfg(not(windows))]
-        fs::remove_file(&link_path).unwrap();
-        let dummy = claude_dir.join(".inode-bump-dummy");
-        fs::write(&dummy, b"bump").unwrap();
+        // Create the replacement dangling link at a sibling staging path WHILE
+        // the original link is still live on disk so its OS file-index/inode
+        // remains pinned and cannot be recycled (critical on Linux ext4/tmpfs
+        // under concurrent test churn), then swap it into the exact same slot
+        // pointing to the exact same missing destination (`sm-a9m`).
+        let old_leaf_id = skill_identity::physical_entry_id_for_test(&link_path)
+            .expect("original dangling link must have OS physical ID");
+        let replacement_staging = claude_dir.join(".replacement-slot-staging");
         fs::create_dir_all(&missing_dest).unwrap();
-        create_link_dir(&missing_dest, &link_path);
+        create_link_dir(&missing_dest, &replacement_staging);
         fs::remove_dir_all(&missing_dest).unwrap();
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+            fs::rename(&replacement_staging, &link_path).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&replacement_staging, &link_path).unwrap();
+        }
+        let new_leaf_id = skill_identity::physical_entry_id_for_test(&link_path)
+            .expect("replacement dangling link must have OS physical ID");
+        assert_ne!(
+            new_leaf_id, old_leaf_id,
+            "staged replacement while original link was live must occupy a distinct OS physical ID"
+        );
 
         // EffectiveLoad must now emit `ScanTarget` (NOT `RemoveBrokenLink`).
         let after = crate::core::effective_load::evaluate_surface(
@@ -11712,6 +11752,182 @@ mod tests {
             fs::symlink_metadata(&link_path).is_ok(),
             "replacement link at same path/same target must remain untouched on disk"
         );
+    }
+
+    #[test]
+    fn sm_a9m_same_physical_id_mismatched_timestamp_refused_and_legacy_identity_compatible() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("sm-a9m-fp.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("reused-inode-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_reused = claude_dir.join("reused-inode-slot");
+        let link_fresh = claude_dir.join("unchanged-fresh-slot");
+        create_link_dir(&missing_dest, &link_reused);
+        create_link_dir(&missing_dest, &link_fresh);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        let entries = store.list_target_entries(Some("global:claude_code")).unwrap();
+        let reused_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "reused-inode-slot")
+            .expect("scanned reused-inode-slot")
+            .clone();
+        let fresh_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "unchanged-fresh-slot")
+            .expect("scanned unchanged-fresh-slot")
+            .clone();
+
+        let stored = store
+            .get_broken_link_identity(&reused_entry.id)
+            .unwrap()
+            .expect("stored broken link identity");
+        assert!(
+            stored.leaf_timestamp_fingerprint.is_some(),
+            "scan must record rename-invariant leaf timestamp fingerprint"
+        );
+
+        // 1. Freshly scanned unchanged link with timestamp fingerprint passes full live removal
+        //    (proving `leaf_timestamp_fingerprint` survives same-parent quarantine rename).
+        let live_fresh = remove_broken_link_entry_internal(&store, &fresh_entry.id, false)
+            .expect("unchanged broken link with timestamp fingerprint must remove cleanly");
+        assert!(live_fresh.ok && live_fresh.removed_from_disk && live_fresh.db_entry_removed);
+        assert!(fs::symlink_metadata(&link_fresh).is_err());
+
+        // 2. Simulate Linux ext4/tmpfs `(dev, ino)` inode reuse: keep `parent_physical_id`,
+        //    `leaf_physical_id`, `entry_kind`, `found_path`, and `link_target` identical,
+        //    changing ONLY `leaf_timestamp_fingerprint`.
+        let mut stale_ts_identity = stored.clone();
+        stale_ts_identity.leaf_timestamp_fingerprint = Some("stale-prev-link-ts".to_string());
+        store
+            .in_write_transaction(|conn| {
+                target_registry::upsert_broken_link_identity_in_conn(
+                    conn,
+                    &reused_entry.id,
+                    &stale_ts_identity,
+                )
+            })
+            .unwrap();
+
+        let eval_after = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let eval_reused = eval_after
+            .entries
+            .iter()
+            .find(|e| e.slug == "reused-inode-slot")
+            .expect("reused-inode-slot in effective load");
+        assert!(
+            eval_reused.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                    if target_id == "global:claude_code"
+            )),
+            "same physical ID with changed leaf timestamp must advertise ScanTarget: {:?}",
+            eval_reused.remediations
+        );
+        assert!(!eval_reused.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+        )));
+
+        let inbox_list =
+            list_inbox_items_internal(&store, Some("global:claude_code"), true, true).unwrap();
+        let inbox_reused = inbox_list
+            .items
+            .iter()
+            .find(|i| i.id == reused_entry.id)
+            .expect("reused-inode-slot in inbox list");
+        assert!(
+            !inbox_reused.can_remove_broken_link,
+            "inbox eligibility must block removal when leaf timestamp fingerprint drifted"
+        );
+
+        let err_dry =
+            remove_broken_link_entry_internal(&store, &reused_entry.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live =
+            remove_broken_link_entry_internal(&store, &reused_entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(
+            fs::symlink_metadata(&link_reused).is_ok(),
+            "link with mismatched leaf timestamp fingerprint must stay untouched on disk"
+        );
+
+        // 3. Legacy pre-upgrade StoredBrokenLinkIdentity JSON (omitting
+        //    `leaf_timestamp_fingerprint`) must remain backward-compatible.
+        let mut legacy_identity = stored;
+        legacy_identity.leaf_timestamp_fingerprint = None;
+        let serialized_legacy = serde_json::to_string(&legacy_identity).unwrap();
+        assert!(
+            !serialized_legacy.contains("leaf_timestamp_fingerprint"),
+            "None fingerprint must omit JSON field for backward compatibility"
+        );
+        let parsed_legacy: StoredBrokenLinkIdentity =
+            serde_json::from_str(&serialized_legacy).unwrap();
+        assert_eq!(parsed_legacy.leaf_timestamp_fingerprint, None);
+
+        store
+            .in_write_transaction(|conn| {
+                target_registry::upsert_broken_link_identity_in_conn(
+                    conn,
+                    &reused_entry.id,
+                    &parsed_legacy,
+                )
+            })
+            .unwrap();
+
+        let eval_legacy = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let eval_legacy_entry = eval_legacy
+            .entries
+            .iter()
+            .find(|e| e.slug == "reused-inode-slot")
+            .expect("legacy entry in effective load");
+        assert!(eval_legacy_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. }
+                if entry_id == &reused_entry.id
+        )));
+
+        let live_legacy = remove_broken_link_entry_internal(&store, &reused_entry.id, false)
+            .expect("legacy pre-upgrade broken link identity must remain removable");
+        assert!(live_legacy.ok && live_legacy.removed_from_disk && live_legacy.db_entry_removed);
+        assert!(fs::symlink_metadata(&link_reused).is_err());
     }
 
     #[test]

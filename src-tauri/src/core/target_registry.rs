@@ -1965,6 +1965,23 @@ pub struct StoredBrokenLinkIdentity {
     pub entry_kind: String, // "symlink" | "junction"
     pub found_path: String,
     pub link_target: String,
+    /// Rename-invariant leaf symlink timestamp fingerprint (`mtime` + optional
+    /// `btime`/`creation_time`) captured at scan time so Linux `ext4`/`tmpfs`
+    /// `(dev, ino)` reuse after unlink+recreate is still detected (`sm-a9m`).
+    /// `None` on legacy pre-upgrade rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_timestamp_fingerprint: Option<String>,
+}
+
+impl StoredBrokenLinkIdentity {
+    /// Returns `true` when the live leaf timestamp fingerprint matches the
+    /// scan-time fingerprint, or when a legacy pre-upgrade row omitted it.
+    pub fn matches_leaf_timestamp_fingerprint(&self, live: Option<&str>) -> bool {
+        match self.leaf_timestamp_fingerprint.as_deref() {
+            Some(expected) => live == Some(expected),
+            None => true,
+        }
+    }
 }
 
 pub(crate) fn read_broken_link_identities_in_conn(
