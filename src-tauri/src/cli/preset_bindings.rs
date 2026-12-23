@@ -12,12 +12,15 @@ use app_lib::core::preset_composition::{
     self, ExtractCorePresetOptions, ExtractCorePresetResult, PresetDeleteImpact,
     PresetListSnapshotItem, PresetProvenanceSkill, PresetSummaryRef,
 };
+use app_lib::core::skill_identity;
 use app_lib::core::skill_store::{ScenarioRecord, SkillRecord, SkillStore};
 use app_lib::core::target_deploy::{
     self, BatchTargetDeployOutcome, TargetDeployOptions, TargetUndeployOptions,
     TargetUndeployOutcome,
 };
-use app_lib::core::target_registry::{self, DeploymentTargetRecord, SHARED_USER_AGENTS_TARGET_ID};
+use app_lib::core::target_registry::{
+    self, hermes_profiles, DeploymentTargetRecord, SHARED_USER_AGENTS_TARGET_ID,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -829,6 +832,20 @@ pub(crate) fn execute_presets_bind(
     sync: bool,
     dry_run: bool,
 ) -> Result<Vec<PresetBindItemReport>> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            execute_presets_bind_in_pass(store, preset_ref, target_refs, sync, dry_run)
+        })
+    })
+}
+
+fn execute_presets_bind_in_pass(
+    store: &SkillStore,
+    preset_ref: &str,
+    target_refs: &[String],
+    sync: bool,
+    dry_run: bool,
+) -> Result<Vec<PresetBindItemReport>> {
     let preset = resolve_preset_ref(store, preset_ref)?;
     let targets = resolve_target_refs(store, target_refs, true)?;
     let mut results = Vec::with_capacity(targets.len());
@@ -1014,6 +1031,28 @@ pub(crate) fn execute_presets_unbind(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<Vec<UnbindPresetResult>> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            execute_presets_unbind_in_pass(
+                store,
+                preset_ref,
+                target_refs,
+                keep_deployed,
+                allow_discard_copy_edits,
+                dry_run,
+            )
+        })
+    })
+}
+
+fn execute_presets_unbind_in_pass(
+    store: &SkillStore,
+    preset_ref: &str,
+    target_refs: &[String],
+    keep_deployed: bool,
+    allow_discard_copy_edits: bool,
+    dry_run: bool,
+) -> Result<Vec<UnbindPresetResult>> {
     let preset = resolve_preset_ref(store, preset_ref)?;
     let targets = resolve_target_refs(store, target_refs, false)?;
     let mut results: Vec<UnbindPresetResult> = Vec::with_capacity(targets.len());
@@ -1080,6 +1119,31 @@ pub(crate) fn run_presets_unbind(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_presets_exclude(
+    store: &SkillStore,
+    skill_ref: &str,
+    target_refs: &[String],
+    excluded: bool,
+    reason: Option<&str>,
+    sync: bool,
+    dry_run: bool,
+) -> Result<Vec<PresetExclusionItemReport>> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            execute_presets_exclude_in_pass(
+                store,
+                skill_ref,
+                target_refs,
+                excluded,
+                reason,
+                sync,
+                dry_run,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_presets_exclude_in_pass(
     store: &SkillStore,
     skill_ref: &str,
     target_refs: &[String],
@@ -1251,6 +1315,17 @@ pub(crate) fn run_presets_drift(
     preset_ref: Option<&str>,
     json: bool,
 ) -> Result<()> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        run_presets_drift_in_pass(store, target_refs, preset_ref, json)
+    })
+}
+
+fn run_presets_drift_in_pass(
+    store: &SkillStore,
+    target_refs: &[String],
+    preset_ref: Option<&str>,
+    json: bool,
+) -> Result<()> {
     if !target_refs.is_empty() && preset_ref.is_some() {
         bail!("--target and --preset cannot be combined on `presets drift`");
     }
@@ -1307,6 +1382,33 @@ pub(crate) fn run_presets_drift(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_presets_sync(
+    store: &SkillStore,
+    target_refs: &[String],
+    preset_ref: Option<&str>,
+    all: bool,
+    prune_extras: bool,
+    allow_discard_copy_edits: bool,
+    impact: bool,
+    dry_run: bool,
+) -> Result<PresetSyncReport> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            execute_presets_sync_in_pass(
+                store,
+                target_refs,
+                preset_ref,
+                all,
+                prune_extras,
+                allow_discard_copy_edits,
+                impact,
+                dry_run,
+            )
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_presets_sync_in_pass(
     store: &SkillStore,
     target_refs: &[String],
     preset_ref: Option<&str>,
@@ -1453,6 +1555,18 @@ pub(crate) fn run_presets_suggest_bindings(
     dry_run: bool,
     json: bool,
 ) -> Result<()> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        run_presets_suggest_bindings_in_pass(store, target_refs, apply, dry_run, json)
+    })
+}
+
+fn run_presets_suggest_bindings_in_pass(
+    store: &SkillStore,
+    target_refs: &[String],
+    apply: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
     let target_ids: Option<Vec<String>> = if target_refs.is_empty() {
         None
     } else {
@@ -1504,6 +1618,30 @@ pub(crate) fn run_presets_suggest_bindings(
 }
 
 pub(crate) fn execute_preset_deploy_to_resolved_targets(
+    store: &SkillStore,
+    preset: &ScenarioRecord,
+    skill_ids: &[String],
+    targets: Vec<DeploymentTargetRecord>,
+    deploy: bool,
+    dry_run: bool,
+    fallback_agents: Option<(serde_json::Value, bool)>,
+) -> Result<PresetTargetDeployReport> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            execute_preset_deploy_to_resolved_targets_in_pass(
+                store,
+                preset,
+                skill_ids,
+                targets,
+                deploy,
+                dry_run,
+                fallback_agents,
+            )
+        })
+    })
+}
+
+fn execute_preset_deploy_to_resolved_targets_in_pass(
     store: &SkillStore,
     preset: &ScenarioRecord,
     skill_ids: &[String],
@@ -1660,16 +1798,37 @@ pub(crate) fn run_preset_deploy_to_targets(
     dry_run: bool,
     json: bool,
 ) -> Result<()> {
-    let preset = resolve_preset_ref(store, preset_ref)?;
-    let skill_ids =
-        preset_composition::resolve_preset_effective_skills(store, &preset.id).map_err(map_err)?;
-    let targets = resolve_target_refs(store, target_refs, deploy)?;
-    run_preset_deploy_to_resolved_targets(
-        store, &preset, &skill_ids, targets, deploy, dry_run, None, json,
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            let preset = resolve_preset_ref(store, preset_ref)?;
+            let skill_ids =
+                preset_composition::resolve_preset_effective_skills(store, &preset.id)
+                    .map_err(map_err)?;
+            let targets = resolve_target_refs(store, target_refs, deploy)?;
+            run_preset_deploy_to_resolved_targets(
+                store, &preset, &skill_ids, targets, deploy, dry_run, None, json,
+            )
+        })
+    })
 }
 
 pub(crate) fn collect_preset_target_statuses(
+    store: &SkillStore,
+    preset_id: &str,
+    effective_skill_ids: &[String],
+    requested_targets: &[String],
+) -> Result<Vec<PresetTargetStatusItem>> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        collect_preset_target_statuses_in_pass(
+            store,
+            preset_id,
+            effective_skill_ids,
+            requested_targets,
+        )
+    })
+}
+
+fn collect_preset_target_statuses_in_pass(
     store: &SkillStore,
     preset_id: &str,
     effective_skill_ids: &[String],

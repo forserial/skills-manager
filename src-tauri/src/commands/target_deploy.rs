@@ -15,7 +15,9 @@ use crate::core::target_deploy::{
     self, BatchTargetDeployOutcome, TargetDeployDescriptorDto, TargetDeployOptions,
     TargetDeployOutcome, TargetUndeployOptions, TargetUndeployOutcome,
 };
-use crate::core::target_registry::{self, DeploymentRecord, DeploymentTargetRecord};
+use crate::core::target_registry::{
+    self, hermes_profiles, DeploymentRecord, DeploymentTargetRecord,
+};
 use crate::core::wsl_discovery::{self, WslDiscoveryOptions, WslDiscoveryReportDto};
 use crate::core::file_watcher;
 
@@ -56,8 +58,12 @@ pub fn deploy_skill_to_target_internal(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
-    mute_target_root_if_live(store, target_id, opts.dry_run);
-    target_deploy::deploy_skill_to_target(store, skill_id, target_id, opts)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            mute_target_root_if_live(store, target_id, opts.dry_run);
+            target_deploy::deploy_skill_to_target(store, skill_id, target_id, opts)
+        })
+    })
 }
 
 pub fn undeploy_skill_from_target_internal(
@@ -66,8 +72,12 @@ pub fn undeploy_skill_from_target_internal(
     target_id: &str,
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
-    mute_target_root_if_live(store, target_id, opts.dry_run);
-    target_deploy::undeploy_skill_from_target(store, skill_id, target_id, opts)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            mute_target_root_if_live(store, target_id, opts.dry_run);
+            target_deploy::undeploy_skill_from_target(store, skill_id, target_id, opts)
+        })
+    })
 }
 
 pub fn batch_deploy_to_target_internal(
@@ -76,8 +86,12 @@ pub fn batch_deploy_to_target_internal(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
-    mute_target_root_if_live(store, target_id, opts.dry_run);
-    target_deploy::batch_deploy_to_target(store, skill_ids, target_id, opts)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            mute_target_root_if_live(store, target_id, opts.dry_run);
+            target_deploy::batch_deploy_to_target(store, skill_ids, target_id, opts)
+        })
+    })
 }
 
 pub fn ensure_shared_user_agents_target_internal(
@@ -139,15 +153,19 @@ pub fn relink_tracked_deployment_internal(
     expected_link_target: Option<&str>,
     expect_broken_link: Option<bool>,
 ) -> Result<TargetDeployOutcome, AppError> {
-    if let Ok(Some(dep)) = store.get_deployment(deployment_id) {
-        mute_target_root_if_live(store, &dep.target_id, false);
-    }
-    target_deploy::relink_tracked_deployment(
-        store,
-        deployment_id,
-        expected_link_target,
-        expect_broken_link,
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            if let Ok(Some(dep)) = store.get_deployment(deployment_id) {
+                mute_target_root_if_live(store, &dep.target_id, false);
+            }
+            target_deploy::relink_tracked_deployment(
+                store,
+                deployment_id,
+                expected_link_target,
+                expect_broken_link,
+            )
+        })
+    })
 }
 
 pub fn list_target_deploy_descriptors_internal(

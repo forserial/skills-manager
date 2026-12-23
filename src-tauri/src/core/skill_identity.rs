@@ -359,6 +359,7 @@ fn expand_offline_root_aliases(roots: Vec<PathBuf>) -> Vec<PathBuf> {
 #[cfg(test)]
 impl OfflineRootGuard {
     pub(crate) fn new(roots: Vec<PathBuf>) -> Self {
+        clear_active_physical_path_cache();
         let expanded = expand_offline_root_aliases(roots);
         let prev = TEST_OFFLINE_ROOTS
             .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), expanded));
@@ -369,6 +370,7 @@ impl OfflineRootGuard {
 #[cfg(test)]
 impl Drop for OfflineRootGuard {
     fn drop(&mut self) {
+        clear_active_physical_path_cache();
         let prev = std::mem::take(&mut self.prev);
         TEST_OFFLINE_ROOTS.with(|slot| *slot.borrow_mut() = prev);
     }
@@ -1118,7 +1120,44 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
     follow_leaf: bool,
     allow_missing_tail: bool,
     local_only: bool,
+    verified_ancestors: Option<&mut VerifiedAncestorCache>,
+) -> NonWakingPathStatus {
+    resolve_path_non_waking_cached_ancestors_inner(
+        path,
+        follow_leaf,
+        allow_missing_tail,
+        local_only,
+        verified_ancestors,
+        None,
+    )
+}
+
+fn resolve_path_non_waking_cached_ancestors_with_hops(
+    path: &Path,
+    follow_leaf: bool,
+    allow_missing_tail: bool,
+    local_only: bool,
+    verified_ancestors: Option<&mut VerifiedAncestorCache>,
+) -> (NonWakingPathStatus, bool) {
+    let mut traversed_link = false;
+    let status = resolve_path_non_waking_cached_ancestors_inner(
+        path,
+        follow_leaf,
+        allow_missing_tail,
+        local_only,
+        verified_ancestors,
+        Some(&mut traversed_link),
+    );
+    (status, traversed_link)
+}
+
+fn resolve_path_non_waking_cached_ancestors_inner(
+    path: &Path,
+    follow_leaf: bool,
+    allow_missing_tail: bool,
+    local_only: bool,
     mut verified_ancestors: Option<&mut VerifiedAncestorCache>,
+    mut traversed_link_out: Option<&mut bool>,
 ) -> NonWakingPathStatus {
     if path_contains_interior_nul(path) {
         return NonWakingPathStatus::IoError(
@@ -1237,6 +1276,9 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                                     tail.to_string_lossy()
                                 );
                                 hops_used += 1;
+                                if let Some(flag) = traversed_link_out.as_deref_mut() {
+                                    *flag = true;
+                                }
                                 if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key)
                                 {
                                     return NonWakingPathStatus::HopLimitOrLoop {
@@ -1369,6 +1411,9 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                                 tail.to_string_lossy()
                             );
                             hops_used += 1;
+                            if let Some(flag) = traversed_link_out.as_deref_mut() {
+                                *flag = true;
+                            }
                             if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key) {
                                 return NonWakingPathStatus::HopLimitOrLoop {
                                     first_leaf_link_target,
@@ -1466,6 +1511,9 @@ pub(crate) fn resolve_path_non_waking_cached_ancestors(
                             target_registry::normalize_platform_dir_key(&resolved_str)
                         );
                         hops_used += 1;
+                        if let Some(flag) = traversed_link_out.as_deref_mut() {
+                            *flag = true;
+                        }
                         if hops_used > MAX_LINK_HOPS || !visited_expansions.insert(visit_key) {
                             return NonWakingPathStatus::HopLimitOrLoop {
                                 first_leaf_link_target,
@@ -1963,6 +2011,479 @@ fn same_missing_tail_under_ancestor(ancestor: &Path, tail_a: &Path, tail_b: &Pat
     simple_one_to_one_upper(&norm_a) == simple_one_to_one_upper(&norm_b)
 }
 
+#[derive(Debug, Clone)]
+enum CachedEntryResolution {
+    Resolved {
+        resolved_path: PathBuf,
+        is_link: bool,
+        file_id: Option<PhysicalEntryId>,
+        traversed_link: bool,
+    },
+    MissingTail {
+        existing_ancestor: PathBuf,
+        ancestor_id: Option<PhysicalEntryId>,
+        tail: PathBuf,
+    },
+    UnavailableOffline,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+enum CachedDirRootResolution {
+    ResolvedDir {
+        resolved_path: PathBuf,
+        dir_id: Option<PhysicalEntryId>,
+        traversed_link: bool,
+    },
+    ResolvedNonDir,
+    MissingTail {
+        existing_ancestor: PathBuf,
+        ancestor_id: Option<PhysicalEntryId>,
+        tail: PathBuf,
+    },
+    UnavailableOffline,
+    Other,
+}
+
+/// Pass-scoped cache for [`same_physical_entry_non_waking`] and
+/// [`same_physical_dir_root_non_waking`] (`sm-d1j`).
+///
+/// Deduplicates repeated non-waking path walks and OS file-ID lookups across
+/// multi-skill undeploy, deploy, reconcile, and impact-preview passes while
+/// preserving 100% exact physical-entry identity (including WSL `/mnt/<drive>`
+/// symlinks, junctions, 8.3 aliases, case aliases, and broken links). Any disk
+/// mutation inside the pass evicts affected, link-traversed, or non-resolved
+/// entries via [`invalidate_physical_path_cache_for_mutation`].
+#[derive(Default)]
+struct PhysicalPathCache {
+    ancestors: VerifiedAncestorCache,
+    entries: HashMap<PathBuf, CachedEntryResolution>,
+    dir_roots: HashMap<PathBuf, CachedDirRootResolution>,
+}
+
+thread_local! {
+    static ACTIVE_PHYSICAL_PATH_CACHE: std::cell::RefCell<Option<PhysicalPathCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActivePhysicalPathCacheGuard {
+    previous: Option<PhysicalPathCache>,
+}
+
+impl Drop for ActivePhysicalPathCacheGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+struct TakenPhysicalPathCacheGuard {
+    cache: Option<PhysicalPathCache>,
+}
+
+impl Drop for TakenPhysicalPathCacheGuard {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.take() {
+            ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| {
+                *slot.borrow_mut() = Some(cache);
+            });
+        }
+    }
+}
+
+/// Run `f` inside a re-entrant pass-scoped physical-path resolution cache
+/// (`sm-d1j`).
+///
+/// Nested calls reuse the enclosing cache so compound workflows (such as
+/// `presets sync --impact --dry-run` running both impact preview and reconcile)
+/// stat each unique deployment/target path at most once while dropping the
+/// cache cleanly when the top-level pass ends.
+#[doc(hidden)]
+pub fn with_physical_path_cache<T>(f: impl FnOnce() -> T) -> T {
+    let already_active = ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| slot.borrow().is_some());
+    if already_active {
+        return f();
+    }
+    let previous = ACTIVE_PHYSICAL_PATH_CACHE
+        .with(|slot| slot.borrow_mut().replace(PhysicalPathCache::default()));
+    let _guard = ActivePhysicalPathCacheGuard { previous };
+    f()
+}
+
+#[cfg(test)]
+fn clear_active_physical_path_cache() {
+    ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| {
+        if let Some(cache) = slot.borrow_mut().as_mut() {
+            cache.ancestors = VerifiedAncestorCache::default();
+            cache.entries.clear();
+            cache.dir_roots.clear();
+        }
+    });
+}
+
+fn normalized_paths_overlap(a_norm: &str, b_norm: &str) -> bool {
+    if a_norm.is_empty() || b_norm.is_empty() {
+        return false;
+    }
+    if a_norm == b_norm {
+        return true;
+    }
+    let is_prefix = |short: &str, long: &str| {
+        long.starts_with(short)
+            && (short.ends_with('/') || long.as_bytes().get(short.len()) == Some(&b'/'))
+    };
+    is_prefix(a_norm, b_norm) || is_prefix(b_norm, a_norm)
+}
+
+fn is_wsl_mnt_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if !target_registry::is_wsl_unc_path(&raw) {
+        return false;
+    }
+    let key = canonical_wsl_lexical_key(&raw);
+    let Some(after_prefix) = key.strip_prefix("//wsl.localhost/") else {
+        return false;
+    };
+    let Some((_, tail)) = after_prefix.split_once('/') else {
+        return false;
+    };
+    tail == "mnt" || tail.starts_with("mnt/")
+}
+
+/// Evict any cached physical-path entries that could be affected by creating,
+/// replacing, or removing `mutated_path` on disk (`sm-d1j`).
+pub(crate) fn invalidate_physical_path_cache_for_mutation(
+    mutated_path: &Path,
+    mutated_file_id: Option<PhysicalEntryId>,
+) {
+    ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(cache) = guard.as_mut() else {
+            return;
+        };
+
+        let mutated_raw = mutated_path.to_string_lossy();
+        if target_registry::is_wsl_unc_path(&mutated_raw) {
+            cache.ancestors = VerifiedAncestorCache::default();
+            cache.entries.clear();
+            cache.dir_roots.clear();
+            return;
+        }
+
+        let mutated_norm = target_registry::normalize_platform_dir_key(&mutated_raw);
+        let overlaps_mutated = |candidate: &Path| {
+            let cand_norm = target_registry::normalize_platform_dir_key(&candidate.to_string_lossy());
+            normalized_paths_overlap(&cand_norm, &mutated_norm)
+        };
+
+        cache.entries.retain(|raw_path, entry| match entry {
+            CachedEntryResolution::UnavailableOffline => true,
+            CachedEntryResolution::Resolved {
+                resolved_path,
+                file_id,
+                traversed_link: false,
+                ..
+            } => {
+                !(mutated_file_id.is_some() && *file_id == mutated_file_id)
+                    && !is_wsl_mnt_path(raw_path)
+                    && !is_wsl_mnt_path(resolved_path)
+                    && !overlaps_mutated(raw_path)
+                    && !overlaps_mutated(resolved_path)
+            }
+            _ => false,
+        });
+
+        cache.dir_roots.retain(|raw_path, root| match root {
+            CachedDirRootResolution::UnavailableOffline => true,
+            CachedDirRootResolution::ResolvedDir {
+                resolved_path,
+                dir_id,
+                traversed_link: false,
+            } => {
+                !(mutated_file_id.is_some() && *dir_id == mutated_file_id)
+                    && !is_wsl_mnt_path(raw_path)
+                    && !is_wsl_mnt_path(resolved_path)
+                    && !overlaps_mutated(raw_path)
+                    && !overlaps_mutated(resolved_path)
+            }
+            _ => false,
+        });
+
+        cache.ancestors.link_targets.clear();
+        cache
+            .ancestors
+            .non_link_dirs
+            .retain(|dir| !overlaps_mutated(dir));
+        #[cfg(windows)]
+        cache
+            .ancestors
+            .short_name_dirs
+            .retain(|short_p, long_p| !overlaps_mutated(short_p) && !overlaps_mutated(long_p));
+    });
+}
+
+/// RAII guard that captures a path's pre-mutation [`PhysicalEntryId`] when a
+/// physical-path cache is active and evicts affected cache entries on drop
+/// (covering normal returns, errors, rollbacks, and panics).
+pub(crate) struct PhysicalPathMutationInvalidator {
+    path: PathBuf,
+    pre_file_id: Option<PhysicalEntryId>,
+}
+
+impl PhysicalPathMutationInvalidator {
+    pub(crate) fn new(path: &Path) -> Self {
+        let pre_file_id = ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| {
+            let guard = slot.borrow();
+            let cache = guard.as_ref()?;
+            if let Some(CachedEntryResolution::Resolved { file_id, .. }) = cache.entries.get(path) {
+                return *file_id;
+            }
+            drop(guard);
+            physical_entry_id_non_waking(path)
+        });
+        Self {
+            path: path.to_path_buf(),
+            pre_file_id,
+        }
+    }
+}
+
+impl Drop for PhysicalPathMutationInvalidator {
+    fn drop(&mut self) {
+        invalidate_physical_path_cache_for_mutation(&self.path, self.pre_file_id);
+    }
+}
+
+fn resolve_cached_entry(
+    path: &Path,
+    ancestors: Option<&mut VerifiedAncestorCache>,
+) -> CachedEntryResolution {
+    let (status, traversed_link) =
+        resolve_path_non_waking_cached_ancestors_with_hops(path, false, true, false, ancestors);
+    match status {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            entry_kind,
+            ..
+        } => {
+            let is_link = matches!(
+                entry_kind,
+                sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
+            );
+            let file_id = physical_entry_file_id_validated(&resolved_path);
+            CachedEntryResolution::Resolved {
+                resolved_path,
+                is_link,
+                file_id,
+                traversed_link,
+            }
+        }
+        NonWakingPathStatus::MissingTail {
+            existing_ancestor,
+            tail,
+        } => {
+            let ancestor_id = if existing_ancestor.as_os_str().is_empty() {
+                None
+            } else {
+                physical_entry_file_id_validated(&existing_ancestor)
+            };
+            CachedEntryResolution::MissingTail {
+                existing_ancestor,
+                ancestor_id,
+                tail,
+            }
+        }
+        NonWakingPathStatus::UnavailableOffline { .. } => {
+            CachedEntryResolution::UnavailableOffline
+        }
+        _ => CachedEntryResolution::Other,
+    }
+}
+
+fn resolve_cached_dir_root(
+    root: &Path,
+    ancestors: Option<&mut VerifiedAncestorCache>,
+) -> CachedDirRootResolution {
+    let (status, traversed_link) =
+        resolve_path_non_waking_cached_ancestors_with_hops(root, true, true, false, ancestors);
+    match status {
+        NonWakingPathStatus::Resolved {
+            resolved_path,
+            is_dir: true,
+            ..
+        } => {
+            let dir_id = physical_entry_file_id_validated(&resolved_path);
+            CachedDirRootResolution::ResolvedDir {
+                resolved_path,
+                dir_id,
+                traversed_link,
+            }
+        }
+        NonWakingPathStatus::Resolved { is_dir: false, .. } => {
+            CachedDirRootResolution::ResolvedNonDir
+        }
+        NonWakingPathStatus::MissingTail {
+            existing_ancestor,
+            tail,
+        } => {
+            let ancestor_id = if existing_ancestor.as_os_str().is_empty() {
+                None
+            } else {
+                physical_entry_file_id_validated(&existing_ancestor)
+            };
+            CachedDirRootResolution::MissingTail {
+                existing_ancestor,
+                ancestor_id,
+                tail,
+            }
+        }
+        NonWakingPathStatus::UnavailableOffline { .. } => {
+            CachedDirRootResolution::UnavailableOffline
+        }
+        _ => CachedDirRootResolution::Other,
+    }
+}
+
+fn same_validated_dir_with_ids(
+    dir_a: &Path,
+    id_a: Option<PhysicalEntryId>,
+    dir_b: &Path,
+    id_b: Option<PhysicalEntryId>,
+) -> bool {
+    if let (Some(a), Some(b)) = (id_a, id_b) {
+        return a == b;
+    }
+    match (dunce::canonicalize(dir_a), dunce::canonicalize(dir_b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => exact_lexical_path_equal(dir_a, dir_b),
+    }
+}
+
+fn compare_cached_dir_root_resolutions(
+    root_a: &Path,
+    res_a: &CachedDirRootResolution,
+    root_b: &Path,
+    res_b: &CachedDirRootResolution,
+) -> bool {
+    match (res_a, res_b) {
+        (
+            CachedDirRootResolution::ResolvedDir {
+                resolved_path: pa,
+                dir_id: id_a,
+                ..
+            },
+            CachedDirRootResolution::ResolvedDir {
+                resolved_path: pb,
+                dir_id: id_b,
+                ..
+            },
+        ) => same_validated_dir_with_ids(pa, *id_a, pb, *id_b),
+        (
+            CachedDirRootResolution::ResolvedDir { .. } | CachedDirRootResolution::ResolvedNonDir,
+            CachedDirRootResolution::MissingTail { .. },
+        )
+        | (
+            CachedDirRootResolution::MissingTail { .. },
+            CachedDirRootResolution::ResolvedDir { .. } | CachedDirRootResolution::ResolvedNonDir,
+        ) => false,
+        (
+            CachedDirRootResolution::MissingTail {
+                existing_ancestor: anc_a,
+                ancestor_id: id_a,
+                tail: tail_a,
+                ..
+            },
+            CachedDirRootResolution::MissingTail {
+                existing_ancestor: anc_b,
+                ancestor_id: id_b,
+                tail: tail_b,
+                ..
+            },
+        ) => {
+            same_validated_dir_with_ids(anc_a, *id_a, anc_b, *id_b)
+                && same_missing_tail_under_ancestor(anc_a, tail_a, tail_b)
+        }
+        _ => exact_lexical_path_equal(root_a, root_b),
+    }
+}
+
+fn compare_cached_entry_resolutions(
+    path_a: &Path,
+    res_a: &CachedEntryResolution,
+    path_b: &Path,
+    res_b: &CachedEntryResolution,
+) -> bool {
+    match (res_a, res_b) {
+        (
+            CachedEntryResolution::Resolved {
+                resolved_path: pa,
+                is_link: a_is_link,
+                file_id: id_a,
+                ..
+            },
+            CachedEntryResolution::Resolved {
+                resolved_path: pb,
+                is_link: b_is_link,
+                file_id: id_b,
+                ..
+            },
+        ) => {
+            if a_is_link != b_is_link {
+                return false;
+            }
+            if let (Some(a), Some(b)) = (id_a, id_b) {
+                return a == b;
+            }
+            if !a_is_link {
+                if let (Ok(ca), Ok(cb)) = (dunce::canonicalize(pa), dunce::canonicalize(pb)) {
+                    return ca == cb;
+                }
+            }
+            // Fallback for links on filesystems without stable file IDs.
+            match (pa.parent(), pb.parent(), pa.file_name(), pb.file_name()) {
+                (Some(parent_a), Some(parent_b), Some(name_a), Some(name_b)) => {
+                    same_validated_dir_on_disk(parent_a, parent_b)
+                        && (name_a == name_b
+                            || target_registry::paths_are_physical_aliases_on_disk(
+                                parent_a,
+                                &name_a.to_string_lossy(),
+                                &name_b.to_string_lossy(),
+                            ))
+                }
+                _ => exact_lexical_path_equal(pa, pb),
+            }
+        }
+        (
+            CachedEntryResolution::Resolved { .. },
+            CachedEntryResolution::MissingTail { .. },
+        )
+        | (
+            CachedEntryResolution::MissingTail { .. },
+            CachedEntryResolution::Resolved { .. },
+        ) => false,
+        (
+            CachedEntryResolution::MissingTail {
+                existing_ancestor: anc_a,
+                ancestor_id: id_a,
+                tail: tail_a,
+                ..
+            },
+            CachedEntryResolution::MissingTail {
+                existing_ancestor: anc_b,
+                ancestor_id: id_b,
+                tail: tail_b,
+                ..
+            },
+        ) => {
+            same_validated_dir_with_ids(anc_a, *id_a, anc_b, *id_b)
+                && same_missing_tail_under_ancestor(anc_a, tail_a, tail_b)
+        }
+        _ => exact_lexical_path_equal(path_a, path_b),
+    }
+}
+
 /// Compare two **directory roots** (following leaf symlinks/junctions) using
 /// volume-aware physical identity without ever waking stopped WSL distros or
 /// offline roots (`R2-04`, `R2-05`, `R2-07`).
@@ -1977,44 +2498,32 @@ pub fn same_physical_dir_root_non_waking(root_a: &Path, root_b: &Path) -> bool {
         return false;
     }
 
-    let res_a = resolve_path_non_waking(root_a, true, true);
-    let res_b = resolve_path_non_waking(root_b, true, true);
-    match (res_a, res_b) {
-        (
-            NonWakingPathStatus::Resolved {
-                resolved_path: pa,
-                is_dir: true,
-                ..
-            },
-            NonWakingPathStatus::Resolved {
-                resolved_path: pb,
-                is_dir: true,
-                ..
-            },
-        ) => same_validated_dir_on_disk(&pa, &pb),
-        (
-            NonWakingPathStatus::Resolved { .. },
-            NonWakingPathStatus::MissingTail { .. },
-        )
-        | (
-            NonWakingPathStatus::MissingTail { .. },
-            NonWakingPathStatus::Resolved { .. },
-        ) => false,
-        (
-            NonWakingPathStatus::MissingTail {
-                existing_ancestor: anc_a,
-                tail: tail_a,
-            },
-            NonWakingPathStatus::MissingTail {
-                existing_ancestor: anc_b,
-                tail: tail_b,
-            },
-        ) => {
-            same_validated_dir_on_disk(&anc_a, &anc_b)
-                && same_missing_tail_under_ancestor(&anc_a, &tail_a, &tail_b)
-        }
-        _ => exact_lexical_path_equal(root_a, root_b),
+    let taken = ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| slot.borrow_mut().take());
+    if let Some(cache) = taken {
+        let mut guard = TakenPhysicalPathCacheGuard { cache: Some(cache) };
+        let cache_mut = guard.cache.as_mut().expect("cache just inserted");
+        let res_a = match cache_mut.dir_roots.get(root_a) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = resolve_cached_dir_root(root_a, Some(&mut cache_mut.ancestors));
+                cache_mut.dir_roots.insert(root_a.to_path_buf(), resolved.clone());
+                resolved
+            }
+        };
+        let res_b = match cache_mut.dir_roots.get(root_b) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = resolve_cached_dir_root(root_b, Some(&mut cache_mut.ancestors));
+                cache_mut.dir_roots.insert(root_b.to_path_buf(), resolved.clone());
+                resolved
+            }
+        };
+        return compare_cached_dir_root_resolutions(root_a, &res_a, root_b, &res_b);
     }
+
+    let res_a = resolve_cached_dir_root(root_a, None);
+    let res_b = resolve_cached_dir_root(root_b, None);
+    compare_cached_dir_root_resolutions(root_a, &res_a, root_b, &res_b)
 }
 
 /// Compare two **skill placement entries** at the directory-entry level (never
@@ -2036,80 +2545,32 @@ pub(crate) fn same_physical_entry_non_waking(path_a: &Path, path_b: &Path) -> bo
         return false;
     }
 
-    let res_a = resolve_path_non_waking(path_a, false, true);
-    let res_b = resolve_path_non_waking(path_b, false, true);
-    match (res_a, res_b) {
-        (
-            NonWakingPathStatus::Resolved {
-                resolved_path: pa,
-                entry_kind: ka,
-                ..
-            },
-            NonWakingPathStatus::Resolved {
-                resolved_path: pb,
-                entry_kind: kb,
-                ..
-            },
-        ) => {
-            let a_is_link = matches!(
-                ka,
-                sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
-            );
-            let b_is_link = matches!(
-                kb,
-                sync_engine::EntryKind::Symlink | sync_engine::EntryKind::Junction
-            );
-            if a_is_link != b_is_link {
-                return false;
+    let taken = ACTIVE_PHYSICAL_PATH_CACHE.with(|slot| slot.borrow_mut().take());
+    if let Some(cache) = taken {
+        let mut guard = TakenPhysicalPathCacheGuard { cache: Some(cache) };
+        let cache_mut = guard.cache.as_mut().expect("cache just inserted");
+        let res_a = match cache_mut.entries.get(path_a) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = resolve_cached_entry(path_a, Some(&mut cache_mut.ancestors));
+                cache_mut.entries.insert(path_a.to_path_buf(), resolved.clone());
+                resolved
             }
-            if let (Some(id_a), Some(id_b)) = (
-                physical_entry_file_id_validated(&pa),
-                physical_entry_file_id_validated(&pb),
-            ) {
-                return id_a == id_b;
+        };
+        let res_b = match cache_mut.entries.get(path_b) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = resolve_cached_entry(path_b, Some(&mut cache_mut.ancestors));
+                cache_mut.entries.insert(path_b.to_path_buf(), resolved.clone());
+                resolved
             }
-            if !a_is_link {
-                if let (Ok(ca), Ok(cb)) = (dunce::canonicalize(&pa), dunce::canonicalize(&pb)) {
-                    return ca == cb;
-                }
-            }
-            // Fallback for links on filesystems without stable file IDs.
-            match (pa.parent(), pb.parent(), pa.file_name(), pb.file_name()) {
-                (Some(parent_a), Some(parent_b), Some(name_a), Some(name_b)) => {
-                    same_validated_dir_on_disk(parent_a, parent_b)
-                        && (name_a == name_b
-                            || target_registry::paths_are_physical_aliases_on_disk(
-                                parent_a,
-                                &name_a.to_string_lossy(),
-                                &name_b.to_string_lossy(),
-                            ))
-                }
-                _ => exact_lexical_path_equal(&pa, &pb),
-            }
-        }
-        (
-            NonWakingPathStatus::Resolved { .. },
-            NonWakingPathStatus::MissingTail { .. },
-        )
-        | (
-            NonWakingPathStatus::MissingTail { .. },
-            NonWakingPathStatus::Resolved { .. },
-        ) => false,
-        (
-            NonWakingPathStatus::MissingTail {
-                existing_ancestor: anc_a,
-                tail: tail_a,
-            },
-            NonWakingPathStatus::MissingTail {
-                existing_ancestor: anc_b,
-                tail: tail_b,
-            },
-        ) => {
-            same_validated_dir_on_disk(&anc_a, &anc_b)
-                && same_missing_tail_under_ancestor(&anc_a, &tail_a, &tail_b)
-        }
-        _ => exact_lexical_path_equal(path_a, path_b),
+        };
+        return compare_cached_entry_resolutions(path_a, &res_a, path_b, &res_b);
     }
+
+    let res_a = resolve_cached_entry(path_a, None);
+    let res_b = resolve_cached_entry(path_b, None);
+    compare_cached_entry_resolutions(path_a, &res_a, path_b, &res_b)
 }
 
 /// Coarse pre-filter bucket key for `PhysicalEntrySet` (never trusted as final
@@ -2208,6 +2669,10 @@ fn resolve_managed_skill_identity(
 /// Audit all managed skills in `store` for same-frontmatter-name collision groups
 /// and folder-slug vs frontmatter `name:` mismatches.
 pub fn audit_library_identity(store: &SkillStore) -> Result<LibraryIdentityReportDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| audit_library_identity_in_pass(store))
+}
+
+fn audit_library_identity_in_pass(store: &SkillStore) -> Result<LibraryIdentityReportDto, AppError> {
     let skills = store.get_all_skills().map_err(AppError::db)?;
     let projections = store
         .list_all_skill_deployment_projections()
@@ -2597,6 +3062,26 @@ pub(crate) fn list_all_deployments_from_store(
 /// Surface-wide and batch-aware variant of [`check_target_deploy_collisions_for_target`]
 /// (`CODEX-W8-W1-12`, `CODEX-W8-W1-13`).
 pub(crate) fn check_target_deploy_collisions_with_projected(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    target: &DeploymentTargetRecord,
+    dest_rel_path: &str,
+    projected_additions: &[ProjectedBatchEntry],
+) -> Result<Vec<IdentityCollisionWarningDto>, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        with_physical_path_cache(|| {
+            check_target_deploy_collisions_with_projected_in_pass(
+                store,
+                skill,
+                target,
+                dest_rel_path,
+                projected_additions,
+            )
+        })
+    })
+}
+
+fn check_target_deploy_collisions_with_projected_in_pass(
     store: &SkillStore,
     skill: &SkillRecord,
     target: &DeploymentTargetRecord,
@@ -4321,5 +4806,86 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn physical_path_cache_deduplicates_stats_preserves_aliases_and_invalidates_on_mutation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let target_a = scratch.path().join("target-a");
+        let target_b = scratch.path().join("target-b");
+        let alias_a = scratch.path().join("alias-a");
+        fs::create_dir_all(&target_a).unwrap();
+        fs::create_dir_all(&target_b).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&target_a, &alias_a).is_err() {
+                junction::create(&target_a, &alias_a).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_a, &alias_a).unwrap();
+        }
+
+        let mut slots_a = Vec::new();
+        for idx in 0..6 {
+            let p = target_a.join(format!("skill-a-{idx}"));
+            fs::create_dir_all(&p).unwrap();
+            slots_a.push(p);
+        }
+        let mut slots_b = Vec::new();
+        for idx in 0..8 {
+            let p = target_b.join(format!("skill-b-{idx}"));
+            fs::create_dir_all(&p).unwrap();
+            slots_b.push(p);
+        }
+
+        with_physical_path_cache(|| {
+            // (1) Deduplication across K * N comparisons: each `slots_b[j]` entry
+            //     must be probed once (2 OS calls: component probe + file ID), NOT K times.
+            let fs_log = FsAccessLogGuard::start();
+            for a in &slots_a {
+                for b in &slots_b {
+                    assert!(!same_physical_entry_non_waking(b, a));
+                }
+            }
+            let probed = fs_log.snapshot();
+            for b in &slots_b {
+                let leaf_hits = probed.iter().filter(|p| *p == b).count();
+                assert!(
+                    leaf_hits <= 2,
+                    "cached physical-entry lookup should probe {} at most twice across all 6 skills, got {leaf_hits}",
+                    b.display()
+                );
+            }
+
+            // (2) Alias preservation: symlink/junction parent alias resolves to the
+            //     exact same physical entry as `slots_a[0]`.
+            let aliased_slot_0 = alias_a.join("skill-a-0");
+            assert!(
+                same_physical_entry_non_waking(&aliased_slot_0, &slots_a[0]),
+                "aliased parent directory must match physical entry"
+            );
+
+            // (3) Mutation invalidation: removing `slots_a[0]` and invalidating
+            //     causes the cache to re-read `slots_a[0]` and its aliased path while
+            //     keeping unrelated `slots_b` entries cached (0 new FS calls on `slots_b`).
+            let pre_id = physical_entry_id_non_waking(&slots_a[0]);
+            fs::remove_dir_all(&slots_a[0]).unwrap();
+            invalidate_physical_path_cache_for_mutation(&slots_a[0], pre_id);
+
+            let after_log = FsAccessLogGuard::start();
+            assert!(
+                same_physical_entry_non_waking(&aliased_slot_0, &slots_a[0]),
+                "both missing paths under the same aliased parent must still match as MissingTail"
+            );
+            assert!(!same_physical_entry_non_waking(&slots_b[0], &slots_a[1]));
+            let after_probed = after_log.snapshot();
+            assert!(
+                !after_probed.iter().any(|p| p == &slots_b[0]),
+                "unrelated target-b entry must remain cached after target-a mutation: {after_probed:?}"
+            );
+        });
     }
 }

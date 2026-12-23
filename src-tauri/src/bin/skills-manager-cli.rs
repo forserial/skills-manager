@@ -1551,14 +1551,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
 
-    match cli.command {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| match cli.command {
         Commands::Repo(args) => run_repo(args, &store, cli.json),
         Commands::Tools(args) => run_tools(args, &store, cli.json),
-        Commands::Skills(args) => {
-            app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
-                run_skills(args, &store, cli.json)
-            })
-        }
+        Commands::Skills(args) => run_skills(args, &store, cli.json),
         Commands::Presets(args) => run_presets(args, &store, cli.json),
         Commands::Git(args) => run_git(args, &store, cli.skills_root.is_some(), cli.json),
         Commands::Projects(args) => run_projects(args, &store, cli.json),
@@ -1568,7 +1564,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Packs(args) => curation_cli::run_packs(args, &store, cli.json),
         Commands::Notes(args) => curation_cli::run_notes(args, &store, cli.json),
         Commands::Health(args) => run_health(args, &store, cli.json),
-    }
+    })
 }
 
 fn uses_read_only_cli_store(command: &Commands) -> bool {
@@ -3937,6 +3933,26 @@ fn run_skill_target_deployment(
     requested_targets: &[String],
     opts: TargetDeployOptions,
 ) -> anyhow::Result<SkillTargetDeploymentReport> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        app_lib::core::skill_identity::with_physical_path_cache(|| {
+            run_skill_target_deployment_in_pass(
+                store,
+                references,
+                requested_agents,
+                requested_targets,
+                opts,
+            )
+        })
+    })
+}
+
+fn run_skill_target_deployment_in_pass(
+    store: &SkillStore,
+    references: &[String],
+    requested_agents: &[String],
+    requested_targets: &[String],
+    opts: TargetDeployOptions,
+) -> anyhow::Result<SkillTargetDeploymentReport> {
     // Preflight ALL shared options, skills, targets, and agents BEFORE mutating
     // any destination (`CODEX-W8-W2-16`).
     preflight_shared_target_deploy_options(&opts)?;
@@ -4775,6 +4791,26 @@ fn probe_slot_presence_non_waking(path: &Path) -> NonWakingSlotPresence {
 }
 
 fn run_skill_target_undeploy(
+    store: &SkillStore,
+    references: &[String],
+    requested_agents: &[String],
+    requested_targets: &[String],
+    opts: TargetUndeployOptions,
+) -> anyhow::Result<SkillTargetUndeployReport> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        app_lib::core::skill_identity::with_physical_path_cache(|| {
+            run_skill_target_undeploy_in_pass(
+                store,
+                references,
+                requested_agents,
+                requested_targets,
+                opts,
+            )
+        })
+    })
+}
+
+fn run_skill_target_undeploy_in_pass(
     store: &SkillStore,
     references: &[String],
     requested_agents: &[String],
@@ -7162,6 +7198,30 @@ fn run_preset_deployment(
 /// deployment/undeployment cleanly without naive `global:` double-prefixing or
 /// failing on unseeded global agents (`AGY-W9-W2-4`, `CODEX-W9-W2-3`).
 fn run_preset_mixed_target_and_agent_deployment(
+    store: &SkillStore,
+    reference: &str,
+    requested_agents: &[String],
+    requested_targets: &[String],
+    deploy: bool,
+    dry_run: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        app_lib::core::skill_identity::with_physical_path_cache(|| {
+            run_preset_mixed_target_and_agent_deployment_in_pass(
+                store,
+                reference,
+                requested_agents,
+                requested_targets,
+                deploy,
+                dry_run,
+                json,
+            )
+        })
+    })
+}
+
+fn run_preset_mixed_target_and_agent_deployment_in_pass(
     store: &SkillStore,
     reference: &str,
     requested_agents: &[String],
@@ -10675,5 +10735,292 @@ mod project_tests {
             }),
             "zero CLI filesystem calls may touch offline_root or any path beneath it after local link expansion: {probed:?}"
         );
+    }
+
+    #[test]
+    fn cli_preset_bindings_sync_impact_dry_run_live_and_drift_invoke_wsl_probe_at_most_once() {
+        use app_lib::core::skill_store::{ScenarioRecord, SkillTargetRecord};
+        use app_lib::core::target_registry::{
+            hermes_profiles::{self, WslRunningProbeResult},
+            DeploymentRecord, DeploymentTargetRecord, TargetKind,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _runtime_guard = CliRuntimeOverrideGuard::acquire();
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path().join("base");
+        let home = scratch.path().join("home");
+        let skills_dir = base.join("skills");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        central_repo::set_runtime_base_dir_override(Some(base.clone()));
+        central_repo::set_runtime_skills_dir_override(Some(skills_dir.clone()));
+        central_repo::set_runtime_home_dir_override(Some(home));
+        let store = SkillStore::new(&base.join("skills.db")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let local_skills_dir = scratch.path().join("antigravity-skills");
+        fs::create_dir_all(&local_skills_dir).unwrap();
+        tool_service::set_custom_tools(
+            &store,
+            &[CustomToolDef {
+                key: "cli_sync_local".to_string(),
+                display_name: "CLI Sync Local".to_string(),
+                skills_dir: local_skills_dir.to_string_lossy().to_string(),
+                project_relative_skills_dir: None,
+                category: ToolCategory::Coding,
+                icon: None,
+            }],
+        )
+        .unwrap();
+
+        let local_target = DeploymentTargetRecord {
+            id: "global:cli_sync_local".to_string(),
+            kind: TargetKind::GlobalAgent,
+            agent_key: "cli_sync_local".to_string(),
+            instance_key: None,
+            project_id: None,
+            display_name: "CLI Sync Local".to_string(),
+            skills_dir: local_skills_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wsl_freehand = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wsl_ubuntu = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:ubuntu".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:ubuntu".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL ubuntu)".to_string(),
+            skills_dir: r"\\wsl.localhost\ubuntu\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&local_target).unwrap();
+        store.upsert_deployment_target(&wsl_freehand).unwrap();
+        store.upsert_deployment_target(&wsl_ubuntu).unwrap();
+
+        let add_skill = |id: &str| {
+            let dir = central_repo::skills_dir().join(id);
+            write_skill(&dir, id, &format!("# {id}"));
+            let hash = app_lib::core::content_hash::hash_directory(&dir).ok();
+            store
+                .insert_skill(&SkillRecord {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    description: Some(format!("Skill {id}")),
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: dir.to_string_lossy().to_string(),
+                    content_hash: hash,
+                    enabled: true,
+                    created_at: 1,
+                    updated_at: 1,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+        };
+
+        let excluded_skills = ["ex-skill-1", "ex-skill-2", "ex-skill-3", "ex-skill-4"];
+        for sid in excluded_skills {
+            add_skill(sid);
+        }
+        store
+            .insert_scenario(&ScenarioRecord {
+                id: "p-cli-sync".to_string(),
+                name: "CLI Sync Preset".to_string(),
+                description: None,
+                icon: None,
+                sort_order: 0,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        for sid in excluded_skills {
+            store.add_skill_to_scenario("p-cli-sync", sid).unwrap();
+        }
+        app_lib::core::preset_bindings::bind_preset_to_target(
+            &store,
+            &local_target.id,
+            "p-cli-sync",
+        )
+        .unwrap();
+        app_lib::core::preset_bindings::bind_preset_to_target(
+            &store,
+            &wsl_freehand.id,
+            "p-cli-sync",
+        )
+        .unwrap();
+        app_lib::core::preset_bindings::bind_preset_to_target(
+            &store,
+            &wsl_ubuntu.id,
+            "p-cli-sync",
+        )
+        .unwrap();
+
+        for sid in excluded_skills {
+            app_lib::core::target_deploy::deploy_skill_to_target(
+                &store,
+                sid,
+                &local_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            app_lib::core::preset_bindings::set_target_skill_exclusion(
+                &store,
+                &local_target.id,
+                sid,
+                true,
+                Some("stage-7-prune"),
+            )
+            .unwrap();
+        }
+
+        // Seed 6 `\\wsl.localhost\freehand\...` rows across BOTH `deployments`
+        // and `skill_targets` to reproduce the `presets sync --impact --dry-run`
+        // WSL spawn storm.
+        for idx in 0..6 {
+            let sid = format!("freehand-skill-{idx}");
+            add_skill(&sid);
+            let wsl_path = format!(
+                r"\\wsl.localhost\freehand\home\u\.hermes\skills\{sid}"
+            );
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-cli-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: wsl_freehand.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: wsl_path.clone(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            store
+                .insert_target(&SkillTargetRecord {
+                    id: format!("leg-cli-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    tool: "hermes".to_string(),
+                    target_path: wsl_path,
+                    mode: "copy".to_string(),
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                })
+                .unwrap();
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        // (1) `presets sync --target global:cli_sync_local --impact --dry-run`
+        //     runs BOTH `preview_target_reconcile_impact` AND `reconcile_target_presets(dry_run=true)`
+        //     across 4 pending undeploys and 12 WSL rows — MUST invoke WSL probe ONCE.
+        let dry_report = preset_bindings_cli::execute_presets_sync(
+            &store,
+            &[local_target.id.clone()],
+            None,
+            false,
+            false,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(dry_report.ok);
+        assert_eq!(dry_report.impacts.len(), 1);
+        assert_eq!(dry_report.results.len(), 1);
+        assert_eq!(dry_report.results[0].undeployed.len(), 4);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "presets sync --impact --dry-run must invoke WSL probe at most once across impact + dry-run reconcile"
+        );
+
+        // (2) `presets drift` across all bound targets (local + 2 WSL targets)
+        //     MUST invoke WSL probe ONCE (fresh pass: count = 2).
+        preset_bindings_cli::run_presets_drift(&store, &[], None, true).unwrap();
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "presets drift must invoke WSL probe at most once across all bound WSL targets"
+        );
+
+        // (3) Live `presets sync --target global:cli_sync_local --impact`
+        //     MUST invoke WSL probe ONCE (fresh pass: count = 3) and remove all 4 skills.
+        let live_report = preset_bindings_cli::execute_presets_sync(
+            &store,
+            &[local_target.id.clone()],
+            None,
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(live_report.ok);
+        assert_eq!(live_report.results[0].undeployed.len(), 4);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            3,
+            "live presets sync --impact must invoke WSL probe at most once"
+        );
+        for sid in excluded_skills {
+            assert!(
+                !local_skills_dir.join(sid).exists(),
+                "live presets sync must remove excluded skill {sid}"
+            );
+        }
     }
 }

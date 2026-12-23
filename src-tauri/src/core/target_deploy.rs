@@ -863,7 +863,11 @@ pub fn deploy_skill_to_target(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
-    deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[], &[])
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[], &[])
+        })
+    })
 }
 
 fn deploy_skill_to_target_with_projected(
@@ -964,6 +968,26 @@ fn undeploy_skill_from_target_filtered(
     only_deployment_ids: Option<&[String]>,
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            undeploy_skill_from_target_filtered_in_pass(
+                store,
+                skill_id,
+                target_id,
+                only_deployment_ids,
+                opts,
+            )
+        })
+    })
+}
+
+fn undeploy_skill_from_target_filtered_in_pass(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    only_deployment_ids: Option<&[String]>,
+    opts: TargetUndeployOptions,
+) -> Result<TargetUndeployOutcome, AppError> {
     if opts.dry_run {
         let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
         let skill = store
@@ -1042,6 +1066,26 @@ pub fn batch_deploy_to_target(
 /// dry-run reconcile and impact preview match live undeploy-before-deploy
 /// execution (`AGY-W9-W1-5`, `CODEX-W9-W1-7`).
 pub fn batch_deploy_to_target_with_projected_releases(
+    store: &SkillStore,
+    skill_ids: &[String],
+    target_id: &str,
+    opts: TargetDeployOptions,
+    projected_releases: &[ProjectedSlotRelease],
+) -> Result<BatchTargetDeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            batch_deploy_to_target_with_projected_releases_in_pass(
+                store,
+                skill_ids,
+                target_id,
+                opts,
+                projected_releases,
+            )
+        })
+    })
+}
+
+fn batch_deploy_to_target_with_projected_releases_in_pass(
     store: &SkillStore,
     skill_ids: &[String],
     target_id: &str,
@@ -1349,6 +1393,24 @@ fn link_target_matches_witness(expected: &str, raw_link: &str, clean_link: &str)
 /// target locks). Atomically swaps ONLY the symlink/junction so the foreign
 /// destination directory that the old link pointed to is 100% preserved.
 pub fn relink_tracked_deployment(
+    store: &SkillStore,
+    deployment_id: &str,
+    expected_link_target: Option<&str>,
+    expect_broken_link: Option<bool>,
+) -> Result<TargetDeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            relink_tracked_deployment_in_pass(
+                store,
+                deployment_id,
+                expected_link_target,
+                expect_broken_link,
+            )
+        })
+    })
+}
+
+fn relink_tracked_deployment_in_pass(
     store: &SkillStore,
     deployment_id: &str,
     expected_link_target: Option<&str>,
@@ -1692,6 +1754,7 @@ pub fn relink_tracked_deployment(
     // Phase 1: stage & atomically swap ONLY the link at `slot`.
     // Passing `TargetState::ForeignLink` guarantees finalization deletes only
     // the backed-up link and never touches the foreign destination directory.
+    let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&slot);
     file_watcher::mute_self_writes(skills_root);
     file_watcher::mute_self_writes(&slot);
     let (publication, actual_mode, tree_oid) = publish_fresh_entry(
@@ -3612,6 +3675,7 @@ fn execute_deploy_plan(
     }
 
     let target_root = Path::new(&plan.effective_skills_dir);
+    let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&plan.dest_path);
     let (publication, actual_mode, tree_oid) = match plan.disk_action {
         DeployDiskAction::NoOp => unreachable!("handled above"),
         DeployDiskAction::AdoptExistingLink => (
@@ -4001,6 +4065,20 @@ fn plan_target_undeploy(
 }
 
 fn plan_target_undeploy_filtered(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    snapshot: &TargetPlanningSnapshot,
+    only_deployment_ids: Option<&[String]>,
+    opts: &TargetUndeployOptions,
+) -> Result<Option<UnifiedUndeployPlan>, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            plan_target_undeploy_filtered_in_pass(store, skill, snapshot, only_deployment_ids, opts)
+        })
+    })
+}
+
+fn plan_target_undeploy_filtered_in_pass(
     store: &SkillStore,
     skill: &SkillRecord,
     snapshot: &TargetPlanningSnapshot,
@@ -4483,6 +4561,7 @@ impl PendingUndeployRemoval {
         disk_state: sync_engine::TargetState,
         expected_identity: Option<&ObservedSlotIdentity>,
     ) -> Result<Self, AppError> {
+        let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(dest);
         let backup = safety::backup_sibling(dest);
         file_watcher::mute_self_writes(&backup);
         file_watcher::mute_self_writes(dest);
@@ -4571,6 +4650,7 @@ impl PendingUndeployRemoval {
     }
 
     fn rollback(mut self) -> Result<(), String> {
+        let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&self.dest);
         self.finalized = true;
         file_watcher::mute_self_writes(&self.backup);
         file_watcher::mute_self_writes(&self.dest);
@@ -4619,6 +4699,7 @@ fn prune_empty_parents_up_to(start: Option<&Path>, root: &Path) {
         if std::fs::remove_dir(&dir).is_err() {
             break;
         }
+        skill_identity::invalidate_physical_path_cache_for_mutation(&dir, None);
         cursor = dir.parent().map(Path::to_path_buf);
     }
 }
@@ -9395,6 +9476,211 @@ mod tests {
                 .is_some_and(|r| r.contains("timed out")),
             "expected timeout reachability reason, got: {:?}",
             wsl_desc.reachability_reason
+        );
+    }
+
+    #[test]
+    fn plan_target_undeploy_filtered_shares_single_wsl_probe_and_preserves_physical_alias() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let skill = create_skill(&store, "aliased-skill", "aliased-skill", "aliased-skill", "# aliased");
+        let real_parent = scratch.path().join("real-target-parent");
+        let real_root = real_parent.join("skills");
+        let alias_parent = scratch.path().join("alias-target-parent");
+        let alias_root = alias_parent.join("skills");
+        fs::create_dir_all(&real_root).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_parent, &alias_parent).is_err() {
+                junction::create(&real_parent, &alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        }
+
+        let target_a = DeploymentTargetRecord {
+            id: "instance:codex:alias_a".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("alias_a".to_string()),
+            project_id: None,
+            display_name: "Alias A".to_string(),
+            skills_dir: real_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let target_b = DeploymentTargetRecord {
+            id: "instance:codex:alias_b".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("alias_b".to_string()),
+            project_id: None,
+            display_name: "Alias B".to_string(),
+            skills_dir: alias_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wsl_target = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&target_a).unwrap();
+        store.upsert_deployment_target(&target_b).unwrap();
+        store.upsert_deployment_target(&wsl_target).unwrap();
+
+        let dep_a = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target_a.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let dep_b = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target_b.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let dep_a_id = dep_a.deployment_id.expect("dep_a id");
+        let dep_b_id = dep_b.deployment_id.expect("dep_b id");
+
+        // Seed multiple `\\wsl.localhost\freehand\...` rows in BOTH `deployments`
+        // and `skill_targets`.
+        for idx in 0..6 {
+            let wsl_id = format!("wsl-row-{idx}");
+            let wsl_skill = create_skill(&store, &wsl_id, &wsl_id, &wsl_id, "# wsl");
+            let wsl_path = format!(
+                r"\\wsl.localhost\freehand\home\u\.hermes\skills\wsl-row-{idx}"
+            );
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-wsl-{idx}"),
+                    skill_id: wsl_skill.id.clone(),
+                    target_id: wsl_target.id.clone(),
+                    relative_path: format!("wsl-row-{idx}"),
+                    target_path: wsl_path.clone(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            store
+                .in_write_transaction(|conn| {
+                    conn.execute(
+                        "INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                         VALUES (?1, ?2, 'hermes', ?3, 'copy', 'ok', 1, NULL, NULL)",
+                        rusqlite::params![format!("leg-wsl-{idx}"), &wsl_skill.id, &wsl_path],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        // (1) With sibling alias active, `plan_target_undeploy_filtered` must invoke
+        //     the WSL probe AT MOST ONCE and detect `has_surviving_reader == true`.
+        let snapshot = resolve_deploy_target_snapshot(&store, &target_a.id).unwrap();
+        let plan_with_alias = plan_target_undeploy_filtered(
+            &store,
+            &skill,
+            &snapshot,
+            Some(std::slice::from_ref(&dep_a_id)),
+            &TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap()
+        .expect("expected undeploy plan");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "plan_target_undeploy_filtered must invoke WSL probe at most once across all WSL rows"
+        );
+        assert!(
+            plan_with_alias.items[0].has_surviving_reader,
+            "sibling deployment via symlink/junction alias must preserve disk entry"
+        );
+
+        // (2) Remove the sibling alias row and re-plan: must start a fresh pass
+        //     (count = 2) and now plan disk removal (`has_surviving_reader == false`).
+        store.delete_deployment(&dep_b_id).unwrap();
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = 'alias_b'",
+                    rusqlite::params![&skill.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let plan_without_alias = plan_target_undeploy_filtered(
+            &store,
+            &skill,
+            &snapshot,
+            Some(std::slice::from_ref(&dep_a_id)),
+            &TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap()
+        .expect("expected undeploy plan");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "separate plan_target_undeploy_filtered pass must re-probe WSL fresh"
+        );
+        assert!(
+            !plan_without_alias.items[0].has_surviving_reader,
+            "once sibling alias is removed, undeploy must proceed to remove disk entry"
         );
     }
 }

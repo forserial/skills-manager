@@ -19,18 +19,20 @@ pub(crate) fn run_skills_identity(
     store: &SkillStore,
     json: bool,
 ) -> anyhow::Result<()> {
-    let mut report =
-        target_deploy_cmd::audit_library_skill_identity_internal(store).map_err(map_app_err)?;
-    if args.collisions_only {
-        report.slug_name_mismatches.clear();
-    }
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        let mut report =
+            target_deploy_cmd::audit_library_skill_identity_internal(store).map_err(map_app_err)?;
+        if args.collisions_only {
+            report.slug_name_mismatches.clear();
+        }
 
-    if json {
-        print_json(&report, true);
-    } else {
-        println!("{}", render_identity_plain(&report, args.collisions_only));
-    }
-    Ok(())
+        if json {
+            print_json(&report, true);
+        } else {
+            println!("{}", render_identity_plain(&report, args.collisions_only));
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn render_identity_plain(

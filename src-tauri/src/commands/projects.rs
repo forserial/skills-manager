@@ -2053,6 +2053,10 @@ pub async fn get_projects(store: State<'_, Arc<SkillStore>>) -> Result<Vec<Proje
 }
 
 pub fn get_projects_internal(store: &SkillStore) -> Result<Vec<ProjectDto>, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| get_projects_internal_in_pass(store))
+}
+
+fn get_projects_internal_in_pass(store: &SkillStore) -> Result<Vec<ProjectDto>, AppError> {
     let start = Instant::now();
     let records = store.get_all_projects().map_err(AppError::db)?;
     let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
@@ -2149,6 +2153,10 @@ fn stored_project_path(canonical: &Path, absolute_input: &Path) -> PathBuf {
 }
 
 pub fn add_project_internal(store: &SkillStore, path: String) -> Result<ProjectDto, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| add_project_internal_in_pass(store, path))
+}
+
+fn add_project_internal_in_pass(store: &SkillStore, path: String) -> Result<ProjectDto, AppError> {
     let record = prepare_project_record(store, Path::new(&path))?;
 
     // Lazy directory creation (F10): never create `.claude/skills*` eagerly on
@@ -2179,6 +2187,19 @@ pub async fn add_linked_workspace(
 ) -> Result<ProjectDto, AppError> {
     let store = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+            add_linked_workspace_in_pass(&store, name, path, disabled_path)
+        })
+    })
+    .await?
+}
+
+fn add_linked_workspace_in_pass(
+    store: &SkillStore,
+    name: String,
+    path: String,
+    disabled_path: Option<String>,
+) -> Result<ProjectDto, AppError> {
         let name = name.trim().to_string();
         if name.is_empty() {
             return Err(AppError::invalid_input("Workspace name is required"));
@@ -2241,19 +2262,17 @@ pub async fn add_linked_workspace(
         store.insert_project(&record).map_err(AppError::db)?;
         let all_managed = store.get_all_skills_strict().map_err(AppError::db)?;
         let index = CenterSkillIndex::new(&all_managed);
-        let configs = agent_skill_configs(&store);
-        let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(&store)
+        let configs = agent_skill_configs(store);
+        let diag_ctx = deployment_diagnostics::GlobalDiagnosticsContext::load(store)
             .map_err(AppError::db)?;
         project_to_dto_with_reconcile(
-            &store,
+            store,
             &record,
             &all_managed,
             &index,
             &configs,
             &diag_ctx,
         )
-    })
-    .await?
 }
 
 #[tauri::command]
@@ -2462,6 +2481,15 @@ pub fn get_project_skills_internal(
     store: &SkillStore,
     project_id: String,
 ) -> Result<Vec<project_scanner::ProjectSkillInfo>, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        get_project_skills_internal_in_pass(store, project_id)
+    })
+}
+
+fn get_project_skills_internal_in_pass(
+    store: &SkillStore,
+    project_id: String,
+) -> Result<Vec<project_scanner::ProjectSkillInfo>, AppError> {
     let record = store
         .get_project_by_id(&project_id)
         .map_err(AppError::db)?
@@ -2494,6 +2522,15 @@ pub async fn get_project_detail(
 /// skills, and non-blocking overlap / frontmatter name-collision diagnostics)
 /// while reconciling its deployments into `deployment_targets` and `deployments`.
 pub fn get_project_detail_internal(
+    store: &SkillStore,
+    project_id: &str,
+) -> Result<ProjectDetailDto, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        get_project_detail_internal_in_pass(store, project_id)
+    })
+}
+
+fn get_project_detail_internal_in_pass(
     store: &SkillStore,
     project_id: &str,
 ) -> Result<ProjectDetailDto, AppError> {
@@ -2793,6 +2830,17 @@ pub fn export_skill_to_project_internal(
     project_id: String,
     agents: Option<Vec<String>>,
 ) -> Result<Vec<CommittedProjectDeploymentDto>, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        export_skill_to_project_internal_in_pass(store, skill_id, project_id, agents)
+    })
+}
+
+fn export_skill_to_project_internal_in_pass(
+    store: &SkillStore,
+    skill_id: String,
+    project_id: String,
+    agents: Option<Vec<String>>,
+) -> Result<Vec<CommittedProjectDeploymentDto>, AppError> {
     let project = get_project_record(store, &project_id)?;
 
     let skill = store
@@ -2866,6 +2914,22 @@ pub async fn update_project_skill_from_center(
 }
 
 fn update_project_skill_from_center_internal(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+) -> Result<(), AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        update_project_skill_from_center_internal_in_pass(
+            store,
+            project_id,
+            skill_relative_path,
+            agent,
+        )
+    })
+}
+
+fn update_project_skill_from_center_internal_in_pass(
     store: &SkillStore,
     project_id: &str,
     skill_relative_path: &str,
@@ -2953,6 +3017,24 @@ pub fn toggle_project_skill_internal(
     agent: &str,
     enabled: bool,
 ) -> Result<(), AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        toggle_project_skill_internal_in_pass(
+            store,
+            project_id,
+            skill_relative_path,
+            agent,
+            enabled,
+        )
+    })
+}
+
+fn toggle_project_skill_internal_in_pass(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+    enabled: bool,
+) -> Result<(), AppError> {
     ensure_safe_skill_relative_path(skill_relative_path)?;
 
     let record = store
@@ -2992,6 +3074,18 @@ pub async fn delete_project_skill(
 /// Without `force`, refuses unless that very directory is a recognizable
 /// skill that is safe to remove.
 pub fn delete_project_skill_internal(
+    store: &SkillStore,
+    project_id: String,
+    skill_relative_path: String,
+    agent: String,
+    force: bool,
+) -> Result<(), AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        delete_project_skill_internal_in_pass(store, project_id, skill_relative_path, agent, force)
+    })
+}
+
+fn delete_project_skill_internal_in_pass(
     store: &SkillStore,
     project_id: String,
     skill_relative_path: String,
@@ -3068,6 +3162,24 @@ pub async fn remove_redundant_project_skill(
 }
 
 pub fn remove_redundant_project_skill_internal(
+    store: &SkillStore,
+    project_id: &str,
+    skill_relative_path: &str,
+    agent: &str,
+    allow_discard_edits: bool,
+) -> Result<(), AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        remove_redundant_project_skill_internal_in_pass(
+            store,
+            project_id,
+            skill_relative_path,
+            agent,
+            allow_discard_edits,
+        )
+    })
+}
+
+fn remove_redundant_project_skill_internal_in_pass(
     store: &SkillStore,
     project_id: &str,
     skill_relative_path: &str,

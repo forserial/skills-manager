@@ -14,7 +14,9 @@ use crate::core::{
         TargetPresetExclusionRecord, TargetReconcileImpactPreview, TargetReconcileOptions,
         TargetReconcileResult, UnbindPresetResult,
     },
+    skill_identity,
     skill_store::SkillStore,
+    target_registry::hermes_profiles,
 };
 
 fn refresh_tray_menu_best_effort(app: &tauri::AppHandle) {
@@ -74,17 +76,21 @@ pub(crate) fn bind_preset_to_target_blocking(
     preset_id: &str,
     reconcile_now: bool,
 ) -> Result<BindPresetToTargetResponse, AppError> {
-    let binding = preset_bindings::bind_preset_to_target(store, target_id, preset_id)?;
-    let reconcile = if reconcile_now {
-        Some(preset_bindings::reconcile_target_presets(
-            store,
-            target_id,
-            TargetReconcileOptions::default(),
-        )?)
-    } else {
-        None
-    };
-    Ok(BindPresetToTargetResponse { binding, reconcile })
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            let binding = preset_bindings::bind_preset_to_target(store, target_id, preset_id)?;
+            let reconcile = if reconcile_now {
+                Some(preset_bindings::reconcile_target_presets(
+                    store,
+                    target_id,
+                    TargetReconcileOptions::default(),
+                )?)
+            } else {
+                None
+            };
+            Ok(BindPresetToTargetResponse { binding, reconcile })
+        })
+    })
 }
 
 pub(crate) fn unbind_preset_from_target_blocking(
@@ -95,17 +101,21 @@ pub(crate) fn unbind_preset_from_target_blocking(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
-    // Match CLI smart-unbind default (`false`: undeploy exclusive skills while
-    // preserving shared skills unless `keep_deployed: Some(true)` is requested,
-    // `CODEX-W9-W2-12`).
-    preset_bindings::unbind_preset_from_target(
-        store,
-        target_id,
-        preset_id,
-        keep_deployed.unwrap_or(false),
-        allow_discard_copy_edits,
-        dry_run,
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            // Match CLI smart-unbind default (`false`: undeploy exclusive skills while
+            // preserving shared skills unless `keep_deployed: Some(true)` is requested,
+            // `CODEX-W9-W2-12`).
+            preset_bindings::unbind_preset_from_target(
+                store,
+                target_id,
+                preset_id,
+                keep_deployed.unwrap_or(false),
+                allow_discard_copy_edits,
+                dry_run,
+            )
+        })
+    })
 }
 
 pub(crate) fn set_target_skill_exclusion_blocking(
@@ -116,21 +126,27 @@ pub(crate) fn set_target_skill_exclusion_blocking(
     reason: Option<&str>,
     reconcile_now: bool,
 ) -> Result<SetTargetSkillExclusionResponse, AppError> {
-    preset_bindings::set_target_skill_exclusion(store, target_id, skill_id, excluded, reason)?;
-    let reconcile = if reconcile_now {
-        Some(preset_bindings::reconcile_target_presets(
-            store,
-            target_id,
-            TargetReconcileOptions::default(),
-        )?)
-    } else {
-        None
-    };
-    Ok(SetTargetSkillExclusionResponse {
-        target_id: target_id.to_string(),
-        skill_id: skill_id.to_string(),
-        excluded,
-        reconcile,
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            preset_bindings::set_target_skill_exclusion(
+                store, target_id, skill_id, excluded, reason,
+            )?;
+            let reconcile = if reconcile_now {
+                Some(preset_bindings::reconcile_target_presets(
+                    store,
+                    target_id,
+                    TargetReconcileOptions::default(),
+                )?)
+            } else {
+                None
+            };
+            Ok(SetTargetSkillExclusionResponse {
+                target_id: target_id.to_string(),
+                skill_id: skill_id.to_string(),
+                excluded,
+                reconcile,
+            })
+        })
     })
 }
 
@@ -140,12 +156,16 @@ pub(crate) fn preview_target_preset_reconcile_blocking(
     prune_extras: bool,
     include_surface_impact: bool,
 ) -> Result<TargetReconcileImpactPreview, AppError> {
-    preset_bindings::preview_target_reconcile_impact_with_options(
-        store,
-        target_id,
-        prune_extras,
-        include_surface_impact,
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            preset_bindings::preview_target_reconcile_impact_with_options(
+                store,
+                target_id,
+                prune_extras,
+                include_surface_impact,
+            )
+        })
+    })
 }
 
 pub(crate) fn suggest_target_preset_bindings_blocking(
@@ -153,19 +173,22 @@ pub(crate) fn suggest_target_preset_bindings_blocking(
     target_id: Option<&str>,
     apply: bool,
 ) -> Result<SuggestTargetBindingsResponse, AppError> {
-    if apply {
-        let applied = preset_bindings::apply_suggested_target_preset_bindings(store, target_id)?;
-        return Ok(SuggestTargetBindingsResponse {
-            suggestions: applied.suggestions,
-            applied_bindings: applied.applied_bindings,
-            applied_exclusions: applied.applied_exclusions,
-        });
-    }
-    let suggestions = preset_bindings::suggest_target_preset_bindings(store, target_id)?;
-    Ok(SuggestTargetBindingsResponse {
-        suggestions,
-        applied_bindings: 0,
-        applied_exclusions: 0,
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if apply {
+            let applied =
+                preset_bindings::apply_suggested_target_preset_bindings(store, target_id)?;
+            return Ok(SuggestTargetBindingsResponse {
+                suggestions: applied.suggestions,
+                applied_bindings: applied.applied_bindings,
+                applied_exclusions: applied.applied_exclusions,
+            });
+        }
+        let suggestions = preset_bindings::suggest_target_preset_bindings(store, target_id)?;
+        Ok(SuggestTargetBindingsResponse {
+            suggestions,
+            applied_bindings: 0,
+            applied_exclusions: 0,
+        })
     })
 }
 
@@ -180,10 +203,10 @@ pub(crate) fn get_all_target_preset_drifts_blocking(
     store: &SkillStore,
     target_ids: Option<&[String]>,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
-    match target_ids {
+    hermes_profiles::with_wsl_probe_pass(|| match target_ids {
         Some(ids) => preset_bindings::evaluate_target_preset_drifts_for_targets(store, ids),
         None => preset_bindings::evaluate_all_target_preset_drifts(store),
-    }
+    })
 }
 
 // ── Tauri IPC Commands ──
@@ -1015,6 +1038,127 @@ mod tests {
             crate::core::preset_composition::test_graph_load_count(),
             1,
             "batched drift query must load PresetGraphSnapshot once across bound and unbound targets"
+        );
+    }
+
+    #[test]
+    fn tauri_preset_bindings_preview_and_drift_invoke_wsl_probe_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fx = IpcBindingsFixture::new();
+        for sid in ["s-1", "s-2", "s-3"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset("p-ipc", "IPC Preset", &["s-1", "s-2", "s-3"]);
+        let (local_target, _) = fx.register_target("ipc_local");
+
+        let wsl_a = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".into(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".into(),
+            instance_key: Some("wsl:freehand".into()),
+            project_id: None,
+            display_name: "Hermes WSL A".into(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".into(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wsl_b = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:ubuntu".into(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".into(),
+            instance_key: Some("wsl:ubuntu".into()),
+            project_id: None,
+            display_name: "Hermes WSL B".into(),
+            skills_dir: r"\\wsl.localhost\ubuntu\home\u\.hermes\skills".into(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".into()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".into(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&wsl_a).unwrap();
+        fx.store.upsert_deployment_target(&wsl_b).unwrap();
+
+        bind_preset_to_target_blocking(&fx.store, &local_target.id, "p-ipc", false).unwrap();
+        bind_preset_to_target_blocking(&fx.store, &wsl_a.id, "p-ipc", false).unwrap();
+        bind_preset_to_target_blocking(&fx.store, &wsl_b.id, "p-ipc", false).unwrap();
+
+        for sid in ["s-1", "s-2"] {
+            crate::core::target_deploy::deploy_skill_to_target(
+                &fx.store,
+                sid,
+                &local_target.id,
+                crate::core::target_deploy::TargetDeployOptions::default(),
+            )
+            .unwrap();
+            set_target_skill_exclusion_blocking(
+                &fx.store,
+                &local_target.id,
+                sid,
+                true,
+                Some("exclude"),
+                false,
+            )
+            .unwrap();
+        }
+        for idx in 0..4 {
+            let sid = format!("wsl-ipc-{idx}");
+            fx.add_skill(&sid);
+            fx.store
+                .upsert_deployment(&target_registry::DeploymentRecord {
+                    id: format!("dep-ipc-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: wsl_a.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: format!(
+                        r"\\wsl.localhost\freehand\home\u\.hermes\skills\{sid}"
+                    ),
+                    mode: "copy".into(),
+                    enabled: true,
+                    status: "ok".into(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        let drifts = get_all_target_preset_drifts_blocking(&fx.store, None).unwrap();
+        assert_eq!(drifts.len(), 3);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "get_all_target_preset_drifts_blocking must invoke WSL probe once across both WSL targets"
+        );
+
+        let preview =
+            preview_target_preset_reconcile_blocking(&fx.store, &local_target.id, false, true)
+                .unwrap();
+        assert_eq!(preview.planned_removals.len(), 2);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "preview_target_preset_reconcile_blocking must invoke WSL probe once"
         );
     }
 }

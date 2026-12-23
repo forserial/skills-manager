@@ -4716,6 +4716,15 @@ pub fn compare_effective_skill_paths(
     left_path: &str,
     right_path: &str,
 ) -> Result<CompareEffectiveSkillPathsDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        compare_effective_skill_paths_in_pass(left_path, right_path)
+    })
+}
+
+fn compare_effective_skill_paths_in_pass(
+    left_path: &str,
+    right_path: &str,
+) -> Result<CompareEffectiveSkillPathsDto, AppError> {
     let left = read_skill_md_for_compare(left_path);
     let right = read_skill_md_for_compare(right_path);
 

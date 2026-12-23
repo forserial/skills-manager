@@ -70,6 +70,12 @@ pub(crate) struct InboxIgnoreReport {
 }
 
 pub(crate) fn run_inbox(args: InboxArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
+    app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        run_inbox_in_pass(args, store, json)
+    })
+}
+
+fn run_inbox_in_pass(args: InboxArgs, store: &SkillStore, json: bool) -> anyhow::Result<()> {
     match args.command {
         InboxCommand::List {
             target,
