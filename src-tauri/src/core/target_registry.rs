@@ -1965,10 +1965,18 @@ pub struct StoredBrokenLinkIdentity {
     pub entry_kind: String, // "symlink" | "junction"
     pub found_path: String,
     pub link_target: String,
-    /// Rename-invariant leaf symlink timestamp fingerprint (`mtime` + optional
-    /// `btime`/`creation_time`) captured at scan time so Linux `ext4`/`tmpfs`
-    /// `(dev, ino)` reuse after unlink+recreate is still detected (`sm-a9m`).
-    /// `None` on legacy pre-upgrade rows.
+    /// Rename-invariant leaf symlink identity fingerprint captured atomically
+    /// with `leaf_physical_id` at scan time (`sm-a9m`, `CODEX-SMA9M-1`,
+    /// `CODEX-SMA9M-2`):
+    /// - Linux: `mtime` + optional `statx` `btime` + optional unprivileged
+    ///   `name_to_handle_at` opaque file handle (`;fh=<type>:<hex>`, encoding
+    ///   `i_generation` on `ext4`/`xfs`/`btrfs`/`tmpfs`/`f2fs` so even same-tick
+    ///   inode reuse is caught; omitted deterministically on `EOPNOTSUPP`).
+    /// - Other Unix (macOS): `mtime` + optional `btime` from a single
+    ///   `symlink_metadata` call.
+    /// - Windows: `creation_time` + `last_write_time` from the same
+    ///   `BY_HANDLE_FILE_INFORMATION` handle as `leaf_physical_id`.
+    /// `None` is reserved strictly for legacy rows persisted before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_timestamp_fingerprint: Option<String>,
 }

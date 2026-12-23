@@ -2027,10 +2027,10 @@ pub fn canonical_wsl_lexical_key(raw: &str) -> String {
 
 // ── Volume-aware physical directory-entry & root identity (`R2-07`) ──
 
-/// Return the OS-level `(volume/device, file_index/inode)` of an already-validated
-/// directory entry WITHOUT following a leaf symlink or Windows junction (`R2-07`).
 #[cfg(windows)]
-fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
+fn windows_handle_file_info_no_follow(
+    path: &Path,
+) -> Option<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -2067,12 +2067,27 @@ fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
     if ok == 0 {
         return None;
     }
+    Some(info)
+}
+
+#[cfg(windows)]
+fn windows_physical_id_from_handle_info(
+    info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+) -> Option<PhysicalEntryId> {
     let volume = u64::from(info.dwVolumeSerialNumber);
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     if volume == 0 && index == 0 {
         return None;
     }
     Some((volume, index))
+}
+
+/// Return the OS-level `(volume/device, file_index/inode)` of an already-validated
+/// directory entry WITHOUT following a leaf symlink or Windows junction (`R2-07`).
+#[cfg(windows)]
+fn physical_entry_file_id_validated(path: &Path) -> Option<(u64, u64)> {
+    let info = windows_handle_file_info_no_follow(path)?;
+    windows_physical_id_from_handle_info(&info)
 }
 
 #[cfg(unix)]
@@ -2161,72 +2176,396 @@ pub(crate) fn physical_entry_id_no_follow(path: &Path) -> Option<PhysicalEntryId
     physical_entry_file_id_validated(path)
 }
 
-#[cfg(unix)]
-fn system_time_to_epoch_secs_nanos(t: std::time::SystemTime) -> Option<(i128, u32)> {
+/// Single-observation physical identity + rename-invariant leaf fingerprint
+/// (plus raw symlink target when obtained from the exact same OS descriptor,
+/// such as Linux `O_PATH` + `readlinkat`) for an already-validated broken-link
+/// leaf without following it (`CODEX-SMA9M-1`, `CODEX-SMA9M-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrokenLinkLeafObservation {
+    pub physical_id: PhysicalEntryId,
+    pub leaf_fingerprint: String,
+    pub raw_link_target: Option<PathBuf>,
+}
+
+impl BrokenLinkLeafObservation {
+    pub(crate) fn same_leaf(&self, other: &Self) -> bool {
+        self.physical_id == other.physical_id && self.leaf_fingerprint == other.leaf_fingerprint
+    }
+}
+
+/// Reconcile a cleaned link target from `resolve_path_non_waking` with an
+/// optional handle-bound raw link target (e.g. Linux `readlinkat(fd, "")`).
+/// Returns `None` if both are present and disagree, indicating a mid-check swap.
+pub(crate) fn reconcile_broken_link_target_display(
+    resolved_target: Option<&Path>,
+    handle_target: Option<&Path>,
+) -> Option<String> {
+    let from_resolve = resolved_target
+        .map(clean_link_target_display)
+        .filter(|s| !s.trim().is_empty());
+    let from_handle = handle_target
+        .map(clean_link_target_display)
+        .filter(|s| !s.trim().is_empty());
+    match (from_resolve, from_handle) {
+        (Some(a), Some(b)) if a == b => Some(a),
+        (Some(_), Some(_)) => None,
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+type LeafObservationOverrideFn =
+    Box<dyn FnMut(&Path, Option<BrokenLinkLeafObservation>) -> Option<BrokenLinkLeafObservation>>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEAF_OBSERVATION_OVERRIDE: std::cell::RefCell<Option<LeafObservationOverrideFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct LeafObservationOverrideGuard {
+    prev: Option<LeafObservationOverrideFn>,
+}
+
+#[cfg(test)]
+impl LeafObservationOverrideGuard {
+    pub(crate) fn new(
+        f: impl FnMut(&Path, Option<BrokenLinkLeafObservation>) -> Option<BrokenLinkLeafObservation>
+            + 'static,
+    ) -> Self {
+        let prev =
+            TEST_LEAF_OBSERVATION_OVERRIDE.with(|slot| slot.borrow_mut().replace(Box::new(f)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for LeafObservationOverrideGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_LEAF_OBSERVATION_OVERRIDE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+#[cfg(test)]
+fn apply_test_leaf_observation_override(
+    path: &Path,
+    observed: Option<BrokenLinkLeafObservation>,
+) -> Option<BrokenLinkLeafObservation> {
+    let maybe_hook = TEST_LEAF_OBSERVATION_OVERRIDE.with(|slot| slot.borrow_mut().take());
+    if let Some(mut hook) = maybe_hook {
+        let out = hook(path, observed);
+        TEST_LEAF_OBSERVATION_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(hook));
+        out
+    } else {
+        observed
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn system_time_to_epoch_secs_nanos(t: std::time::SystemTime) -> (i128, u32) {
     match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => Some((i128::from(d.as_secs()), d.subsec_nanos())),
+        Ok(d) => (i128::from(d.as_secs()), d.subsec_nanos()),
         Err(err) => {
             let d = err.duration();
             let secs = i128::from(d.as_secs());
             let nanos = d.subsec_nanos();
             if nanos == 0 {
-                Some((-secs, 0))
+                (-secs, 0)
             } else {
-                Some((-secs - 1, 1_000_000_000 - nanos))
+                (-secs - 1, 1_000_000_000 - nanos)
             }
         }
     }
 }
 
-fn format_leaf_timestamp_fingerprint(meta: &std::fs::Metadata) -> Option<String> {
-    #[cfg(unix)]
+#[cfg(target_os = "linux")]
+mod linux_leaf_identity {
+    use super::{BrokenLinkLeafObservation, PhysicalEntryId};
+    use std::ffi::{CString, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    const STATX_BTIME: u32 = 0x0000_0800;
+    const INITIAL_HANDLE_BYTES: u32 = 128;
+    const MAX_HANDLE_BYTES: usize = 256;
+    const MAX_READLINK_BYTES: usize = 65_536;
+
+    struct FdGuard(libc::c_int);
+
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned file descriptor returned by `libc::open`.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct LinuxStatxTimestamp {
+        tv_sec: i64,
+        tv_nsec: u32,
+        __reserved: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct LinuxStatx {
+        stx_mask: u32,
+        stx_blksize: u32,
+        stx_attributes: u64,
+        stx_nlink: u32,
+        stx_uid: u32,
+        stx_gid: u32,
+        stx_mode: u16,
+        __spare0: [u16; 1],
+        stx_ino: u64,
+        stx_size: u64,
+        stx_blocks: u64,
+        stx_attributes_mask: u64,
+        stx_atime: LinuxStatxTimestamp,
+        stx_btime: LinuxStatxTimestamp,
+        stx_ctime: LinuxStatxTimestamp,
+        stx_mtime: LinuxStatxTimestamp,
+        stx_rdev_major: u32,
+        stx_rdev_minor: u32,
+        stx_dev_major: u32,
+        stx_dev_minor: u32,
+        stx_mnt_id: u64,
+        stx_dio_mem_align: u32,
+        stx_dio_offset_align: u32,
+        __spare3: [u64; 12],
+    }
+
+    #[repr(C)]
+    struct LinuxFileHandle {
+        handle_bytes: u32,
+        handle_type: i32,
+        f_handle: [u8; MAX_HANDLE_BYTES],
+    }
+
+    fn empty_c_path() -> *const libc::c_char {
+        b"\0".as_ptr().cast::<libc::c_char>()
+    }
+
+    fn query_btime_on_fd(fd: libc::c_int) -> Option<String> {
+        let mut stx = LinuxStatx::default();
+        // SAFETY: `fd` is an open `O_PATH` descriptor, `empty_c_path()` is a
+        // valid NUL-terminated empty string for `AT_EMPTY_PATH`, and `stx` is a
+        // properly aligned kernel `struct statx` buffer.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                fd,
+                empty_c_path(),
+                libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+                STATX_BTIME,
+                &mut stx as *mut LinuxStatx,
+            )
+        };
+        if rc == 0 && (stx.stx_mask & STATX_BTIME) != 0 {
+            Some(format!("{}:{}", stx.stx_btime.tv_sec, stx.stx_btime.tv_nsec))
+        } else {
+            None
+        }
+    }
+
+    fn query_file_handle_on_fd(fd: libc::c_int) -> Option<(i32, String)> {
+        let mut fh = LinuxFileHandle {
+            handle_bytes: INITIAL_HANDLE_BYTES,
+            handle_type: 0,
+            f_handle: [0u8; MAX_HANDLE_BYTES],
+        };
+        let mut mount_id: libc::c_int = 0;
+
+        // SAFETY: `fd` is an open `O_PATH | O_NOFOLLOW` descriptor, `empty_c_path()`
+        // is NUL-terminated for `AT_EMPTY_PATH`, `fh.handle_bytes` does not exceed
+        // `fh.f_handle.len()`, and `mount_id` is writable. `name_to_handle_at`
+        // requires no privileges and encodes the filesystem's rename-stable inode
+        // generation (`FILEID_INO32_GEN` on ext4/xfs/btrfs/tmpfs/f2fs).
+        let mut rc = unsafe {
+            libc::syscall(
+                libc::SYS_name_to_handle_at,
+                fd,
+                empty_c_path(),
+                &mut fh as *mut LinuxFileHandle,
+                &mut mount_id as *mut libc::c_int,
+                libc::AT_EMPTY_PATH,
+            )
+        };
+        if rc != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EOVERFLOW)
+            && fh.handle_bytes > 0
+            && (fh.handle_bytes as usize) <= MAX_HANDLE_BYTES
+        {
+            rc = unsafe {
+                libc::syscall(
+                    libc::SYS_name_to_handle_at,
+                    fd,
+                    empty_c_path(),
+                    &mut fh as *mut LinuxFileHandle,
+                    &mut mount_id as *mut libc::c_int,
+                    libc::AT_EMPTY_PATH,
+                )
+            };
+        }
+
+        if rc != 0 || fh.handle_bytes == 0 || (fh.handle_bytes as usize) > MAX_HANDLE_BYTES {
+            // Filesystems without `export_operations` return `EOPNOTSUPP`/`ENOSYS`;
+            // omit `;fh=...` cleanly so the fingerprint remains deterministic.
+            return None;
+        }
+        let hex_bytes = hex::encode(&fh.f_handle[..fh.handle_bytes as usize]);
+        Some((fh.handle_type, hex_bytes))
+    }
+
+    fn readlink_on_fd(fd: libc::c_int) -> Option<PathBuf> {
+        let mut cap = 4096usize;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `fd` is an open `O_PATH | O_NOFOLLOW` symlink descriptor,
+            // `empty_c_path()` is NUL-terminated, and `buf` has length `cap`.
+            let n = unsafe {
+                libc::readlinkat(
+                    fd,
+                    empty_c_path(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return None;
+            }
+            let len = n as usize;
+            if len < cap {
+                buf.truncate(len);
+                return Some(PathBuf::from(OsString::from_vec(buf)));
+            }
+            if cap >= MAX_READLINK_BYTES {
+                return None;
+            }
+            cap = (cap * 2).min(MAX_READLINK_BYTES);
+        }
+    }
+
+    pub(super) fn observe_no_follow(path: &Path) -> Option<BrokenLinkLeafObservation> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `c_path` is NUL-terminated. `O_PATH | O_NOFOLLOW` opens the
+        // symlink inode itself without following its destination, even when dangling.
+        let raw_fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return None;
+        }
+        let fd = FdGuard(raw_fd);
+
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd.0` is an open descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd.0, &mut st) } != 0 {
+            return None;
+        }
+        let physical_id: PhysicalEntryId = (st.st_dev as u64, st.st_ino as u64);
+
+        let mut leaf_fingerprint = format!("unix:m={}:{}", st.st_mtime, st.st_mtime_nsec);
+        if let Some(btime) = query_btime_on_fd(fd.0) {
+            leaf_fingerprint.push_str(";b=");
+            leaf_fingerprint.push_str(&btime);
+        }
+        if let Some((handle_type, handle_hex)) = query_file_handle_on_fd(fd.0) {
+            leaf_fingerprint.push_str(&format!(";fh={handle_type}:{handle_hex}"));
+        }
+
+        let raw_link_target = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            readlink_on_fd(fd.0)
+        } else {
+            None
+        };
+
+        Some(BrokenLinkLeafObservation {
+            physical_id,
+            leaf_fingerprint,
+            raw_link_target,
+        })
+    }
+}
+
+fn broken_link_leaf_observation_no_follow_raw(path: &Path) -> Option<BrokenLinkLeafObservation> {
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let mtime = format!("{}:{}", meta.mtime(), meta.mtime_nsec());
-        let btime = meta
-            .created()
-            .ok()
-            .and_then(system_time_to_epoch_secs_nanos)
-            .map(|(s, ns)| format!("{s}:{ns}"));
-        Some(match btime {
-            Some(b) => format!("unix:m={mtime};b={b}"),
-            None => format!("unix:m={mtime}"),
+        let info = windows_handle_file_info_no_follow(path)?;
+        let physical_id = windows_physical_id_from_handle_info(&info)?;
+        let creation_time = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+            | u64::from(info.ftCreationTime.dwLowDateTime);
+        let last_write_time = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | u64::from(info.ftLastWriteTime.dwLowDateTime);
+        Some(BrokenLinkLeafObservation {
+            physical_id,
+            leaf_fingerprint: format!("win:c={creation_time};m={last_write_time}"),
+            raw_link_target: None,
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
     {
-        use std::os::windows::fs::MetadataExt;
-        Some(format!(
-            "win:c={};m={}",
-            meta.creation_time(),
-            meta.last_write_time()
-        ))
+        record_test_fs_access(path);
+        linux_leaf_identity::observe_no_follow(path)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        record_test_fs_access(path);
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let physical_id: PhysicalEntryId = (meta.dev(), meta.ino());
+        let mtime = format!("{}:{}", meta.mtime(), meta.mtime_nsec());
+        let leaf_fingerprint = match meta.created().ok().map(system_time_to_epoch_secs_nanos) {
+            Some((s, ns)) => format!("unix:m={mtime};b={s}:{ns}"),
+            None => format!("unix:m={mtime}"),
+        };
+        Some(BrokenLinkLeafObservation {
+            physical_id,
+            leaf_fingerprint,
+            raw_link_target: None,
+        })
     }
 
     #[cfg(not(any(windows, unix)))]
     {
-        let _ = meta;
+        let _ = path;
         None
     }
 }
 
-/// Compute a rename-invariant timestamp fingerprint for an already-validated
-/// leaf symlink or junction without following it.
+/// Atomically capture BOTH the OS-level [`PhysicalEntryId`] AND a rename-invariant
+/// leaf fingerprint from a single no-follow handle/metadata query for an
+/// already-validated broken-link leaf (`CODEX-SMA9M-1`, `CODEX-SMA9M-2`).
 ///
-/// Captures `mtime` (plus `btime` / creation time when available) from
-/// `symlink_metadata`, deliberately omitting POSIX `ctime` because same-parent
-/// `rename(2)` during quarantine/rollback updates `st_ctime`. Pairs with
-/// [`PhysicalEntryId`] in `StoredBrokenLinkIdentity` so Linux `ext4`/`tmpfs`
-/// `(dev, ino)` recycling after unlink+recreate is still detected (`sm-a9m`).
-pub(crate) fn broken_link_leaf_timestamp_fingerprint(path: &Path) -> Option<String> {
+/// Never follows leaf symlinks/junctions and never wakes stopped WSL distros.
+pub(crate) fn broken_link_leaf_observation_no_follow(
+    path: &Path,
+) -> Option<BrokenLinkLeafObservation> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || is_offline_or_stopped_wsl_path(&raw).is_some() {
         return None;
     }
-    record_test_fs_access(path);
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    format_leaf_timestamp_fingerprint(&meta)
+    let observed = broken_link_leaf_observation_no_follow_raw(path);
+    #[cfg(test)]
+    {
+        apply_test_leaf_observation_override(path, observed)
+    }
+    #[cfg(not(test))]
+    {
+        observed
+    }
 }
 
 /// Compute the OS-level [`PhysicalEntryId`] for a leaf entry whose parent

@@ -5191,7 +5191,8 @@ fn evaluate_user_root(
                         &snapshot.broken_link_identities,
                         &validated_root,
                         &candidate.entry_path,
-                        candidate_phys_id,
+                        candidate.phys_id,
+                        candidate.leaf_fingerprint.as_deref(),
                         candidate.entry_kind,
                         candidate.link_target.as_deref(),
                         guard_result.as_ref().ok(),
@@ -5668,6 +5669,7 @@ struct DiskSkillCandidate {
     relative_path: String,
     entry_path: PathBuf,
     phys_id: Option<PhysicalEntryId>,
+    leaf_fingerprint: Option<String>,
     entry_kind: Option<EntryKind>,
     resolved_dir: Option<PathBuf>,
     resolved_dir_id: Option<PhysicalEntryId>,
@@ -5706,6 +5708,7 @@ fn classify_broken_link_cleanup_eligibility(
     validated_root: &Path,
     candidate_entry_path: &Path,
     candidate_phys_id: Option<PhysicalEntryId>,
+    candidate_leaf_fingerprint: Option<&str>,
     candidate_link_kind: Option<EntryKind>,
     candidate_link_target: Option<&str>,
     protection_guard: Option<&safety::TargetProtectionGuard>,
@@ -5715,6 +5718,7 @@ fn classify_broken_link_cleanup_eligibility(
         stored_identities,
         candidate_entry_path,
         candidate_phys_id,
+        candidate_leaf_fingerprint,
         candidate_link_kind,
         candidate_link_target,
     ) {
@@ -5753,6 +5757,7 @@ fn is_broken_link_identity_fresh(
     stored_identities: &BTreeMap<String, StoredBrokenLinkIdentity>,
     candidate_entry_path: &Path,
     candidate_phys_id: Option<PhysicalEntryId>,
+    candidate_leaf_fingerprint: Option<&str>,
     candidate_link_kind: Option<EntryKind>,
     candidate_link_target: Option<&str>,
 ) -> bool {
@@ -5777,8 +5782,8 @@ fn is_broken_link_identity_fresh(
     {
         return false;
     }
-    let Some(live_leaf_id) = candidate_phys_id
-        .or_else(|| skill_identity::physical_entry_id_under_validated_parent(candidate_entry_path))
+    let (Some(live_leaf_id), Some(live_leaf_fingerprint)) =
+        (candidate_phys_id, candidate_leaf_fingerprint)
     else {
         return false;
     };
@@ -5790,15 +5795,9 @@ fn is_broken_link_identity_fresh(
     };
     if skill_identity::format_physical_entry_id(live_parent_id) != stored.parent_physical_id
         || skill_identity::format_physical_entry_id(live_leaf_id) != stored.leaf_physical_id
+        || !stored.matches_leaf_timestamp_fingerprint(Some(live_leaf_fingerprint))
     {
         return false;
-    }
-    if stored.leaf_timestamp_fingerprint.is_some() {
-        let live_fp =
-            skill_identity::broken_link_leaf_timestamp_fingerprint(candidate_entry_path);
-        if !stored.matches_leaf_timestamp_fingerprint(live_fp.as_deref()) {
-            return false;
-        }
     }
     paths_lexically_exact_same(Path::new(&te.found_path), candidate_entry_path)
         || skill_identity::same_physical_entry_non_waking(
@@ -6201,6 +6200,7 @@ fn inspect_plain_dir_candidate(
                 relative_path: rel_path,
                 entry_path,
                 phys_id: None,
+                leaf_fingerprint: None,
                 entry_kind: Some(EntryKind::Other),
                 resolved_dir: resolved_override,
                 resolved_dir_id: None,
@@ -6267,7 +6267,9 @@ fn inspect_link_entry_non_waking(
     incomplete_roots: &mut Vec<RootSkipReasonDto>,
     out: &mut Vec<DiskSkillCandidate>,
 ) {
-    let link_phys_id = skill_identity::physical_entry_id_under_validated_parent(validated_link_path);
+    let link_obs_before =
+        skill_identity::broken_link_leaf_observation_no_follow(validated_link_path);
+    let link_phys_id = link_obs_before.as_ref().map(|o| o.physical_id);
     match skill_identity::resolve_path_non_waking(validated_link_path, true, false) {
         NonWakingPathStatus::UnavailableOffline { reason } => {
             incomplete_roots.push(skip_reason_from_offline(
@@ -6290,15 +6292,53 @@ fn inspect_link_entry_non_waking(
         NonWakingPathStatus::Broken {
             first_leaf_link_target,
         } => {
-            let link_target = first_leaf_link_target
-                .or_else(|| std::fs::read_link(validated_link_path).ok())
-                .as_deref()
-                .map(clean_link_target_display)
-                .filter(|s| !s.trim().is_empty());
+            let fallback_target = if first_leaf_link_target.is_none()
+                && link_obs_before
+                    .as_ref()
+                    .and_then(|o| o.raw_link_target.as_ref())
+                    .is_none()
+            {
+                std::fs::read_link(validated_link_path).ok()
+            } else {
+                None
+            };
+            let link_obs_after =
+                skill_identity::broken_link_leaf_observation_no_follow(validated_link_path);
+            let stable_obs = match (link_obs_before, link_obs_after) {
+                (Some(before), Some(after)) if before.same_leaf(&after) => Some((before, after)),
+                _ => None,
+            };
+            let resolved_or_fallback = first_leaf_link_target.as_deref().or(fallback_target.as_deref());
+            let link_target = match stable_obs.as_ref() {
+                Some((before, after)) => {
+                    let t1 = skill_identity::reconcile_broken_link_target_display(
+                        resolved_or_fallback,
+                        before.raw_link_target.as_deref(),
+                    );
+                    let t2 = skill_identity::reconcile_broken_link_target_display(
+                        resolved_or_fallback,
+                        after.raw_link_target.as_deref(),
+                    );
+                    match (t1, t2) {
+                        (Some(a), Some(b)) if a == b => Some(a),
+                        _ => None,
+                    }
+                }
+                None => resolved_or_fallback
+                    .map(clean_link_target_display)
+                    .filter(|s| !s.trim().is_empty()),
+            };
+            let (broken_phys_id, broken_leaf_fp) = match stable_obs {
+                Some((before, _)) if link_target.is_some() => {
+                    (Some(before.physical_id), Some(before.leaf_fingerprint))
+                }
+                _ => (None, None),
+            };
             out.push(DiskSkillCandidate {
                 relative_path: rel_path.to_string(),
                 entry_path: entry_path.to_path_buf(),
-                phys_id: link_phys_id,
+                phys_id: broken_phys_id,
+                leaf_fingerprint: broken_leaf_fp,
                 entry_kind: Some(entry_kind),
                 resolved_dir: None,
                 resolved_dir_id: None,
@@ -6314,6 +6354,7 @@ fn inspect_link_entry_non_waking(
                 relative_path: rel_path.to_string(),
                 entry_path: entry_path.to_path_buf(),
                 phys_id: link_phys_id,
+                leaf_fingerprint: None,
                 entry_kind: Some(entry_kind),
                 resolved_dir: None,
                 resolved_dir_id: None,
@@ -6349,6 +6390,7 @@ fn inspect_link_entry_non_waking(
                         relative_path: rel_path.to_string(),
                         entry_path: entry_path.to_path_buf(),
                         phys_id: link_phys_id,
+                        leaf_fingerprint: None,
                         entry_kind: Some(entry_kind),
                         resolved_dir: Some(resolved_path.clone()),
                         resolved_dir_id,
@@ -6463,6 +6505,7 @@ fn scan_linked_skill_subskills(
                     relative_path: rel_path,
                     entry_path: logical_entry_path,
                     phys_id: child_id,
+                    leaf_fingerprint: None,
                     entry_kind: Some(EntryKind::Other),
                     resolved_dir: Some(valid_child),
                     resolved_dir_id: child_id,
