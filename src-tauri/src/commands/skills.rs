@@ -2867,6 +2867,15 @@ pub fn batch_update_skills_internal(
     store: &SkillStore,
     skill_ids: Vec<String>,
 ) -> Result<BatchUpdateSkillsResult, AppError> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        batch_update_skills_internal_in_pass(store, skill_ids)
+    })
+}
+
+fn batch_update_skills_internal_in_pass(
+    store: &SkillStore,
+    skill_ids: Vec<String>,
+) -> Result<BatchUpdateSkillsResult, AppError> {
     let proxy_url = store.proxy_url();
     let mut refreshed = 0usize;
     let mut unchanged = 0usize;

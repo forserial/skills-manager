@@ -36,7 +36,8 @@ use super::skill_metadata;
 use super::skill_store::{SkillRecord, SkillStore};
 use super::target_deploy::{self, TargetDeployOptions, TargetUndeployOptions};
 use super::target_registry::{
-    self, DeploymentRecord, DeploymentTargetRecord, TargetKind, SHARED_USER_AGENTS_TARGET_ID,
+    self, hermes_profiles, DeploymentRecord, DeploymentTargetRecord, TargetKind,
+    SHARED_USER_AGENTS_TARGET_ID,
 };
 
 /// One row of `target_preset_bindings`.
@@ -916,11 +917,15 @@ pub fn evaluate_target_preset_drift(
     store: &SkillStore,
     target_id: &str,
 ) -> Result<TargetPresetDriftReport, AppError> {
-    let target = store
-        .get_deployment_target(target_id)
-        .map_err(AppError::db)?
-        .ok_or_else(|| AppError::not_found(format!("Deployment target not found: {target_id}")))?;
-    evaluate_drift_for_target_record(store, &target, None)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let target = store
+            .get_deployment_target(target_id)
+            .map_err(AppError::db)?
+            .ok_or_else(|| {
+                AppError::not_found(format!("Deployment target not found: {target_id}"))
+            })?;
+        evaluate_drift_for_target_record(store, &target, None)
+    })
 }
 
 /// Pure SQLite read-only drift evaluation across every target that has at least
@@ -930,16 +935,18 @@ pub fn evaluate_target_preset_drift(
 pub fn evaluate_all_target_preset_drifts(
     store: &SkillStore,
 ) -> Result<Vec<TargetPresetDriftReport>, AppError> {
-    let ctx = PresetDriftBatchContext::load(store)?;
-    let target_ids: BTreeSet<String> = ctx.bindings_by_target.keys().cloned().collect();
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let ctx = PresetDriftBatchContext::load(store)?;
+        let target_ids: BTreeSet<String> = ctx.bindings_by_target.keys().cloned().collect();
 
-    let mut reports = Vec::with_capacity(target_ids.len());
-    for tid in target_ids {
-        if let Some(target) = ctx.targets_by_id.get(&tid) {
-            reports.push(ctx.evaluate_target(target, None));
+        let mut reports = Vec::with_capacity(target_ids.len());
+        for tid in target_ids {
+            if let Some(target) = ctx.targets_by_id.get(&tid) {
+                reports.push(ctx.evaluate_target(target, None));
+            }
         }
-    }
-    Ok(reports)
+        Ok(reports)
+    })
 }
 
 /// Pure SQLite read-only drift evaluation for a specific ordered list of
@@ -952,15 +959,17 @@ pub fn evaluate_target_preset_drifts_for_targets(
     if target_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let ctx = PresetDriftBatchContext::load(store)?;
-    let mut reports = Vec::with_capacity(target_ids.len());
-    for tid in target_ids {
-        let target = ctx.targets_by_id.get(tid).ok_or_else(|| {
-            AppError::not_found(format!("Deployment target not found: {tid}"))
-        })?;
-        reports.push(ctx.evaluate_target(target, None));
-    }
-    Ok(reports)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let ctx = PresetDriftBatchContext::load(store)?;
+        let mut reports = Vec::with_capacity(target_ids.len());
+        for tid in target_ids {
+            let target = ctx.targets_by_id.get(tid).ok_or_else(|| {
+                AppError::not_found(format!("Deployment target not found: {tid}"))
+            })?;
+            reports.push(ctx.evaluate_target(target, None));
+        }
+        Ok(reports)
+    })
 }
 
 /// Fast SQLite-only lookup returning preset provenance for every skill deployed
@@ -1432,6 +1441,24 @@ pub fn preview_target_reconcile_impact(
 /// `blocked_additions`/`blocked_removals` classification (`AGY-W9-W2-2`,
 /// `CODEX-W9-W2-6`).
 pub fn preview_target_reconcile_impact_with_options(
+    store: &SkillStore,
+    target_id: &str,
+    prune_extras: bool,
+    include_surface_impact: bool,
+) -> Result<TargetReconcileImpactPreview, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            preview_target_reconcile_impact_with_options_in_pass(
+                store,
+                target_id,
+                prune_extras,
+                include_surface_impact,
+            )
+        })
+    })
+}
+
+fn preview_target_reconcile_impact_with_options_in_pass(
     store: &SkillStore,
     target_id: &str,
     prune_extras: bool,
@@ -1911,17 +1938,20 @@ pub fn reconcile_target_presets(
     target_id: &str,
     opts: TargetReconcileOptions,
 ) -> Result<TargetReconcileResult, AppError> {
-    // Dry-run planning must stay completely lock-free and write-free so it works
-    // against read-only stores without touching `.skills-manager.lock`.
-    let _repo_lock = if !opts.dry_run {
-        Some(
-            RepoLock::acquire_foreground("reconcile target presets")
-                .map_err(|err| AppError::io(format!("{err:#}")))?,
-        )
-    } else {
-        None
-    };
-    reconcile_target_presets_locked(store, target_id, opts, None)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if opts.dry_run {
+            // Dry-run planning stays lock-free and write-free so it works
+            // against read-only stores without touching `.skills-manager.lock`.
+            return skill_identity::with_physical_path_cache(|| {
+                reconcile_target_presets_locked(store, target_id, opts, None)
+            });
+        }
+        let _repo_lock = RepoLock::acquire_foreground("reconcile target presets")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(|| {
+            reconcile_target_presets_locked(store, target_id, opts, None)
+        })
+    })
 }
 
 /// Zero-footprint lock-free dry-run reconcile evaluated against a projected
@@ -1935,15 +1965,19 @@ pub fn preview_reconcile_target_with_projected_policy(
     mut opts: TargetReconcileOptions,
 ) -> Result<TargetReconcileResult, AppError> {
     opts.dry_run = true;
-    reconcile_target_presets_locked(
-        store,
-        target_id,
-        opts,
-        Some(ProjectedTargetPolicyOverride {
-            bound_preset_ids: projected_bound_preset_ids,
-            exclusions: projected_exclusions,
-        }),
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            reconcile_target_presets_locked(
+                store,
+                target_id,
+                opts,
+                Some(ProjectedTargetPolicyOverride {
+                    bound_preset_ids: projected_bound_preset_ids,
+                    exclusions: projected_exclusions,
+                }),
+            )
+        })
+    })
 }
 
 fn reconcile_target_presets_locked(
@@ -2275,27 +2309,30 @@ pub fn reconcile_all_bound_targets(
     preset_id: Option<&str>,
     opts: TargetReconcileOptions,
 ) -> Result<Vec<TargetReconcileResult>, AppError> {
-    let _repo_lock = if !opts.dry_run {
-        Some(
-            RepoLock::acquire_foreground("reconcile all bound targets")
-                .map_err(|err| AppError::io(format!("{err:#}")))?,
-        )
-    } else {
-        None
-    };
-    let bindings = list_target_preset_bindings(store, None, preset_id)?;
-    let target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let run_all = || {
+            let bindings = list_target_preset_bindings(store, None, preset_id)?;
+            let target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
 
-    let mut results = Vec::with_capacity(target_ids.len());
-    for tid in target_ids {
-        results.push(reconcile_target_presets_locked(
-            store,
-            &tid,
-            opts.clone(),
-            None,
-        )?);
-    }
-    Ok(results)
+            let mut results = Vec::with_capacity(target_ids.len());
+            for tid in target_ids {
+                results.push(reconcile_target_presets_locked(
+                    store,
+                    &tid,
+                    opts.clone(),
+                    None,
+                )?);
+            }
+            Ok(results)
+        };
+
+        if opts.dry_run {
+            return skill_identity::with_physical_path_cache(run_all);
+        }
+        let _repo_lock = RepoLock::acquire_foreground("reconcile all bound targets")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(run_all)
+    })
 }
 
 /// Unbind `preset_id` from `target_id`.
@@ -2321,14 +2358,42 @@ pub fn unbind_preset_from_target(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
-    let _repo_lock = if !dry_run {
-        Some(
-            RepoLock::acquire_foreground("unbind preset from target")
-                .map_err(|err| AppError::io(format!("{err:#}")))?,
-        )
-    } else {
-        None
-    };
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if dry_run {
+            return skill_identity::with_physical_path_cache(|| {
+                unbind_preset_from_target_in_pass(
+                    store,
+                    target_id,
+                    preset_id,
+                    keep_deployed,
+                    allow_discard_copy_edits,
+                    dry_run,
+                )
+            });
+        }
+        let _repo_lock = RepoLock::acquire_foreground("unbind preset from target")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(|| {
+            unbind_preset_from_target_in_pass(
+                store,
+                target_id,
+                preset_id,
+                keep_deployed,
+                allow_discard_copy_edits,
+                dry_run,
+            )
+        })
+    })
+}
+
+fn unbind_preset_from_target_in_pass(
+    store: &SkillStore,
+    target_id: &str,
+    preset_id: &str,
+    keep_deployed: bool,
+    allow_discard_copy_edits: bool,
+    dry_run: bool,
+) -> Result<UnbindPresetResult, AppError> {
     let target = store
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
@@ -2569,6 +2634,13 @@ pub fn suggest_target_preset_bindings(
     store: &SkillStore,
     target_id: Option<&str>,
 ) -> Result<Vec<SuggestedTargetPresetBinding>, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| suggest_target_preset_bindings_in_pass(store, target_id))
+}
+
+fn suggest_target_preset_bindings_in_pass(
+    store: &SkillStore,
+    target_id: Option<&str>,
+) -> Result<Vec<SuggestedTargetPresetBinding>, AppError> {
     let targets: Vec<DeploymentTargetRecord> = match target_id {
         Some(tid) => vec![store
             .get_deployment_target(tid)
@@ -2734,6 +2806,15 @@ pub fn apply_suggested_target_preset_bindings(
 /// Atomically compute and apply suggested preset bindings and exclusions across
 /// all targets (`None`) or a specific slice of `target_ids` under one `RepoLock`.
 pub fn apply_suggested_target_preset_bindings_for_targets(
+    store: &SkillStore,
+    target_ids: Option<&[String]>,
+) -> Result<AppliedSuggestedBindingsResult, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        apply_suggested_target_preset_bindings_for_targets_in_pass(store, target_ids)
+    })
+}
+
+fn apply_suggested_target_preset_bindings_for_targets_in_pass(
     store: &SkillStore,
     target_ids: Option<&[String]>,
 ) -> Result<AppliedSuggestedBindingsResult, AppError> {
@@ -5040,5 +5121,388 @@ mod tests {
         assert_eq!(retry.blocked.len(), 1);
         assert_eq!(retry.blocked[0].skill_id, "s-external-owned");
         assert!(!retry.blocked[0].discardable_copy_edits);
+    }
+
+    #[test]
+    fn reconcile_and_impact_preview_share_single_wsl_probe_and_dedup_unrelated_row_stats() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let fx = BindingsFixture::new();
+        for sid in ["s-ex-1", "s-ex-2", "s-ex-3", "s-ex-alias", "s-missing"] {
+            fx.add_skill(sid);
+        }
+        fx.add_preset(
+            "p-main",
+            "Main",
+            &["s-ex-1", "s-ex-2", "s-ex-3", "s-ex-alias", "s-missing"],
+        );
+
+        let real_parent = fx.tmp.path().join("real-local-parent");
+        let local_dir = real_parent.join("skills");
+        fs::create_dir_all(&local_dir).unwrap();
+        let local_target = DeploymentTargetRecord {
+            id: "instance:codex:local_sync".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("local_sync".to_string()),
+            project_id: None,
+            display_name: "Local Sync".to_string(),
+            skills_dir: local_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&local_target).unwrap();
+        let (other_target, other_dir) = fx.register_global_target("other_local", "Other Local");
+
+        // Create an aliased parent directory whose `skills` child physically
+        // aliases `local_dir` (real dir under symlink/junction parent) to
+        // verify physical survivor preservation during multi-skill reconcile.
+        let alias_parent = fx.tmp.path().join("alias-local-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_parent, &alias_parent).is_err() {
+                junction::create(&real_parent, &alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        }
+        let alias_dir = alias_parent.join("skills");
+        let alias_target = DeploymentTargetRecord {
+            id: "instance:codex:alias_local_sync".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("alias_local_sync".to_string()),
+            project_id: None,
+            display_name: "Alias Local Sync".to_string(),
+            skills_dir: alias_dir.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&alias_target).unwrap();
+
+        // Register a stopped WSL target and bind `p-main` to both local + WSL targets.
+        let wsl_target = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store.upsert_deployment_target(&wsl_target).unwrap();
+
+        bind_preset_to_target(&fx.store, &local_target.id, "p-main").unwrap();
+        bind_preset_to_target(&fx.store, &wsl_target.id, "p-main").unwrap();
+
+        // Deploy the 4 skills to `local_target`, alias `s-ex-alias` on `alias_target`,
+        // then exclude all 4 on `local_target` so reconcile has 4 pending undeploys
+        // plus 1 pending deploy (`s-missing`).
+        for sid in ["s-ex-1", "s-ex-2", "s-ex-3", "s-ex-alias"] {
+            target_deploy::deploy_skill_to_target(
+                &fx.store,
+                sid,
+                &local_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            set_target_skill_exclusion(&fx.store, &local_target.id, sid, true, Some("prune"))
+                .unwrap();
+        }
+        target_deploy::deploy_skill_to_target(
+            &fx.store,
+            "s-ex-alias",
+            &alias_target.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+
+        // Seed 6 unrelated on-disk deployments on `other_target` AND 4 resolved +
+        // 2 missing-tail deployments behind a stable aliased parent junction
+        // (`stable_alias_target`) to prove `PhysicalPathCache` deduplicates stats
+        // independently of K across all 4 live removals (`CODEX-SMD1J-4`, `AGY-SMD1J-4`).
+        let stable_real_parent = dunce::canonicalize(fx.tmp.path())
+            .unwrap()
+            .join("stable-real-parent");
+        let stable_real_skills = stable_real_parent.join("skills");
+        fs::create_dir_all(&stable_real_skills).unwrap();
+        let stable_alias_parent = dunce::canonicalize(fx.tmp.path())
+            .unwrap()
+            .join("stable-alias-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&stable_real_parent, &stable_alias_parent).is_err()
+            {
+                junction::create(&stable_real_parent, &stable_alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&stable_real_parent, &stable_alias_parent).unwrap();
+        }
+        let stable_alias_skills = stable_alias_parent.join("skills");
+        let stable_alias_target = DeploymentTargetRecord {
+            id: "instance:codex:stable_alias".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("stable_alias".to_string()),
+            project_id: None,
+            display_name: "Stable Alias".to_string(),
+            skills_dir: stable_alias_skills.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store
+            .upsert_deployment_target(&stable_alias_target)
+            .unwrap();
+
+        let mut other_paths = Vec::new();
+        for idx in 0..6 {
+            let sid = format!("other-sk-{idx}");
+            fx.add_skill(&sid);
+            let out = target_deploy::deploy_skill_to_target(
+                &fx.store,
+                &sid,
+                &other_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            other_paths.push(dunce::canonicalize(&out.target_path).unwrap());
+        }
+        let mut stable_alias_real_paths = Vec::new();
+        for idx in 0..4 {
+            let sid = format!("stable-alias-sk-{idx}");
+            fx.add_skill(&sid);
+            let out = target_deploy::deploy_skill_to_target(
+                &fx.store,
+                &sid,
+                &stable_alias_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            stable_alias_real_paths.push(dunce::canonicalize(&out.target_path).unwrap());
+        }
+        let mut stable_alias_missing_paths = Vec::new();
+        for idx in 0..2 {
+            let sid = format!("stable-alias-missing-{idx}");
+            fx.add_skill(&sid);
+            let missing_via_alias = stable_alias_skills.join(&sid);
+            let missing_resolved = stable_real_skills.join(&sid);
+            fx.store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-stable-missing-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: stable_alias_target.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: missing_via_alias.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            stable_alias_missing_paths.push(missing_resolved);
+        }
+
+        // Seed 6 `\\wsl.localhost\freehand\...` rows in BOTH `deployments` and `skill_targets`.
+        for idx in 0..6 {
+            let sid = format!("wsl-sk-{idx}");
+            fx.add_skill(&sid);
+            let wsl_path = format!(
+                r"\\wsl.localhost\freehand\home\u\.hermes\skills\{sid}"
+            );
+            fx.store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-wsl-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: wsl_target.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: wsl_path.clone(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            fx.store
+                .in_write_transaction(|conn| {
+                    conn.execute(
+                        "INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                         VALUES (?1, ?2, 'hermes', ?3, 'copy', 'ok', 1, NULL, NULL)",
+                        params![format!("leg-wsl-{idx}"), &sid, &wsl_path],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        // (1) `evaluate_all_target_preset_drifts`: 1 WSL probe total.
+        let drifts = evaluate_all_target_preset_drifts(&fx.store).unwrap();
+        assert_eq!(drifts.len(), 2);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "evaluate_all_target_preset_drifts must invoke WSL probe once"
+        );
+
+        // (2) `preview_target_reconcile_impact`: 1 WSL probe total across all 4
+        //     undeploy preflights + 1 deploy preflight + surface impact, AND each
+        //     unrelated `other_target` entry is stat'd once (<= 2 calls), not 4x+.
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+        let preview = preview_target_reconcile_impact(&fx.store, &local_target.id, false).unwrap();
+        let preview_probed = fs_log.snapshot();
+        drop(fs_log);
+
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "preview_target_reconcile_impact must invoke WSL probe at most once"
+        );
+        assert_eq!(preview.planned_removals.len(), 4);
+        assert_eq!(preview.planned_additions, vec!["s-missing".to_string()]);
+        // Only the 3 non-aliased excluded skills will be physically removed from disk.
+        assert_eq!(preview.planned_removal_paths.len(), 3);
+        for other_p in &other_paths {
+            let hits = preview_probed.iter().filter(|p| *p == other_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "unrelated row {} should be stat'd 1..=2 times across all 4 undeploys + 1 deploy, got {hits}",
+                other_p.display()
+            );
+        }
+        for alias_p in &stable_alias_real_paths {
+            let hits = preview_probed.iter().filter(|p| *p == alias_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "stable aliased row {} should be stat'd 1..=2 times in preview, got {hits}",
+                alias_p.display()
+            );
+        }
+
+        // (3) Dry-run `reconcile_target_presets`: 1 WSL probe total.
+        let dry_rec = reconcile_target_presets(
+            &fx.store,
+            &local_target.id,
+            TargetReconcileOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry_rec.ok);
+        assert_eq!(dry_rec.undeployed.len(), 4);
+        assert_eq!(dry_rec.deployed.len(), 1);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            3,
+            "dry-run reconcile_target_presets must invoke WSL probe at most once"
+        );
+
+        // (4) Live `reconcile_target_presets`: 1 WSL probe total, 3 non-aliased
+        //     excluded skills removed from disk, aliased skill survives on disk,
+        //     missing skill deployed, and unrelated `other_dir` rows stay cached.
+        let live_log = skill_identity::FsAccessLogGuard::start();
+        let live_rec = reconcile_target_presets(
+            &fx.store,
+            &local_target.id,
+            TargetReconcileOptions::default(),
+        )
+        .unwrap();
+        let live_probed = live_log.snapshot();
+        drop(live_log);
+
+        assert!(live_rec.ok);
+        assert_eq!(live_rec.undeployed.len(), 4);
+        assert_eq!(live_rec.deployed.len(), 1);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            4,
+            "live reconcile_target_presets must invoke WSL probe at most once"
+        );
+        for sid in ["s-ex-1", "s-ex-2", "s-ex-3"] {
+            assert!(
+                !local_dir.join(sid).exists(),
+                "non-aliased excluded skill {sid} must be removed from disk"
+            );
+        }
+        assert!(
+            local_dir.join("s-ex-alias/SKILL.md").is_file(),
+            "physically aliased excluded skill must survive on disk for alias_target"
+        );
+        assert!(
+            local_dir.join("s-missing/SKILL.md").is_file(),
+            "missing skill must be deployed on disk"
+        );
+        assert!(other_dir.join("other-sk-0/SKILL.md").is_file());
+        for other_p in &other_paths {
+            let hits = live_probed.iter().filter(|p| *p == other_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "live reconcile must stat unrelated {} 1..=2 times (independent of K=4), got {hits}",
+                other_p.display()
+            );
+        }
+        for alias_p in &stable_alias_real_paths {
+            let hits = live_probed.iter().filter(|p| *p == alias_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "live reconcile must keep stable aliased {} cached across K=4 removals (1..=2 hits), got {hits}",
+                alias_p.display()
+            );
+        }
+        for miss_p in &stable_alias_missing_paths {
+            let hits = live_probed.iter().filter(|p| *p == miss_p).count();
+            assert!(
+                hits == 1,
+                "live reconcile must keep stable aliased missing-tail {} cached across K=4 removals (1 hit), got {hits}",
+                miss_p.display()
+            );
+        }
     }
 }

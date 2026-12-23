@@ -22,6 +22,7 @@ use crate::core::baseline::{
     BaselineFile, CommittedRefPin, DeploymentTreeData, IgnoreFile,
 };
 use crate::core::change_notes::MAX_NOTE_CHARS;
+use crate::core::skill_identity;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::exposure::{
     ensure_replacement_keeps_local_only, ensure_update_keeps_local_only, CheckFiles, Written,
@@ -601,8 +602,10 @@ pub fn classify_deployment_sync(
     store: &SkillStore,
     deployment_id: &str,
 ) -> Result<DeploymentSyncStatus> {
-    let (deployment, target, skill) = load_deployment_context(store, deployment_id)?;
-    classify_deployment_sync_records_with_store(store, &deployment, &target, &skill)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let (deployment, target, skill) = load_deployment_context(store, deployment_id)?;
+        classify_deployment_sync_records_with_store(store, &deployment, &target, &skill)
+    })
 }
 
 /// Classify all active tracked deployments under `target_id` (read-only).
@@ -613,6 +616,13 @@ pub fn classify_deployment_sync(
 /// filtered here so explicit status queries on a named paused target still classify retained
 /// enabled deployments; aggregate callers filter disabled targets themselves.
 pub fn classify_target_deployments(
+    store: &SkillStore,
+    target_id: &str,
+) -> Result<Vec<DeploymentSyncStatus>> {
+    hermes_profiles::with_wsl_probe_pass(|| classify_target_deployments_in_pass(store, target_id))
+}
+
+fn classify_target_deployments_in_pass(
     store: &SkillStore,
     target_id: &str,
 ) -> Result<Vec<DeploymentSyncStatus>> {
@@ -886,7 +896,9 @@ pub fn classify_deployment_sync_records(
     target: &DeploymentTargetRecord,
     skill: &SkillRecord,
 ) -> Result<DeploymentSyncStatus> {
-    Ok(observe_and_classify(deployment, target, skill)?.status)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        Ok(observe_and_classify(deployment, target, skill)?.status)
+    })
 }
 
 /// Authoritative eligibility check for converting a tracked copy deployment into
@@ -1183,6 +1195,16 @@ pub fn get_target_entry_or_deployment_diff(
     deployment_id: Option<&str>,
     inbox_entry_id: Option<&str>,
 ) -> Result<TargetSkillDiffDto> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        get_target_entry_or_deployment_diff_in_pass(store, deployment_id, inbox_entry_id)
+    })
+}
+
+fn get_target_entry_or_deployment_diff_in_pass(
+    store: &SkillStore,
+    deployment_id: Option<&str>,
+    inbox_entry_id: Option<&str>,
+) -> Result<TargetSkillDiffDto> {
     match (deployment_id, inbox_entry_id) {
         (Some(dep_id), None) => {
             let (deployment, target, skill) = load_deployment_context(store, dep_id)?;
@@ -1326,6 +1348,18 @@ fn publication_is_case_insensitive(central_dir: &Path, target_dir: &Path) -> boo
 /// or `InSync` (no-op, healing `deployed_tree_oid` / ref when missing or drifted).
 /// Requires `force == true` for `LibraryAhead`, `Diverged`, or `DivergedNoBase`.
 pub fn pull_from_target(
+    store: &SkillStore,
+    deployment_id: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<TargetSyncOutcome> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
+        pull_from_target_in_pass(store, deployment_id, force, dry_run)
+    })
+}
+
+fn pull_from_target_in_pass(
     store: &SkillStore,
     deployment_id: &str,
     force: bool,
@@ -1655,6 +1689,18 @@ pub fn push_to_target(
     force: bool,
     dry_run: bool,
 ) -> Result<TargetSyncOutcome> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
+        push_to_target_in_pass(store, deployment_id, force, dry_run)
+    })
+}
+
+fn push_to_target_in_pass(
+    store: &SkillStore,
+    deployment_id: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<TargetSyncOutcome> {
     let (pre_dep, pre_target, _) = load_deployment_context(store, deployment_id)?;
     ensure_target_wsl_running(&pre_target, &pre_dep.target_path)?;
 
@@ -1949,15 +1995,18 @@ pub fn merge_with_target(
     expected_witness: Option<&str>,
     dry_run: bool,
 ) -> Result<TargetMergeOutcome> {
-    merge_with_target_with_options(
-        store,
-        deployment_id,
-        resolutions,
-        expected_witness,
-        dry_run,
-        None,
-        cfg!(unix),
-    )
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
+        merge_with_target_with_options(
+            store,
+            deployment_id,
+            resolutions,
+            expected_witness,
+            dry_run,
+            None,
+            cfg!(unix),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2454,6 +2503,17 @@ pub fn convert_copy_to_symlink(
     deployment_id: &str,
     dry_run: bool,
 ) -> Result<ConvertToSymlinkResult> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
+        convert_copy_to_symlink_in_pass(store, deployment_id, dry_run)
+    })
+}
+
+fn convert_copy_to_symlink_in_pass(
+    store: &SkillStore,
+    deployment_id: &str,
+    dry_run: bool,
+) -> Result<ConvertToSymlinkResult> {
     let (pre_dep, pre_target, pre_skill) = load_deployment_context(store, deployment_id)?;
 
     // Refuse unsupported/WSL targets purely lexically BEFORE any filesystem
@@ -2636,6 +2696,17 @@ pub fn convert_copy_to_symlink(
 /// 1-click bulk conversion of byte-identical copies and `LibraryMatch` inbox
 /// entries into managed symlinks (Owner Decision #2).
 pub fn link_identical_for_target(
+    store: &SkillStore,
+    target_id: Option<&str>,
+    dry_run: bool,
+) -> Result<LinkIdenticalReport> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
+        link_identical_for_target_in_pass(store, target_id, dry_run)
+    })
+}
+
+fn link_identical_for_target_in_pass(
     store: &SkillStore,
     target_id: Option<&str>,
     dry_run: bool,

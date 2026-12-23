@@ -400,24 +400,28 @@ pub struct ScanResultDto {
 /// never repopulates it, and returns only actionable unmanaged `Inbox` entries
 /// from reachable, complete scans.
 pub fn scan_local_skills_internal(store: &SkillStore) -> Result<ScanResultDto, AppError> {
-    store.clear_discovered().map_err(AppError::db)?;
-    ensure_installed_global_scan_targets(store)?;
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        store.clear_discovered().map_err(AppError::db)?;
+        ensure_installed_global_scan_targets(store)?;
 
-    let summaries = inbox::scan_all_deployment_targets_internal(store, false)?;
-    let tools_scanned = summaries.iter().filter(|s| !s.skipped_offline).count();
-    let complete_target_ids: HashSet<String> = summaries
-        .iter()
-        .filter(|s| !s.skipped_offline && s.complete)
-        .map(|s| s.target_id.clone())
-        .collect();
-    let projected = project_actionable_target_entries(store, Some(&complete_target_ids))?;
-    let skills_found = projected.len();
-    let groups = scanner::group_discovered(&projected);
+        let summaries = inbox::scan_all_deployment_targets_internal(store, false)?;
+        let tools_scanned = summaries.iter().filter(|s| !s.skipped_offline).count();
+        let complete_target_ids: HashSet<String> = summaries
+            .iter()
+            .filter(|s| !s.skipped_offline && s.complete)
+            .map(|s| s.target_id.clone())
+            .collect();
+        let projected = skill_identity::with_physical_path_cache(|| {
+            project_actionable_target_entries(store, Some(&complete_target_ids))
+        })?;
+        let skills_found = projected.len();
+        let groups = scanner::group_discovered(&projected);
 
-    Ok(ScanResultDto {
-        tools_scanned,
-        skills_found,
-        groups,
+        Ok(ScanResultDto {
+            tools_scanned,
+            skills_found,
+            groups,
+        })
     })
 }
 
@@ -449,6 +453,16 @@ pub async fn import_existing_skill(
 
 /// The body of [`import_existing_skill`]; the caller holds the repo lock.
 pub(crate) fn import_existing_skill_unlocked(
+    store: &SkillStore,
+    source_path: String,
+    name: Option<String>,
+) -> anyhow::Result<()> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        import_existing_skill_unlocked_in_pass(store, source_path, name)
+    })
+}
+
+fn import_existing_skill_unlocked_in_pass(
     store: &SkillStore,
     source_path: String,
     name: Option<String>,
@@ -543,6 +557,12 @@ pub async fn import_all_discovered(store: State<'_, Arc<SkillStore>>) -> Result<
 
 /// The body of [`import_all_discovered`]; the caller holds the repo lock.
 pub(crate) fn import_all_discovered_unlocked(store: &SkillStore) -> anyhow::Result<()> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        import_all_discovered_unlocked_in_pass(store)
+    })
+}
+
+fn import_all_discovered_unlocked_in_pass(store: &SkillStore) -> anyhow::Result<()> {
     let mut combined = project_actionable_target_entries(store, None)
         .map_err(|err| anyhow::anyhow!("{err}"))?;
 
@@ -1609,6 +1629,95 @@ mod tests {
         assert!(
             touched_offline.is_empty(),
             "zero OS syscalls may touch offline root via alias or real path: {touched_offline:?}"
+        );
+    }
+
+    #[test]
+    fn scan_local_skills_internal_shares_single_wsl_probe_across_scan_and_projection() {
+        use super::scan_local_skills_internal;
+        use crate::commands::inbox::register_agent_instance_target_internal;
+        use crate::core::central_repo;
+        use crate::core::skill_store::SkillStore;
+        use crate::core::target_registry::{hermes_profiles, DeploymentTargetRecord, TargetKind};
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scratch = central_repo::Scratch::new();
+        central_repo::ensure_central_repo(false).unwrap();
+        let store = SkillStore::new(&central_repo::db_path()).unwrap();
+        let fake_home = scratch.path().join("fake-home");
+        fs::create_dir_all(&fake_home).unwrap();
+        central_repo::set_test_home_dir_override(Some(fake_home));
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        // Register a local target with multiple unmanaged skills PLUS two unrelated
+        // stopped WSL targets so projection's `ContainingTargetGuard` checks every
+        // local entry against every WSL target.
+        let local_root = scratch.path().join("local-scan-root");
+        for idx in 0..4 {
+            let dir = local_root.join(format!("unmanaged-{idx}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: unmanaged-{idx}\n---\n# body\n"),
+            )
+            .unwrap();
+        }
+        register_agent_instance_target_internal(
+            &store,
+            "codex",
+            "profile:scan-local",
+            "Scan Local",
+            &local_root.to_string_lossy(),
+            false,
+            Some("copy".to_string()),
+        )
+        .unwrap();
+        for distro in ["freehand", "ubuntu"] {
+            store
+                .upsert_deployment_target(&DeploymentTargetRecord {
+                    id: format!("instance:hermes:wsl:{distro}"),
+                    kind: TargetKind::AgentInstance,
+                    agent_key: "hermes".to_string(),
+                    instance_key: Some(format!("wsl:{distro}")),
+                    project_id: None,
+                    display_name: format!("Hermes (WSL {distro})"),
+                    skills_dir: format!(r"\\wsl.localhost\{distro}\home\u\.hermes\skills"),
+                    disabled_dir: None,
+                    recursive_scan: true,
+                    sync_mode_override: Some("copy".to_string()),
+                    auto_link_identical: false,
+                    discovery_source: "wsl_manual".to_string(),
+                    enabled: true,
+                    hidden: false,
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+
+        probe_calls.store(0, Ordering::SeqCst);
+        let first = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(first.skills_found, 4);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "scan_local_skills_internal must invoke WSL probe at most once across scan + projection"
+        );
+
+        let second = scan_local_skills_internal(&store).unwrap();
+        assert_eq!(second.skills_found, 4);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "back-to-back scan_local_skills_internal must start a fresh probe pass"
         );
     }
 }

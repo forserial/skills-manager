@@ -108,6 +108,14 @@ impl RepoLock {
         Self::acquire_blocking(operation, FOREGROUND_WAIT)
     }
 
+    /// Whether the current thread already holds the central repository lock.
+    pub(crate) fn is_held_by_current_thread() -> bool {
+        lock_file_path()
+            .ok()
+            .and_then(|path| held_by_this_thread(&path))
+            .is_some()
+    }
+
     /// Records who holds the lock, so a "repository is busy" report can be
     /// traced back to the operation sitting on it.
     ///

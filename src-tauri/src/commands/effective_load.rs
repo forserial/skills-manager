@@ -14,6 +14,7 @@ use crate::core::effective_load::{
 };
 use crate::core::error::AppError;
 use crate::core::skill_store::SkillStore;
+use crate::core::target_registry::hermes_profiles;
 
 fn map_surface_error(err: anyhow::Error) -> AppError {
     let msg = format!("{err:#}");
@@ -28,7 +29,9 @@ pub fn list_effective_load_surfaces_internal(
     store: &SkillStore,
     include_hidden: bool,
 ) -> Result<Vec<AgentSurfaceSpec>, AppError> {
-    agent_surfaces::list_agent_surfaces(store, include_hidden).map_err(map_surface_error)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        agent_surfaces::list_agent_surfaces(store, include_hidden).map_err(map_surface_error)
+    })
 }
 
 #[tauri::command]
@@ -114,13 +117,15 @@ pub fn preview_effective_load_delta_internal(
     include_vendor_tiers: bool,
     delta: &EffectiveLoadSimulationInput,
 ) -> Result<EffectiveLoadDeltaDto, AppError> {
-    let base = evaluate_effective_load_surface_internal(
-        store,
-        surface_id,
-        project_id,
-        include_vendor_tiers,
-    )?;
-    effective_load::preview_surface_with_delta(&base, delta)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        let base = evaluate_effective_load_surface_internal(
+            store,
+            surface_id,
+            project_id,
+            include_vendor_tiers,
+        )?;
+        effective_load::preview_surface_with_delta(&base, delta)
+    })
 }
 
 #[tauri::command]

@@ -772,17 +772,48 @@ fn collect_sharing_target_ids(
     ids
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_BEFORE_LOCK_ACQUIRE_HOOK: std::cell::RefCell<
+        Option<Box<dyn FnMut(usize, &[String])>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct BeforeLockAcquireHookGuard {
+    prev: Option<Box<dyn FnMut(usize, &[String])>>,
+}
+
+#[cfg(test)]
+impl BeforeLockAcquireHookGuard {
+    fn set<F: FnMut(usize, &[String]) + 'static>(f: F) -> Self {
+        let prev = TEST_BEFORE_LOCK_ACQUIRE_HOOK
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), Some(Box::new(f))));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for BeforeLockAcquireHookGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        TEST_BEFORE_LOCK_ACQUIRE_HOOK.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
 /// Acquire `TargetMutationLock` (`RepoLock` -> sorted `TargetLockLease`s across
 /// all physical-root-sharing targets) and reload an atomic target + epoch
 /// snapshot and `skill` strictly INSIDE the lock boundary (`CODEX-W8-W1-6`,
-/// `R2-09`).
+/// `R2-09`, `CODEX-SMD1J-1`).
 fn acquire_target_lock_and_reload(
     store: &SkillStore,
     target_id: &str,
     skill_id: &str,
     reason: &str,
 ) -> Result<(TargetMutationLock, TargetPlanningSnapshot, SkillRecord), AppError> {
-    for _ in 0..MAX_LOCK_RELOAD_ATTEMPTS {
+    let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
+
+    for attempt in 0..MAX_LOCK_RELOAD_ATTEMPTS {
         let preview_snapshot = resolve_deploy_target_snapshot(store, target_id)?;
         let _preview_skills_dir = preflight_and_resolve_target_skills_dir(
             &preview_snapshot.tool_settings,
@@ -800,8 +831,22 @@ fn acquire_target_lock_and_reload(
             &preview_snapshot.target,
             &preview_snapshot.all_targets_with_epochs,
         );
+        #[cfg(test)]
+        TEST_BEFORE_LOCK_ACQUIRE_HOOK.with(|slot| {
+            if let Some(ref mut hook) = *slot.borrow_mut() {
+                hook(attempt, &lock_ids);
+            }
+        });
         let lock = TargetMutationLock::acquire_many(lock_ids.clone(), reason)
             .map_err(|e| AppError::io(format!("{e:#}")))?;
+
+        // Discard any pre-lock or pre-retry physical-path observations before
+        // post-lock sharing verification (`CODEX-SMD1J-1`). When the caller
+        // already held `RepoLock` continuously across a locked batch and this
+        // is attempt 0, the existing post-lock cache remains valid.
+        if !held_repo_lock_before || attempt > 0 {
+            skill_identity::clear_active_physical_path_cache();
+        }
 
         let reloaded_snapshot = resolve_deploy_target_snapshot(store, target_id)?;
         let _reloaded_skills_dir = preflight_and_resolve_target_skills_dir(
@@ -830,6 +875,7 @@ fn acquire_target_lock_and_reload(
         }
         // Target root changed while waiting on the lock; drop and re-acquire with the updated set.
         drop(lock);
+        skill_identity::clear_active_physical_path_cache();
     }
 
     Err(AppError::io(format!(
@@ -863,7 +909,9 @@ pub fn deploy_skill_to_target(
     target_id: &str,
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
-    deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[], &[])
+    hermes_profiles::with_wsl_probe_pass(|| {
+        deploy_skill_to_target_with_projected(store, skill_id, target_id, opts, &[], &[])
+    })
 }
 
 fn deploy_skill_to_target_with_projected(
@@ -875,37 +923,39 @@ fn deploy_skill_to_target_with_projected(
     projected_releases: &[ProjectedSlotRelease],
 ) -> Result<TargetDeployOutcome, AppError> {
     if opts.dry_run {
-        let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
-        let skill = store
-            .get_skill_by_id(skill_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
-        let plan = plan_target_deploy_with_releases(
-            store,
-            &skill,
-            &snapshot,
-            &opts,
-            projected_additions,
-            projected_releases,
-        )?;
-        return Ok(TargetDeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: !plan.already_current,
-            skill_id: skill.id,
-            skill_name: skill.name,
-            target_id: snapshot.target.id,
-            target_display_name: snapshot.target.display_name,
-            target_kind: snapshot.target.kind,
-            deployment_id: plan.owned_dep.as_ref().map(|d| d.id.clone()),
-            relative_path: plan.relative_path,
-            target_path: plan.dest_path.to_string_lossy().to_string(),
-            mode: plan.desired_mode.as_str().to_string(),
-            deployed_tree_oid: plan
-                .owned_dep
-                .as_ref()
-                .and_then(|d| d.deployed_tree_oid.clone()),
-            identity_warnings: plan.identity_warnings,
+        return skill_identity::with_physical_path_cache(|| {
+            let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
+            let skill = store
+                .get_skill_by_id(skill_id)
+                .map_err(AppError::db)?
+                .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+            let plan = plan_target_deploy_with_releases(
+                store,
+                &skill,
+                &snapshot,
+                &opts,
+                projected_additions,
+                projected_releases,
+            )?;
+            Ok(TargetDeployOutcome {
+                ok: true,
+                dry_run: true,
+                changed: !plan.already_current,
+                skill_id: skill.id,
+                skill_name: skill.name,
+                target_id: snapshot.target.id,
+                target_display_name: snapshot.target.display_name,
+                target_kind: snapshot.target.kind,
+                deployment_id: plan.owned_dep.as_ref().map(|d| d.id.clone()),
+                relative_path: plan.relative_path,
+                target_path: plan.dest_path.to_string_lossy().to_string(),
+                mode: plan.desired_mode.as_str().to_string(),
+                deployed_tree_oid: plan
+                    .owned_dep
+                    .as_ref()
+                    .and_then(|d| d.deployed_tree_oid.clone()),
+                identity_warnings: plan.identity_warnings,
+            })
         });
     }
 
@@ -920,18 +970,26 @@ fn deploy_skill_to_target_with_projected(
         }
     }
 
+    let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
     let (_lock, snapshot, skill) =
         acquire_target_lock_and_reload(store, target_id, skill_id, "deploy skill to target")?;
 
-    let plan = plan_target_deploy(store, &skill, &snapshot, &opts, projected_additions)?;
-    execute_deploy_plan(
-        store,
-        &skill,
-        &snapshot.target,
-        snapshot.is_unseeded_shared,
-        &opts,
-        plan,
-    )
+    let run_locked = || {
+        let plan = plan_target_deploy(store, &skill, &snapshot, &opts, projected_additions)?;
+        execute_deploy_plan(
+            store,
+            &skill,
+            &snapshot.target,
+            snapshot.is_unseeded_shared,
+            &opts,
+            plan,
+        )
+    };
+    if held_repo_lock_before {
+        skill_identity::with_physical_path_cache(run_locked)
+    } else {
+        skill_identity::with_fresh_physical_path_cache(run_locked)
+    }
 }
 
 /// Undeploy a managed library skill from any registered `deployment_targets.id`.
@@ -957,6 +1015,35 @@ pub fn undeploy_deployments_from_target(
     undeploy_skill_from_target_filtered(store, skill_id, target_id, Some(deployment_ids), opts)
 }
 
+/// Run a multi-skill unified-target undeploy batch inside a pass-scoped
+/// physical-path cache: read-only shared cache for `dry_run`, or a continuous
+/// `RepoLock` + fresh post-lock cache for live execution (`CODEX-SMD1J-1`,
+/// `CODEX-SMD1J-4`).
+///
+/// Mirrors [`batch_deploy_to_target_with_projected_releases`]: per-skill
+/// `TargetMutationLock` acquisitions still execute inside `f` (re-entering
+/// `RepoLock` and clearing the cache on any lock-expansion retry), and both
+/// the cache and `RepoLock` drop as soon as `f` returns.
+pub fn with_target_undeploy_batch_scope<T>(
+    dry_run: bool,
+    operation: &str,
+    f: impl FnOnce() -> T,
+) -> Result<T, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if dry_run {
+            return Ok(skill_identity::with_physical_path_cache(f));
+        }
+        let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
+        let _repo_lock = crate::core::repo_lock::RepoLock::acquire_foreground(operation)
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        if held_repo_lock_before {
+            Ok(skill_identity::with_physical_path_cache(f))
+        } else {
+            Ok(skill_identity::with_fresh_physical_path_cache(f))
+        }
+    })
+}
+
 fn undeploy_skill_from_target_filtered(
     store: &SkillStore,
     skill_id: &str,
@@ -964,62 +1051,89 @@ fn undeploy_skill_from_target_filtered(
     only_deployment_ids: Option<&[String]>,
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        undeploy_skill_from_target_filtered_in_pass(
+            store,
+            skill_id,
+            target_id,
+            only_deployment_ids,
+            opts,
+        )
+    })
+}
+
+fn undeploy_skill_from_target_filtered_in_pass(
+    store: &SkillStore,
+    skill_id: &str,
+    target_id: &str,
+    only_deployment_ids: Option<&[String]>,
+    opts: TargetUndeployOptions,
+) -> Result<TargetUndeployOutcome, AppError> {
     if opts.dry_run {
-        let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
-        let skill = store
-            .get_skill_by_id(skill_id)
-            .map_err(AppError::db)?
-            .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
-        let _skills_dir = preflight_and_resolve_target_skills_dir(
-            &snapshot.tool_settings,
-            &snapshot.target,
-            true,
-        )?;
-        if only_deployment_ids.is_none() {
-            if let Some(ref disabled_dir) = snapshot.target.disabled_dir {
-                if !disabled_dir.trim().is_empty() {
-                    ensure_target_root_preflight(disabled_dir)?;
+        return skill_identity::with_physical_path_cache(|| {
+            let snapshot = resolve_deploy_target_snapshot(store, target_id)?;
+            let skill = store
+                .get_skill_by_id(skill_id)
+                .map_err(AppError::db)?
+                .ok_or_else(|| AppError::not_found(format!("Skill not found: {skill_id}")))?;
+            let _skills_dir = preflight_and_resolve_target_skills_dir(
+                &snapshot.tool_settings,
+                &snapshot.target,
+                true,
+            )?;
+            if only_deployment_ids.is_none() {
+                if let Some(ref disabled_dir) = snapshot.target.disabled_dir {
+                    if !disabled_dir.trim().is_empty() {
+                        ensure_target_root_preflight(disabled_dir)?;
+                    }
                 }
             }
-        }
 
-        let Some(plan) =
-            plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
-        else {
-            return Ok(noop_undeploy_outcome(&skill, &snapshot.target, true));
-        };
-        let first = &plan.items[0];
-        let any_disk = plan
-            .items
-            .iter()
-            .any(|item| !item.has_surviving_reader && item.disk_state != sync_engine::TargetState::Absent);
-        return Ok(TargetUndeployOutcome {
-            ok: true,
-            dry_run: true,
-            changed: true,
-            removed_from_disk: any_disk,
-            removed_db_record: true,
-            skill_id: skill.id,
-            skill_name: skill.name,
-            target_id: snapshot.target.id,
-            target_display_name: snapshot.target.display_name,
-            target_kind: snapshot.target.kind,
-            deployment_id: Some(first.dep_id.clone()),
-            relative_path: Some(first.relative_path.clone()),
-            target_path: Some(first.dest_path.to_string_lossy().to_string()),
+            let Some(plan) =
+                plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
+            else {
+                return Ok(noop_undeploy_outcome(&skill, &snapshot.target, true));
+            };
+            let first = &plan.items[0];
+            let any_disk = plan.items.iter().any(|item| {
+                !item.has_surviving_reader && item.disk_state != sync_engine::TargetState::Absent
+            });
+            Ok(TargetUndeployOutcome {
+                ok: true,
+                dry_run: true,
+                changed: true,
+                removed_from_disk: any_disk,
+                removed_db_record: true,
+                skill_id: skill.id,
+                skill_name: skill.name,
+                target_id: snapshot.target.id,
+                target_display_name: snapshot.target.display_name,
+                target_kind: snapshot.target.kind,
+                deployment_id: Some(first.dep_id.clone()),
+                relative_path: Some(first.relative_path.clone()),
+                target_path: Some(first.dest_path.to_string_lossy().to_string()),
+            })
         });
     }
 
+    let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
     let (_lock, snapshot, skill) =
         acquire_target_lock_and_reload(store, target_id, skill_id, "undeploy skill from target")?;
 
-    let Some(plan) =
-        plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
-    else {
-        return Ok(noop_undeploy_outcome(&skill, &snapshot.target, false));
-    };
+    let run_locked = || {
+        let Some(plan) =
+            plan_target_undeploy_filtered(store, &skill, &snapshot, only_deployment_ids, &opts)?
+        else {
+            return Ok(noop_undeploy_outcome(&skill, &snapshot.target, false));
+        };
 
-    execute_undeploy_plan(store, &skill, &snapshot.target, plan)
+        execute_undeploy_plan(store, &skill, &snapshot.target, plan)
+    };
+    if held_repo_lock_before {
+        skill_identity::with_physical_path_cache(run_locked)
+    } else {
+        skill_identity::with_fresh_physical_path_cache(run_locked)
+    }
 }
 
 /// Deploy multiple skills sequentially into one `deployment_targets.id`,
@@ -1042,6 +1156,46 @@ pub fn batch_deploy_to_target(
 /// dry-run reconcile and impact preview match live undeploy-before-deploy
 /// execution (`AGY-W9-W1-5`, `CODEX-W9-W1-7`).
 pub fn batch_deploy_to_target_with_projected_releases(
+    store: &SkillStore,
+    skill_ids: &[String],
+    target_id: &str,
+    opts: TargetDeployOptions,
+    projected_releases: &[ProjectedSlotRelease],
+) -> Result<BatchTargetDeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        if opts.dry_run {
+            return skill_identity::with_physical_path_cache(|| {
+                batch_deploy_to_target_with_projected_releases_in_pass(
+                    store,
+                    skill_ids,
+                    target_id,
+                    opts,
+                    projected_releases,
+                )
+            });
+        }
+        let held_repo_lock_before = crate::core::repo_lock::RepoLock::is_held_by_current_thread();
+        let _repo_lock =
+            crate::core::repo_lock::RepoLock::acquire_foreground("batch deploy to target")
+                .map_err(|err| AppError::io(format!("{err:#}")))?;
+        let run_locked = || {
+            batch_deploy_to_target_with_projected_releases_in_pass(
+                store,
+                skill_ids,
+                target_id,
+                opts,
+                projected_releases,
+            )
+        };
+        if held_repo_lock_before {
+            skill_identity::with_physical_path_cache(run_locked)
+        } else {
+            skill_identity::with_fresh_physical_path_cache(run_locked)
+        }
+    })
+}
+
+fn batch_deploy_to_target_with_projected_releases_in_pass(
     store: &SkillStore,
     skill_ids: &[String],
     target_id: &str,
@@ -1354,6 +1508,22 @@ pub fn relink_tracked_deployment(
     expected_link_target: Option<&str>,
     expect_broken_link: Option<bool>,
 ) -> Result<TargetDeployOutcome, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        relink_tracked_deployment_in_pass(
+            store,
+            deployment_id,
+            expected_link_target,
+            expect_broken_link,
+        )
+    })
+}
+
+fn relink_tracked_deployment_in_pass(
+    store: &SkillStore,
+    deployment_id: &str,
+    expected_link_target: Option<&str>,
+    expect_broken_link: Option<bool>,
+) -> Result<TargetDeployOutcome, AppError> {
     let dep_preview = store
         .get_deployment(deployment_id)
         .map_err(AppError::db)?
@@ -1365,6 +1535,26 @@ pub fn relink_tracked_deployment(
         &dep_preview.skill_id,
         "re-link tracked deployment",
     )?;
+    skill_identity::with_fresh_physical_path_cache(|| {
+        relink_tracked_deployment_locked(
+            store,
+            deployment_id,
+            expected_link_target,
+            expect_broken_link,
+            snapshot,
+            skill,
+        )
+    })
+}
+
+fn relink_tracked_deployment_locked(
+    store: &SkillStore,
+    deployment_id: &str,
+    expected_link_target: Option<&str>,
+    expect_broken_link: Option<bool>,
+    snapshot: TargetPlanningSnapshot,
+    skill: SkillRecord,
+) -> Result<TargetDeployOutcome, AppError> {
 
     let dep = store
         .get_deployment(deployment_id)
@@ -1692,6 +1882,7 @@ pub fn relink_tracked_deployment(
     // Phase 1: stage & atomically swap ONLY the link at `slot`.
     // Passing `TargetState::ForeignLink` guarantees finalization deletes only
     // the backed-up link and never touches the foreign destination directory.
+    let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&slot);
     file_watcher::mute_self_writes(skills_root);
     file_watcher::mute_self_writes(&slot);
     let (publication, actual_mode, tree_oid) = publish_fresh_entry(
@@ -3612,6 +3803,7 @@ fn execute_deploy_plan(
     }
 
     let target_root = Path::new(&plan.effective_skills_dir);
+    let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&plan.dest_path);
     let (publication, actual_mode, tree_oid) = match plan.disk_action {
         DeployDiskAction::NoOp => unreachable!("handled above"),
         DeployDiskAction::AdoptExistingLink => (
@@ -4001,6 +4193,20 @@ fn plan_target_undeploy(
 }
 
 fn plan_target_undeploy_filtered(
+    store: &SkillStore,
+    skill: &SkillRecord,
+    snapshot: &TargetPlanningSnapshot,
+    only_deployment_ids: Option<&[String]>,
+    opts: &TargetUndeployOptions,
+) -> Result<Option<UnifiedUndeployPlan>, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        skill_identity::with_physical_path_cache(|| {
+            plan_target_undeploy_filtered_in_pass(store, skill, snapshot, only_deployment_ids, opts)
+        })
+    })
+}
+
+fn plan_target_undeploy_filtered_in_pass(
     store: &SkillStore,
     skill: &SkillRecord,
     snapshot: &TargetPlanningSnapshot,
@@ -4483,6 +4689,7 @@ impl PendingUndeployRemoval {
         disk_state: sync_engine::TargetState,
         expected_identity: Option<&ObservedSlotIdentity>,
     ) -> Result<Self, AppError> {
+        let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(dest);
         let backup = safety::backup_sibling(dest);
         file_watcher::mute_self_writes(&backup);
         file_watcher::mute_self_writes(dest);
@@ -4571,6 +4778,7 @@ impl PendingUndeployRemoval {
     }
 
     fn rollback(mut self) -> Result<(), String> {
+        let _cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&self.dest);
         self.finalized = true;
         file_watcher::mute_self_writes(&self.backup);
         file_watcher::mute_self_writes(&self.dest);
@@ -4592,6 +4800,8 @@ impl Drop for PendingUndeployRemoval {
     fn drop(&mut self) {
         if !self.finalized {
             self.finalized = true;
+            let _cache_invalidation =
+                skill_identity::PhysicalPathMutationInvalidator::new(&self.dest);
             if let Err(err) = sync_engine::rename_noreplace(&self.backup, &self.dest) {
                 let preserved = park_undeploy_backup(&self.dest, &self.backup);
                 log::error!(
@@ -4616,9 +4826,12 @@ fn prune_empty_parents_up_to(start: Option<&Path>, root: &Path) {
         if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
             break;
         }
+        let mut cache_invalidation = skill_identity::PhysicalPathMutationInvalidator::new(&dir);
         if std::fs::remove_dir(&dir).is_err() {
+            cache_invalidation.disarm();
             break;
         }
+        drop(cache_invalidation);
         cursor = dir.parent().map(Path::to_path_buf);
     }
 }
@@ -9396,5 +9609,544 @@ mod tests {
             "expected timeout reachability reason, got: {:?}",
             wsl_desc.reachability_reason
         );
+    }
+
+    #[test]
+    fn plan_target_undeploy_filtered_shares_single_wsl_probe_and_preserves_physical_alias() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let skill = create_skill(&store, "aliased-skill", "aliased-skill", "aliased-skill", "# aliased");
+        let real_parent = scratch.path().join("real-target-parent");
+        let real_root = real_parent.join("skills");
+        let alias_parent = scratch.path().join("alias-target-parent");
+        let alias_root = alias_parent.join("skills");
+        fs::create_dir_all(&real_root).unwrap();
+
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_parent, &alias_parent).is_err() {
+                junction::create(&real_parent, &alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        }
+
+        let target_a = DeploymentTargetRecord {
+            id: "instance:codex:alias_a".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("alias_a".to_string()),
+            project_id: None,
+            display_name: "Alias A".to_string(),
+            skills_dir: real_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let target_b = DeploymentTargetRecord {
+            id: "instance:codex:alias_b".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("alias_b".to_string()),
+            project_id: None,
+            display_name: "Alias B".to_string(),
+            skills_dir: alias_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let wsl_target = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&target_a).unwrap();
+        store.upsert_deployment_target(&target_b).unwrap();
+        store.upsert_deployment_target(&wsl_target).unwrap();
+
+        let dep_a = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target_a.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let dep_b = deploy_skill_to_target(
+            &store,
+            &skill.id,
+            &target_b.id,
+            TargetDeployOptions::default(),
+        )
+        .unwrap();
+        let dep_a_id = dep_a.deployment_id.expect("dep_a id");
+        let dep_b_id = dep_b.deployment_id.expect("dep_b id");
+
+        // Seed multiple `\\wsl.localhost\freehand\...` rows in BOTH `deployments`
+        // and `skill_targets`.
+        for idx in 0..6 {
+            let wsl_id = format!("wsl-row-{idx}");
+            let wsl_skill = create_skill(&store, &wsl_id, &wsl_id, &wsl_id, "# wsl");
+            let wsl_path = format!(
+                r"\\wsl.localhost\freehand\home\u\.hermes\skills\wsl-row-{idx}"
+            );
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-wsl-{idx}"),
+                    skill_id: wsl_skill.id.clone(),
+                    target_id: wsl_target.id.clone(),
+                    relative_path: format!("wsl-row-{idx}"),
+                    target_path: wsl_path.clone(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            store
+                .in_write_transaction(|conn| {
+                    conn.execute(
+                        "INSERT INTO skill_targets (id, skill_id, tool, target_path, mode, status, synced_at, last_error, source_hash)
+                         VALUES (?1, ?2, 'hermes', ?3, 'copy', 'ok', 1, NULL, NULL)",
+                        rusqlite::params![format!("leg-wsl-{idx}"), &wsl_skill.id, &wsl_path],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
+        // (1) With sibling alias active, `plan_target_undeploy_filtered` must invoke
+        //     the WSL probe AT MOST ONCE and detect `has_surviving_reader == true`.
+        let snapshot = resolve_deploy_target_snapshot(&store, &target_a.id).unwrap();
+        let plan_with_alias = plan_target_undeploy_filtered(
+            &store,
+            &skill,
+            &snapshot,
+            Some(std::slice::from_ref(&dep_a_id)),
+            &TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap()
+        .expect("expected undeploy plan");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "plan_target_undeploy_filtered must invoke WSL probe at most once across all WSL rows"
+        );
+        assert!(
+            plan_with_alias.items[0].has_surviving_reader,
+            "sibling deployment via symlink/junction alias must preserve disk entry"
+        );
+
+        // (2) Remove the sibling alias row and re-plan: must start a fresh pass
+        //     (count = 2) and now plan disk removal (`has_surviving_reader == false`).
+        store.delete_deployment(&dep_b_id).unwrap();
+        store
+            .in_write_transaction(|conn| {
+                conn.execute(
+                    "DELETE FROM skill_targets WHERE skill_id = ?1 AND tool = 'alias_b'",
+                    rusqlite::params![&skill.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let plan_without_alias = plan_target_undeploy_filtered(
+            &store,
+            &skill,
+            &snapshot,
+            Some(std::slice::from_ref(&dep_a_id)),
+            &TargetUndeployOptions {
+                dry_run: true,
+                allow_discard_unpushed_copy_edits: false,
+            },
+        )
+        .unwrap()
+        .expect("expected undeploy plan");
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "separate plan_target_undeploy_filtered pass must re-probe WSL fresh"
+        );
+        assert!(
+            !plan_without_alias.items[0].has_surviving_reader,
+            "once sibling alias is removed, undeploy must proceed to remove disk entry"
+        );
+    }
+
+    #[test]
+    fn codex_smd1j_1_live_undeploy_revalidates_post_lock_retargeted_sibling_both_directions() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let scratch = central_repo::Scratch::new();
+        let base = dunce::canonicalize(scratch.path()).unwrap();
+        let store = SkillStore::new(&base.join("db.sqlite")).unwrap();
+        store.set_setting("sync_mode", "copy").unwrap();
+
+        let make_link = |dest: &Path, link: &Path| {
+            #[cfg(windows)]
+            {
+                if std::os::windows::fs::symlink_dir(dest, link).is_err() {
+                    junction::create(dest, link).unwrap();
+                }
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(dest, link).unwrap();
+            }
+        };
+        let remove_link = |link: &Path| {
+            #[cfg(windows)]
+            {
+                let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            }
+            #[cfg(unix)]
+            {
+                let _ = fs::remove_file(link);
+            }
+        };
+
+        let parent_a = base.join("parent-a");
+        let root_a = parent_a.join("skills");
+        let parent_other = base.join("parent-other");
+        let root_other = parent_other.join("skills");
+        let parent_b_link = base.join("parent-b-link");
+        let root_b = parent_b_link.join("skills");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_other).unwrap();
+        make_link(&parent_other, &parent_b_link);
+
+        let target_a = DeploymentTargetRecord {
+            id: "instance:codex:lock_a".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("lock_a".to_string()),
+            project_id: None,
+            display_name: "Lock A".to_string(),
+            skills_dir: root_a.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let target_b = DeploymentTargetRecord {
+            id: "instance:codex:lock_b".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("lock_b".to_string()),
+            project_id: None,
+            display_name: "Lock B".to_string(),
+            skills_dir: root_b.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_deployment_target(&target_a).unwrap();
+        store.upsert_deployment_target(&target_b).unwrap();
+
+        let skill = create_skill(&store, "x-retarget", "x-retarget", "x-retarget", "# body");
+        deploy_skill_to_target(&store, &skill.id, &target_a.id, TargetDeployOptions::default())
+            .unwrap();
+        deploy_skill_to_target(&store, &skill.id, &target_b.id, TargetDeployOptions::default())
+            .unwrap();
+
+        // Direction 1: Preview sees disjoint B (plans disk removal). Repoint B's
+        // junction from `parent_other` to `parent_a` between pre-lock sharing
+        // check and `TargetMutationLock::acquire_many` — even inside an enclosing
+        // outer `with_physical_path_cache`, live undeploy MUST retry with the
+        // expanded lock set `[lock_a, lock_b]` and preserve `A/x` / `B/x` on disk.
+        let lock_attempts: Rc<RefCell<Vec<Vec<String>>>> = Rc::new(RefCell::new(Vec::new()));
+        let attempts_ref = Rc::clone(&lock_attempts);
+        let link_for_hook = parent_b_link.clone();
+        let pa_for_hook = parent_a.clone();
+        skill_identity::with_physical_path_cache(|| {
+            let dry = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &target_a.id,
+                TargetUndeployOptions {
+                    dry_run: true,
+                    allow_discard_unpushed_copy_edits: false,
+                },
+            )
+            .unwrap();
+            assert!(dry.removed_from_disk, "dry-run while disjoint should plan disk removal");
+
+            let _hook = BeforeLockAcquireHookGuard::set(move |attempt, lock_ids| {
+                attempts_ref.borrow_mut().push(lock_ids.to_vec());
+                if attempt == 0 {
+                    #[cfg(windows)]
+                    {
+                        let _ = fs::remove_dir(&link_for_hook)
+                            .or_else(|_| fs::remove_file(&link_for_hook));
+                        if std::os::windows::fs::symlink_dir(&pa_for_hook, &link_for_hook).is_err()
+                        {
+                            junction::create(&pa_for_hook, &link_for_hook).unwrap();
+                        }
+                    }
+                    #[cfg(unix)]
+                    {
+                        let _ = fs::remove_file(&link_for_hook);
+                        std::os::unix::fs::symlink(&pa_for_hook, &link_for_hook).unwrap();
+                    }
+                }
+            });
+
+            let live = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &target_a.id,
+                TargetUndeployOptions::default(),
+            )
+            .unwrap();
+            assert!(live.ok && live.changed);
+            assert!(
+                !live.removed_from_disk,
+                "live undeploy must detect retargeted sibling B/x and preserve disk entry"
+            );
+        });
+
+        let attempts = lock_attempts.borrow();
+        assert_eq!(attempts.len(), 2, "expected retry after post-lock sharing set expanded: {attempts:?}");
+        assert_eq!(attempts[0], vec![target_a.id.clone()]);
+        assert!(
+            attempts[1].contains(&target_a.id) && attempts[1].contains(&target_b.id),
+            "retry attempt must acquire expanded lock set containing both A and B: {:?}",
+            attempts[1]
+        );
+        assert!(
+            root_a.join("x-retarget/SKILL.md").is_file()
+                && root_b.join("x-retarget/SKILL.md").is_file(),
+            "B/x contents must remain intact on disk after Direction 1 undeploy"
+        );
+
+        // Direction 2 (inverse): Re-deploy A/x while B aliases A, warm preview
+        // (`removed_from_disk == false`), then repoint B away to `parent_other`
+        // before live undeploy — live undeploy MUST now remove `A/x` from disk
+        // while keeping `root_other/x-retarget` intact.
+        deploy_skill_to_target(&store, &skill.id, &target_a.id, TargetDeployOptions::default())
+            .unwrap();
+        skill_identity::with_physical_path_cache(|| {
+            let dry = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &target_a.id,
+                TargetUndeployOptions {
+                    dry_run: true,
+                    allow_discard_unpushed_copy_edits: false,
+                },
+            )
+            .unwrap();
+            assert!(!dry.removed_from_disk, "dry-run while aliased should preserve disk");
+
+            remove_link(&parent_b_link);
+            make_link(&parent_other, &parent_b_link);
+
+            let live = undeploy_skill_from_target(
+                &store,
+                &skill.id,
+                &target_a.id,
+                TargetUndeployOptions::default(),
+            )
+            .unwrap();
+            assert!(live.ok && live.changed && live.removed_from_disk);
+        });
+        assert!(
+            !root_a.join("x-retarget").exists(),
+            "inverse transition must remove A/x once B no longer aliases A"
+        );
+        assert!(
+            root_other.join("x-retarget/SKILL.md").is_file(),
+            "separate B/x under parent_other must stay intact"
+        );
+    }
+
+    #[test]
+    fn agy_smd1j_1_production_prune_empty_parents_through_alias_evicts_real_parent_and_keeps_sibling()
+    {
+        let scratch = central_repo::Scratch::new();
+        let base = dunce::canonicalize(scratch.path()).unwrap();
+        let store = SkillStore::new(&base.join("db.sqlite")).unwrap();
+
+        let real_parent = base.join("real-parent");
+        let real_root = real_parent.join("skills");
+        fs::create_dir_all(&real_root).unwrap();
+
+        let alias_parent = base.join("alias-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&real_parent, &alias_parent).is_err() {
+                junction::create(&real_parent, &alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+        }
+        let alias_root = alias_parent.join("skills");
+
+        let alias_target = register_hermes_profile(
+            &store,
+            "instance:hermes:profile:alias-prune",
+            &alias_root,
+            None,
+        );
+        let skill_a = create_skill(&store, "sk-prune-a", "skill-a", "skill-a", "v1");
+        let skill_b = create_skill(&store, "sk-prune-b", "skill-b", "skill-b", "v1");
+
+        let dep_a = deploy_skill_to_target(
+            &store,
+            &skill_a.id,
+            &alias_target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("empty_cat".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dep_a.relative_path, "empty_cat/skill-a");
+
+        let dep_b = deploy_skill_to_target(
+            &store,
+            &skill_b.id,
+            &alias_target.id,
+            TargetDeployOptions {
+                category_rel_dir: Some("keep_cat".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dep_b.relative_path, "keep_cat/skill-b");
+
+        let real_empty_cat = real_root.join("empty_cat");
+        let alias_empty_cat = alias_root.join("empty_cat");
+        let real_nested = real_empty_cat.join("nested-probe");
+        let alias_nested = alias_empty_cat.join("nested-probe");
+        let real_keep_skill = real_root.join("keep_cat").join("skill-b");
+        assert!(real_empty_cat.is_dir());
+        assert!(real_keep_skill.is_dir());
+
+        // Execute inside one continuous locked batch cache scope so
+        // `undeploy_skill_from_target` reuses the exact cache warmed here and
+        // its production `prune_empty_parents_up_to` loop must evict
+        // `real_empty_cat` and its warmed descendants when deleting
+        // `alias_empty_cat` (`AGY-SMD1J-1`).
+        with_target_undeploy_batch_scope(false, "test aliased empty parent prune", || {
+            // Warm ONLY the `real_*` spellings (not `alias_*`) plus the
+            // non-empty sibling `keep_cat/skill-b`.
+            assert!(skill_identity::same_physical_dir_root_non_waking(
+                &real_empty_cat,
+                &real_empty_cat
+            ));
+            assert!(!skill_identity::same_physical_entry_non_waking(
+                &real_nested,
+                &real_keep_skill
+            ));
+
+            let un = undeploy_skill_from_target(
+                &store,
+                &skill_a.id,
+                &alias_target.id,
+                TargetUndeployOptions::default(),
+            )
+            .unwrap();
+            assert!(un.ok && un.changed && un.removed_from_disk);
+            assert!(
+                !real_empty_cat.exists(),
+                "production prune_empty_parents_up_to must delete empty_cat through alias"
+            );
+            assert!(
+                real_keep_skill.is_dir(),
+                "non-empty sibling category must remain on disk"
+            );
+
+            // Before leaving the cache scope:
+            // - If pruning skipped eviction, `dir_roots[real_empty_cat]` would
+            //   still hold stale `ResolvedDir` while cold `alias_empty_cat`
+            //   resolves to `MissingTail`, flipping this verdict to `false` and
+            //   recording 0 OS reads on `real_empty_cat`.
+            // - Likewise `entries[real_nested]` would hold stale `MissingTail`
+            //   rooted at deleted `real_empty_cat` instead of `real_root`.
+            let after_log = skill_identity::FsAccessLogGuard::start();
+            assert!(
+                skill_identity::same_physical_dir_root_non_waking(
+                    &real_empty_cat,
+                    &alias_empty_cat
+                ),
+                "evicted real_empty_cat and fresh alias_empty_cat must agree on MissingTail"
+            );
+            assert!(
+                skill_identity::same_physical_entry_non_waking(&real_nested, &alias_nested),
+                "evicted descendant under pruned real_empty_cat must match fresh alias_nested"
+            );
+            assert!(skill_identity::same_physical_entry_non_waking(
+                &real_keep_skill,
+                &real_keep_skill
+            ));
+            let after_probed = after_log.snapshot();
+            assert!(
+                after_probed.iter().any(|p| p == &real_empty_cat),
+                "pruned real_empty_cat must be re-probed after eviction: {after_probed:?}"
+            );
+            assert!(
+                !after_probed.iter().any(|p| p == &real_keep_skill),
+                "non-empty sibling keep_cat/skill-b must remain cached (0 extra reads): {after_probed:?}"
+            );
+        })
+        .unwrap();
     }
 }
