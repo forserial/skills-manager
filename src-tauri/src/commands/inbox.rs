@@ -669,6 +669,8 @@ fn walk_target_dir_recursive(
                 EntryKind::Junction => "junction",
                 _ => "symlink",
             };
+            let leaf_obs_before =
+                skill_identity::broken_link_leaf_observation_no_follow(&resolved_entry);
             match skill_identity::resolve_path_non_waking(&resolved_entry, true, false) {
                 NonWakingPathStatus::UnavailableOffline { .. } => {
                     // Destination points into a stopped WSL distro / offline root:
@@ -678,26 +680,51 @@ fn walk_target_dir_recursive(
                 NonWakingPathStatus::Broken {
                     first_leaf_link_target,
                 } => {
-                    let link_target = first_leaf_link_target
-                        .or_else(|| std::fs::read_link(&resolved_entry).ok())
+                    let fallback_target = if first_leaf_link_target.is_none()
+                        && leaf_obs_before
+                            .as_ref()
+                            .and_then(|o| o.raw_link_target.as_ref())
+                            .is_none()
+                    {
+                        std::fs::read_link(&resolved_entry).ok()
+                    } else {
+                        None
+                    };
+                    let leaf_obs_after =
+                        skill_identity::broken_link_leaf_observation_no_follow(&resolved_entry);
+                    let resolved_or_fallback = first_leaf_link_target
                         .as_deref()
-                        .map(ownership_classifier::clean_link_target_display)
-                        .filter(|s| !s.trim().is_empty());
+                        .or(fallback_target.as_deref());
+                    let paired = pair_broken_link_leaf_and_target(
+                        leaf_obs_before,
+                        leaf_obs_after,
+                        resolved_or_fallback,
+                    );
+                    let link_target = paired
+                        .as_ref()
+                        .map(|(_, target)| target.clone())
+                        .or_else(|| {
+                            resolved_or_fallback
+                                .map(ownership_classifier::clean_link_target_display)
+                                .filter(|s| !s.trim().is_empty())
+                        });
                     let found_path = path.to_string_lossy().to_string();
                     let parent_phys = resolved_entry
                         .parent()
                         .and_then(skill_identity::physical_entry_id_no_follow);
-                    let leaf_phys = skill_identity::physical_entry_id_no_follow(&resolved_entry);
-                    let broken_identity = match (parent_phys, leaf_phys, link_target.as_ref()) {
-                        (Some(parent_id), Some(leaf_id), Some(target_str)) => {
+                    let broken_identity = match (parent_phys, paired) {
+                        (Some(parent_id), Some((obs, target_str))) => {
                             Some(StoredBrokenLinkIdentity {
                                 parent_physical_id: skill_identity::format_physical_entry_id(
                                     parent_id,
                                 ),
-                                leaf_physical_id: skill_identity::format_physical_entry_id(leaf_id),
+                                leaf_physical_id: skill_identity::format_physical_entry_id(
+                                    obs.physical_id,
+                                ),
                                 entry_kind: broken_link_kind_str(entry_kind).to_string(),
                                 found_path: found_path.clone(),
-                                link_target: target_str.clone(),
+                                link_target: target_str,
+                                leaf_timestamp_fingerprint: Some(obs.leaf_fingerprint),
                             })
                         }
                         _ => {
@@ -3365,47 +3392,62 @@ pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
         );
     }
 
-    // Live destination witness: link must STILL be dangling non-waking.
-    let live_link_target = match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false)
-    {
-        NonWakingPathStatus::Broken {
-            first_leaf_link_target,
-        } => {
-            let raw_target = match first_leaf_link_target {
-                Some(t) => t,
-                None => match std::fs::read_link(&leaf_resolved) {
-                    Ok(t) => t,
-                    Err(_) => {
-                        return (
-                            false,
-                            Some(
-                                "Entry changed on disk since last scan; rescan target to refresh"
-                                    .to_string(),
-                            ),
-                        );
-                    }
-                },
-            };
-            ownership_classifier::clean_link_target_display(&raw_target)
-        }
-        NonWakingPathStatus::UnavailableOffline { .. } => {
-            return (
-                false,
-                Some(
-                    "Link destination is on an offline target or stopped WSL distribution"
-                        .to_string(),
-                ),
-            );
-        }
-        _ => {
-            return (
-                false,
-                Some(
-                    "Entry changed on disk since last scan; rescan target to refresh".to_string(),
-                ),
-            );
-        }
-    };
+    // Live destination witness + paired no-follow leaf observation (`CODEX-SMA9M-1`):
+    // link must STILL be dangling non-waking and keep the same leaf across resolution.
+    let leaf_obs_before = skill_identity::broken_link_leaf_observation_no_follow(&leaf_resolved);
+    let (live_leaf_obs, live_link_target) =
+        match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false) {
+            NonWakingPathStatus::Broken {
+                first_leaf_link_target,
+            } => {
+                let fallback_target = if first_leaf_link_target.is_none()
+                    && leaf_obs_before
+                        .as_ref()
+                        .and_then(|o| o.raw_link_target.as_ref())
+                        .is_none()
+                {
+                    std::fs::read_link(&leaf_resolved).ok()
+                } else {
+                    None
+                };
+                let leaf_obs_after =
+                    skill_identity::broken_link_leaf_observation_no_follow(&leaf_resolved);
+                let Some(paired) = pair_broken_link_leaf_and_target(
+                    leaf_obs_before,
+                    leaf_obs_after,
+                    first_leaf_link_target
+                        .as_deref()
+                        .or(fallback_target.as_deref()),
+                ) else {
+                    return (
+                        false,
+                        Some(
+                            "Could not verify physical link identity on disk; rescan target before removing"
+                                .to_string(),
+                        ),
+                    );
+                };
+                paired
+            }
+            NonWakingPathStatus::UnavailableOffline { .. } => {
+                return (
+                    false,
+                    Some(
+                        "Link destination is on an offline target or stopped WSL distribution"
+                            .to_string(),
+                    ),
+                );
+            }
+            _ => {
+                return (
+                    false,
+                    Some(
+                        "Entry changed on disk since last scan; rescan target to refresh"
+                            .to_string(),
+                    ),
+                );
+            }
+        };
 
     // Recorded link_target must agree with live read_link destination.
     let recorded_link_display = entry
@@ -3447,10 +3489,7 @@ pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
         }
     };
 
-    let (Some(live_parent_id), Some(live_leaf_id)) = (
-        skill_identity::physical_entry_id_no_follow(parent_dir),
-        skill_identity::physical_entry_id_no_follow(&leaf_resolved),
-    ) else {
+    let Some(live_parent_id) = skill_identity::physical_entry_id_no_follow(parent_dir) else {
         return (
             false,
             Some(
@@ -3461,10 +3500,12 @@ pub(crate) fn evaluate_broken_link_removal_eligibility_readonly(
     };
 
     let live_parent_id_str = skill_identity::format_physical_entry_id(live_parent_id);
-    let live_leaf_id_str = skill_identity::format_physical_entry_id(live_leaf_id);
+    let live_leaf_id_str = skill_identity::format_physical_entry_id(live_leaf_obs.physical_id);
     let live_kind_str = broken_link_kind_str(live_entry_kind);
     if live_parent_id_str != stored_identity.parent_physical_id
         || live_leaf_id_str != stored_identity.leaf_physical_id
+        || !stored_identity
+            .matches_leaf_timestamp_fingerprint(Some(live_leaf_obs.leaf_fingerprint.as_str()))
         || live_kind_str != stored_identity.entry_kind
         || entry.found_path != stored_identity.found_path
         || live_link_target != stored_identity.link_target
@@ -5106,6 +5147,32 @@ fn collect_root_sharing_target_ids(
     ids
 }
 
+/// Reconcile paired pre/post-resolution leaf observations (`CODEX-SMA9M-1`)
+/// with the resolved broken link target so an in-flight replacement cannot mix
+/// a physical ID from symlink A with a target or fingerprint from symlink B.
+fn pair_broken_link_leaf_and_target(
+    obs_before: Option<skill_identity::BrokenLinkLeafObservation>,
+    obs_after: Option<skill_identity::BrokenLinkLeafObservation>,
+    resolved_target: Option<&Path>,
+) -> Option<(skill_identity::BrokenLinkLeafObservation, String)> {
+    let (before, after) = (obs_before?, obs_after?);
+    if !before.same_leaf(&after) {
+        return None;
+    }
+    let t1 = skill_identity::reconcile_broken_link_target_display(
+        resolved_target,
+        before.raw_link_target.as_deref(),
+    )?;
+    let t2 = skill_identity::reconcile_broken_link_target_display(
+        resolved_target,
+        after.raw_link_target.as_deref(),
+    )?;
+    if t1 != t2 {
+        return None;
+    }
+    Some((before, t1))
+}
+
 struct VerifiedBrokenLinkPlan {
     entry: TargetEntryRecord,
     target: DeploymentTargetRecord,
@@ -5115,6 +5182,7 @@ struct VerifiedBrokenLinkPlan {
     parent_dir: PathBuf,
     planned_parent_id: PhysicalEntryId,
     planned_leaf_id: PhysicalEntryId,
+    planned_leaf_fingerprint: String,
     planned_entry_kind: EntryKind,
     live_link_target: String,
     stored_identity: StoredBrokenLinkIdentity,
@@ -5444,73 +5512,103 @@ fn validate_broken_link_removal_plan(
 
     // Positive evidence requirement 3: following the leaf link non-waking MUST
     // return `NonWakingPathStatus::Broken` specifically (`CODEX-W8-W2-1`,
-    // `AGY-W8-W2-6`). Reject `HopLimitOrLoop`, `UnavailableOffline`, `Resolved`,
-    // `IoError`, and `MissingTail`.
-    let live_link_target = match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false)
-    {
-        NonWakingPathStatus::UnavailableOffline { reason } => {
-            return Err(AppError::invalid_input(format!(
-                "Refusing to remove '{}': link target is on a stopped WSL distro or offline root ({reason})",
-                entry_path.display()
-            )));
-        }
-        NonWakingPathStatus::Resolved { .. } => {
-            return Err(AppError::target_conflict(
-                format!(
-                    "Refusing to remove '{}': link target now resolves on disk and is no longer broken",
+    // `AGY-W8-W2-6`) while holding a consistent paired leaf observation across
+    // resolution (`CODEX-SMA9M-1`, `CODEX-SMA9M-2`). Reject `HopLimitOrLoop`,
+    // `UnavailableOffline`, `Resolved`, `IoError`, and `MissingTail`.
+    let leaf_obs_before = skill_identity::broken_link_leaf_observation_no_follow(&leaf_resolved);
+    let (planned_leaf_obs, live_link_target) =
+        match skill_identity::resolve_path_non_waking(&leaf_resolved, true, false) {
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(AppError::invalid_input(format!(
+                    "Refusing to remove '{}': link target is on a stopped WSL distro or offline root ({reason})",
                     entry_path.display()
-                ),
-                vec![TargetConflictDetail {
-                    path: entry_path.to_string_lossy().to_string(),
-                    reason: "link target now exists".to_string(),
-                }],
-            ));
-        }
-        NonWakingPathStatus::HopLimitOrLoop { .. } => {
-            return Err(AppError::target_conflict(
-                format!(
-                    "Refusing to remove '{}': symlink chain exceeded traversal limit or contains a loop and cannot be verified as dangling",
+                )));
+            }
+            NonWakingPathStatus::Resolved { .. } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Refusing to remove '{}': link target now resolves on disk and is no longer broken",
+                        entry_path.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: entry_path.to_string_lossy().to_string(),
+                        reason: "link target now exists".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Refusing to remove '{}': symlink chain exceeded traversal limit or contains a loop and cannot be verified as dangling",
+                        entry_path.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: entry_path.to_string_lossy().to_string(),
+                        reason: "hop limit exceeded or symlink loop".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::IoError(msg) => {
+                return Err(AppError::io(format!(
+                    "Could not verify link destination for '{}': {msg}",
                     entry_path.display()
-                ),
-                vec![TargetConflictDetail {
-                    path: entry_path.to_string_lossy().to_string(),
-                    reason: "hop limit exceeded or symlink loop".to_string(),
-                }],
-            ));
-        }
-        NonWakingPathStatus::IoError(msg) => {
-            return Err(AppError::io(format!(
-                "Could not verify link destination for '{}': {msg}",
-                entry_path.display()
-            )));
-        }
-        NonWakingPathStatus::MissingTail { .. } => {
-            return Err(AppError::target_conflict(
-                format!(
-                    "Refusing to remove '{}': link destination status could not be confirmed as dangling",
-                    entry_path.display()
-                ),
-                vec![TargetConflictDetail {
-                    path: entry_path.to_string_lossy().to_string(),
-                    reason: "inconclusive link destination".to_string(),
-                }],
-            ));
-        }
-        NonWakingPathStatus::Broken {
-            first_leaf_link_target,
-        } => {
-            let raw_target = match first_leaf_link_target {
-                Some(t) => t,
-                None => std::fs::read_link(&leaf_resolved).map_err(|err| {
-                    AppError::io(format!(
-                        "Could not read link destination for '{}': {err}",
-                        leaf_resolved.display()
-                    ))
-                })?,
-            };
-            ownership_classifier::clean_link_target_display(&raw_target)
-        }
-    };
+                )));
+            }
+            NonWakingPathStatus::MissingTail { .. } => {
+                return Err(AppError::target_conflict(
+                    format!(
+                        "Refusing to remove '{}': link destination status could not be confirmed as dangling",
+                        entry_path.display()
+                    ),
+                    vec![TargetConflictDetail {
+                        path: entry_path.to_string_lossy().to_string(),
+                        reason: "inconclusive link destination".to_string(),
+                    }],
+                ));
+            }
+            NonWakingPathStatus::Broken {
+                first_leaf_link_target,
+            } => {
+                let fallback_target = if first_leaf_link_target.is_none()
+                    && leaf_obs_before
+                        .as_ref()
+                        .and_then(|o| o.raw_link_target.as_ref())
+                        .is_none()
+                {
+                    Some(std::fs::read_link(&leaf_resolved).map_err(|err| {
+                        AppError::io(format!(
+                            "Could not read link destination for '{}': {err}",
+                            leaf_resolved.display()
+                        ))
+                    })?)
+                } else {
+                    None
+                };
+                let leaf_obs_after =
+                    skill_identity::broken_link_leaf_observation_no_follow(&leaf_resolved);
+                pair_broken_link_leaf_and_target(
+                    leaf_obs_before,
+                    leaf_obs_after,
+                    first_leaf_link_target
+                        .as_deref()
+                        .or(fallback_target.as_deref()),
+                )
+                .ok_or_else(|| {
+                    AppError::target_conflict(
+                        format!(
+                            "Refusing to remove '{}': could not verify stable physical identity of broken link '{}'",
+                            entry.relative_path,
+                            leaf_resolved.display()
+                        ),
+                        vec![TargetConflictDetail {
+                            path: entry_path.to_string_lossy().to_string(),
+                            reason: "leaf physical identity unavailable or changed during inspection"
+                                .to_string(),
+                        }],
+                    )
+                })?
+            }
+        };
 
     // Row-to-disk link_target binding (`CODEX-W8-W2-2`): recorded `entry.link_target`
     // MUST be present and match the current on-disk raw/cleaned link destination.
@@ -5567,26 +5665,17 @@ fn validate_broken_link_removal_plan(
             }],
         ));
     };
-    let Some(planned_leaf_id) = skill_identity::physical_entry_id_no_follow(&leaf_resolved) else {
-        return Err(AppError::target_conflict(
-            format!(
-                "Refusing to remove '{}': could not verify physical identity of broken link '{}'",
-                entry.relative_path,
-                leaf_resolved.display()
-            ),
-            vec![TargetConflictDetail {
-                path: entry_path.to_string_lossy().to_string(),
-                reason: "leaf physical identity unavailable".to_string(),
-            }],
-        ));
-    };
 
+    let planned_leaf_id = planned_leaf_obs.physical_id;
+    let planned_leaf_fingerprint = planned_leaf_obs.leaf_fingerprint;
     let live_parent_id_str = skill_identity::format_physical_entry_id(planned_parent_id);
     let live_leaf_id_str = skill_identity::format_physical_entry_id(planned_leaf_id);
     let live_kind_str = broken_link_kind_str(planned_entry_kind);
 
     if live_parent_id_str != stored_identity.parent_physical_id
         || live_leaf_id_str != stored_identity.leaf_physical_id
+        || !stored_identity
+            .matches_leaf_timestamp_fingerprint(Some(planned_leaf_fingerprint.as_str()))
         || live_kind_str != stored_identity.entry_kind
         || entry.found_path != stored_identity.found_path
         || live_link_target != stored_identity.link_target
@@ -5620,6 +5709,7 @@ fn validate_broken_link_removal_plan(
         parent_dir,
         planned_parent_id,
         planned_leaf_id,
+        planned_leaf_fingerprint,
         planned_entry_kind,
         live_link_target,
         stored_identity,
@@ -5660,16 +5750,65 @@ fn verify_quarantined_broken_link(
         ));
     }
 
-    let Some(actual_leaf) = skill_identity::physical_entry_id_no_follow(&q_resolved) else {
-        return Err("quarantined leaf identity unavailable after quarantine".to_string());
-    };
-    if actual_leaf != plan.planned_leaf_id {
+    let q_obs_before = skill_identity::broken_link_leaf_observation_no_follow(&q_resolved)
+        .ok_or_else(|| "quarantined leaf identity unavailable after quarantine".to_string())?;
+    if q_obs_before.physical_id != plan.planned_leaf_id {
         return Err("quarantined leaf identity no longer matches planned link".to_string());
     }
+    if q_obs_before.leaf_fingerprint != plan.planned_leaf_fingerprint {
+        return Err(
+            "quarantined leaf timestamp/generation fingerprint no longer matches planned link"
+                .to_string(),
+        );
+    }
 
-    let raw_target = std::fs::read_link(&q_resolved)
-        .map_err(|err| format!("failed to read quarantined link target: {err}"))?;
-    let actual_link_display = ownership_classifier::clean_link_target_display(&raw_target);
+    // Re-verify the quarantined link is STILL positively broken (relative targets
+    // resolve identically because `quarantine_path` sits in the exact same parent dir)
+    // and bracket the resolution with a second paired leaf observation (`CODEX-SMA9M-1`).
+    let first_leaf_link_target =
+        match skill_identity::resolve_path_non_waking(&q_resolved, true, false) {
+            NonWakingPathStatus::Broken {
+                first_leaf_link_target,
+            } => first_leaf_link_target,
+            NonWakingPathStatus::Resolved { .. } => {
+                return Err("link destination was restored on disk before removal".to_string());
+            }
+            NonWakingPathStatus::UnavailableOffline { reason } => {
+                return Err(format!("link destination became offline ({reason})"));
+            }
+            NonWakingPathStatus::HopLimitOrLoop { .. } => {
+                return Err("link destination exceeded hop limit or looped".to_string());
+            }
+            NonWakingPathStatus::MissingTail { .. } => {
+                return Err("link destination status became inconclusive".to_string());
+            }
+            NonWakingPathStatus::IoError(msg) => {
+                return Err(format!(
+                    "failed to re-verify quarantined link destination: {msg}"
+                ));
+            }
+        };
+
+    let fallback_target = if first_leaf_link_target.is_none()
+        && q_obs_before.raw_link_target.is_none()
+    {
+        Some(
+            std::fs::read_link(&q_resolved)
+                .map_err(|err| format!("failed to read quarantined link target: {err}"))?,
+        )
+    } else {
+        None
+    };
+    let q_obs_after = skill_identity::broken_link_leaf_observation_no_follow(&q_resolved);
+    let Some((_, actual_link_display)) = pair_broken_link_leaf_and_target(
+        Some(q_obs_before),
+        q_obs_after,
+        first_leaf_link_target
+            .as_deref()
+            .or(fallback_target.as_deref()),
+    ) else {
+        return Err("quarantined leaf identity or target changed during verification".to_string());
+    };
     if actual_link_display != plan.live_link_target {
         return Err(format!(
             "quarantined link destination changed ('{}' != '{}')",
@@ -5677,26 +5816,7 @@ fn verify_quarantined_broken_link(
         ));
     }
 
-    // Re-verify the quarantined link is STILL positively broken (relative targets
-    // resolve identically because `quarantine_path` sits in the exact same parent dir).
-    match skill_identity::resolve_path_non_waking(&q_resolved, true, false) {
-        NonWakingPathStatus::Broken { .. } => Ok(()),
-        NonWakingPathStatus::Resolved { .. } => {
-            Err("link destination was restored on disk before removal".to_string())
-        }
-        NonWakingPathStatus::UnavailableOffline { reason } => {
-            Err(format!("link destination became offline ({reason})"))
-        }
-        NonWakingPathStatus::HopLimitOrLoop { .. } => {
-            Err("link destination exceeded hop limit or looped".to_string())
-        }
-        NonWakingPathStatus::MissingTail { .. } => {
-            Err("link destination status became inconclusive".to_string())
-        }
-        NonWakingPathStatus::IoError(msg) => {
-            Err(format!("failed to re-verify quarantined link destination: {msg}"))
-        }
-    }
+    Ok(())
 }
 
 fn rollback_quarantined_entry(quarantine_path: &Path, original_path: &Path) -> Result<(), String> {
@@ -11664,18 +11784,32 @@ mod tests {
                 if entry_id == &entry.id
         )));
 
-        // Delete the dangling link, allocate a dummy file so the OS assigns a fresh
-        // file-index/inode, and recreate a NEW dangling link at the EXACT same path
-        // pointing to the EXACT same missing destination!
-        #[cfg(windows)]
-        let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
-        #[cfg(not(windows))]
-        fs::remove_file(&link_path).unwrap();
-        let dummy = claude_dir.join(".inode-bump-dummy");
-        fs::write(&dummy, b"bump").unwrap();
+        // Create the replacement dangling link at a sibling staging path WHILE
+        // the original link is still live on disk so its OS file-index/inode
+        // remains pinned and cannot be recycled (critical on Linux ext4/tmpfs
+        // under concurrent test churn), then swap it into the exact same slot
+        // pointing to the exact same missing destination (`sm-a9m`).
+        let old_leaf_id = skill_identity::physical_entry_id_for_test(&link_path)
+            .expect("original dangling link must have OS physical ID");
+        let replacement_staging = claude_dir.join(".replacement-slot-staging");
         fs::create_dir_all(&missing_dest).unwrap();
-        create_link_dir(&missing_dest, &link_path);
+        create_link_dir(&missing_dest, &replacement_staging);
         fs::remove_dir_all(&missing_dest).unwrap();
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_dir(&link_path).or_else(|_| fs::remove_file(&link_path));
+            fs::rename(&replacement_staging, &link_path).unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&replacement_staging, &link_path).unwrap();
+        }
+        let new_leaf_id = skill_identity::physical_entry_id_for_test(&link_path)
+            .expect("replacement dangling link must have OS physical ID");
+        assert_ne!(
+            new_leaf_id, old_leaf_id,
+            "staged replacement while original link was live must occupy a distinct OS physical ID"
+        );
 
         // EffectiveLoad must now emit `ScanTarget` (NOT `RemoveBrokenLink`).
         let after = crate::core::effective_load::evaluate_surface(
@@ -11712,6 +11846,614 @@ mod tests {
             fs::symlink_metadata(&link_path).is_ok(),
             "replacement link at same path/same target must remain untouched on disk"
         );
+    }
+
+    #[test]
+    fn sm_a9m_same_physical_id_mismatched_timestamp_refused_and_legacy_identity_compatible() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("sm-a9m-fp.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("reused-inode-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_reused = claude_dir.join("reused-inode-slot");
+        let link_fresh = claude_dir.join("unchanged-fresh-slot");
+        create_link_dir(&missing_dest, &link_reused);
+        create_link_dir(&missing_dest, &link_fresh);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        let entries = store.list_target_entries(Some("global:claude_code")).unwrap();
+        let reused_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "reused-inode-slot")
+            .expect("scanned reused-inode-slot")
+            .clone();
+        let fresh_entry = entries
+            .iter()
+            .find(|e| e.relative_path == "unchanged-fresh-slot")
+            .expect("scanned unchanged-fresh-slot")
+            .clone();
+
+        let stored = store
+            .get_broken_link_identity(&reused_entry.id)
+            .unwrap()
+            .expect("stored broken link identity");
+        assert!(
+            stored.leaf_timestamp_fingerprint.is_some(),
+            "scan must record rename-invariant leaf timestamp fingerprint"
+        );
+
+        // 1. Freshly scanned unchanged link with timestamp fingerprint passes full live removal
+        //    (proving `leaf_timestamp_fingerprint` survives same-parent quarantine rename).
+        let live_fresh = remove_broken_link_entry_internal(&store, &fresh_entry.id, false)
+            .expect("unchanged broken link with timestamp fingerprint must remove cleanly");
+        assert!(live_fresh.ok && live_fresh.removed_from_disk && live_fresh.db_entry_removed);
+        assert!(fs::symlink_metadata(&link_fresh).is_err());
+
+        // 2. Simulate Linux ext4/tmpfs `(dev, ino)` inode reuse: keep `parent_physical_id`,
+        //    `leaf_physical_id`, `entry_kind`, `found_path`, and `link_target` identical,
+        //    changing ONLY `leaf_timestamp_fingerprint`.
+        let mut stale_ts_identity = stored.clone();
+        stale_ts_identity.leaf_timestamp_fingerprint = Some("stale-prev-link-ts".to_string());
+        store
+            .in_write_transaction(|conn| {
+                target_registry::upsert_broken_link_identity_in_conn(
+                    conn,
+                    &reused_entry.id,
+                    &stale_ts_identity,
+                )
+            })
+            .unwrap();
+
+        let eval_after = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let eval_reused = eval_after
+            .entries
+            .iter()
+            .find(|e| e.slug == "reused-inode-slot")
+            .expect("reused-inode-slot in effective load");
+        assert!(
+            eval_reused.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                    if target_id == "global:claude_code"
+            )),
+            "same physical ID with changed leaf timestamp must advertise ScanTarget: {:?}",
+            eval_reused.remediations
+        );
+        assert!(!eval_reused.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+        )));
+
+        let inbox_list =
+            list_inbox_items_internal(&store, Some("global:claude_code"), true, true).unwrap();
+        let inbox_reused = inbox_list
+            .items
+            .iter()
+            .find(|i| i.id == reused_entry.id)
+            .expect("reused-inode-slot in inbox list");
+        assert!(
+            !inbox_reused.can_remove_broken_link,
+            "inbox eligibility must block removal when leaf timestamp fingerprint drifted"
+        );
+
+        let err_dry =
+            remove_broken_link_entry_internal(&store, &reused_entry.id, true).unwrap_err();
+        assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+        let err_live =
+            remove_broken_link_entry_internal(&store, &reused_entry.id, false).unwrap_err();
+        assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+        assert!(
+            fs::symlink_metadata(&link_reused).is_ok(),
+            "link with mismatched leaf timestamp fingerprint must stay untouched on disk"
+        );
+
+        // 3. Legacy pre-upgrade StoredBrokenLinkIdentity JSON (omitting
+        //    `leaf_timestamp_fingerprint`) must remain backward-compatible.
+        let mut legacy_identity = stored;
+        legacy_identity.leaf_timestamp_fingerprint = None;
+        let serialized_legacy = serde_json::to_string(&legacy_identity).unwrap();
+        assert!(
+            !serialized_legacy.contains("leaf_timestamp_fingerprint"),
+            "None fingerprint must omit JSON field for backward compatibility"
+        );
+        let parsed_legacy: StoredBrokenLinkIdentity =
+            serde_json::from_str(&serialized_legacy).unwrap();
+        assert_eq!(parsed_legacy.leaf_timestamp_fingerprint, None);
+
+        store
+            .in_write_transaction(|conn| {
+                target_registry::upsert_broken_link_identity_in_conn(
+                    conn,
+                    &reused_entry.id,
+                    &parsed_legacy,
+                )
+            })
+            .unwrap();
+
+        let eval_legacy = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let eval_legacy_entry = eval_legacy
+            .entries
+            .iter()
+            .find(|e| e.slug == "reused-inode-slot")
+            .expect("legacy entry in effective load");
+        assert!(eval_legacy_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. }
+                if entry_id == &reused_entry.id
+        )));
+
+        let inbox_legacy =
+            list_inbox_items_internal(&store, Some("global:claude_code"), true, true).unwrap();
+        let inbox_legacy_item = inbox_legacy
+            .items
+            .iter()
+            .find(|i| i.id == reused_entry.id)
+            .expect("legacy entry in inbox list");
+        assert!(
+            inbox_legacy_item.can_remove_broken_link,
+            "legacy pre-upgrade broken link identity must remain eligible in inbox list"
+        );
+        assert!(inbox_legacy_item.broken_link_blocked_reason.is_none());
+
+        let live_legacy = remove_broken_link_entry_internal(&store, &reused_entry.id, false)
+            .expect("legacy pre-upgrade broken link identity must remain removable");
+        assert!(live_legacy.ok && live_legacy.removed_from_disk && live_legacy.db_entry_removed);
+        assert!(fs::symlink_metadata(&link_reused).is_err());
+    }
+
+    #[test]
+    fn codex_sma9m_1_failed_or_swapped_observation_during_rescan_never_downgrades_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("codex-sma9m-1.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("sma9m1-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = claude_dir.join("rescan-race-slot");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        // Initial clean scan writes a strong identity with a live paired fingerprint.
+        let initial = scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+        assert!(initial.complete);
+        let entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "rescan-race-slot")
+            .expect("scanned broken link");
+        let strong_identity = store
+            .get_broken_link_identity(&entry.id)
+            .unwrap()
+            .expect("initial strong identity");
+        assert!(strong_identity.leaf_timestamp_fingerprint.is_some());
+
+        // A. Failed observation during rescan must mark scan incomplete, NEVER write a
+        //    legacy `None`-fingerprint identity (it prunes the stale identity instead),
+        //    withhold `RemoveBrokenLink`, and refuse both dry-run and live cleanup.
+        {
+            let _fail_obs = skill_identity::LeafObservationOverrideGuard::new(|_, _| None);
+            let rescan = scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+            assert!(
+                !rescan.complete,
+                "failed paired leaf observation during rescan must mark scan incomplete"
+            );
+        }
+        assert!(
+            store.get_broken_link_identity(&entry.id).unwrap().is_none(),
+            "failed rescan observation must prune identity rather than downgrading to legacy None fingerprint"
+        );
+
+        let eval_after_fail = crate::core::effective_load::evaluate_surface(
+            &store,
+            "claude_code",
+            &crate::core::effective_load::EffectiveLoadOptions::default(),
+        )
+        .unwrap();
+        let eval_entry = eval_after_fail
+            .entries
+            .iter()
+            .find(|e| e.slug == "rescan-race-slot")
+            .expect("entry in effective load");
+        assert!(eval_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                if target_id == "global:claude_code"
+        )));
+        assert!(!eval_entry.remediations.iter().any(|h| matches!(
+            h,
+            crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+        )));
+        let inbox_after_fail =
+            list_inbox_items_internal(&store, Some("global:claude_code"), true, true).unwrap();
+        let inbox_item = inbox_after_fail
+            .items
+            .iter()
+            .find(|i| i.id == entry.id)
+            .expect("entry in inbox");
+        assert!(!inbox_item.can_remove_broken_link);
+        assert_eq!(
+            remove_broken_link_entry_internal(&store, &entry.id, true)
+                .unwrap_err()
+                .kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert_eq!(
+            remove_broken_link_entry_internal(&store, &entry.id, false)
+                .unwrap_err()
+                .kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert!(fs::symlink_metadata(&link_path).is_ok());
+
+        // Restore strong identity via clean rescan, then inject a mid-scan replacement
+        // between pre-resolve and post-resolve observations (`obs_before != obs_after`).
+        assert!(scan_deployment_target_internal(&store, "global:claude_code").unwrap().complete);
+        assert!(store.get_broken_link_identity(&entry.id).unwrap().is_some());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let calls_clone = Arc::clone(&calls);
+            let _swap_obs = skill_identity::LeafObservationOverrideGuard::new(move |_, obs| {
+                let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+                obs.map(|mut o| {
+                    if n >= 1 {
+                        o.leaf_fingerprint = format!("{};swapped-mid-scan", o.leaf_fingerprint);
+                    }
+                    o
+                })
+            });
+            let rescan_swap = scan_deployment_target_internal(&store, "global:claude_code").unwrap();
+            assert!(
+                !rescan_swap.complete,
+                "mid-scan leaf replacement between observations must mark scan incomplete"
+            );
+        }
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "scan must bracket broken-link resolution with pre and post paired observations"
+        );
+        assert!(
+            store.get_broken_link_identity(&entry.id).unwrap().is_none(),
+            "mid-scan replacement must withhold identity rather than storing a split pair"
+        );
+        assert_eq!(
+            remove_broken_link_entry_internal(&store, &entry.id, true)
+                .unwrap_err()
+                .kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert_eq!(
+            remove_broken_link_entry_internal(&store, &entry.id, false)
+                .unwrap_err()
+                .kind,
+            crate::core::error::ErrorKind::TargetConflict
+        );
+        assert!(
+            fs::symlink_metadata(&link_path).is_ok(),
+            "replacement link must remain preserved on disk"
+        );
+    }
+
+    #[test]
+    fn codex_sma9m_2_same_id_and_same_timestamps_with_distinct_linux_fh_generation_refused() {
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("codex-sma9m-2.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("sma9m2-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = claude_dir.join("same-tick-gen-slot");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        // Scan link A with Linux `name_to_handle_at` generation A (`fh=1:...acfd182d`).
+        let fp_gen_a = "unix:m=1798052227:909885817;b=1798052227:909885817;fh=1:fd2d0000acfd182d";
+        let fp_gen_b = "unix:m=1798052227:909885817;b=1798052227:909885817;fh=1:fd2d0000a393344c";
+        {
+            let _gen_a = skill_identity::LeafObservationOverrideGuard::new(move |_, obs| {
+                obs.map(|mut o| {
+                    o.leaf_fingerprint = fp_gen_a.to_string();
+                    o
+                })
+            });
+            assert!(scan_deployment_target_internal(&store, "global:claude_code").unwrap().complete);
+        }
+        let entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "same-tick-gen-slot")
+            .expect("scanned same-tick-gen-slot");
+        assert_eq!(
+            store
+                .get_broken_link_identity(&entry.id)
+                .unwrap()
+                .unwrap()
+                .leaf_timestamp_fingerprint
+                .as_deref(),
+            Some(fp_gen_a)
+        );
+
+        // With matching generation A, all surfaces allow cleanup.
+        {
+            let _gen_a = skill_identity::LeafObservationOverrideGuard::new(move |_, obs| {
+                obs.map(|mut o| {
+                    o.leaf_fingerprint = fp_gen_a.to_string();
+                    o
+                })
+            });
+            let eval_a = crate::core::effective_load::evaluate_surface(
+                &store,
+                "claude_code",
+                &crate::core::effective_load::EffectiveLoadOptions::default(),
+            )
+            .unwrap();
+            let item_a = eval_a
+                .entries
+                .iter()
+                .find(|e| e.slug == "same-tick-gen-slot")
+                .expect("eval gen A");
+            assert!(item_a.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { entry_id, .. }
+                    if entry_id == &entry.id
+            )));
+            let dry_a = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap();
+            assert!(dry_a.ok && dry_a.dry_run);
+        }
+
+        // Now simulate same-coarse-tick ext4 inode reuse: identical `(dev, ino)`,
+        // identical `mtime`, identical `btime`, differing ONLY in `fh` generation!
+        {
+            let _gen_b = skill_identity::LeafObservationOverrideGuard::new(move |_, obs| {
+                obs.map(|mut o| {
+                    o.leaf_fingerprint = fp_gen_b.to_string();
+                    o
+                })
+            });
+
+            let eval_b = crate::core::effective_load::evaluate_surface(
+                &store,
+                "claude_code",
+                &crate::core::effective_load::EffectiveLoadOptions::default(),
+            )
+            .unwrap();
+            let item_b = eval_b
+                .entries
+                .iter()
+                .find(|e| e.slug == "same-tick-gen-slot")
+                .expect("eval gen B");
+            assert!(
+                item_b.remediations.iter().any(|h| matches!(
+                    h,
+                    crate::core::effective_load::EffectiveLoadActionHint::ScanTarget { target_id, .. }
+                        if target_id == "global:claude_code"
+                )),
+                "distinct Linux fh generation with identical ID/mtime/btime must emit ScanTarget: {:?}",
+                item_b.remediations
+            );
+            assert!(!item_b.remediations.iter().any(|h| matches!(
+                h,
+                crate::core::effective_load::EffectiveLoadActionHint::RemoveBrokenLink { .. }
+            )));
+
+            let inbox_b =
+                list_inbox_items_internal(&store, Some("global:claude_code"), true, true).unwrap();
+            let inbox_item_b = inbox_b
+                .items
+                .iter()
+                .find(|i| i.id == entry.id)
+                .expect("inbox gen B");
+            assert!(!inbox_item_b.can_remove_broken_link);
+
+            let err_dry = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap_err();
+            assert_eq!(err_dry.kind, crate::core::error::ErrorKind::TargetConflict);
+            let err_live =
+                remove_broken_link_entry_internal(&store, &entry.id, false).unwrap_err();
+            assert_eq!(err_live.kind, crate::core::error::ErrorKind::TargetConflict);
+            assert!(
+                fs::symlink_metadata(&link_path).is_ok(),
+                "replacement link with distinct fh generation must remain untouched on disk"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_sma9m_quarantine_hook_fingerprint_swap_rolls_back_and_preserves_db() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let scratch = Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("codex-sma9m-qhook.db")).unwrap();
+        let home = scratch.path().join("home");
+        let claude_dir = home.join(".claude").join("skills");
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        store
+            .upsert_deployment_target(&DeploymentTargetRecord {
+                id: "global:claude_code".to_string(),
+                kind: TargetKind::GlobalAgent,
+                agent_key: "claude_code".to_string(),
+                instance_key: None,
+                project_id: None,
+                display_name: "Claude Code".to_string(),
+                skills_dir: claude_dir.to_string_lossy().to_string(),
+                disabled_dir: None,
+                recursive_scan: false,
+                sync_mode_override: None,
+                auto_link_identical: false,
+                discovery_source: "builtin".to_string(),
+                enabled: true,
+                hidden: false,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let missing_dest = scratch.path().join("qhook-missing");
+        fs::create_dir_all(&missing_dest).unwrap();
+        let link_path = claude_dir.join("quarantine-swap-slot");
+        create_link_dir(&missing_dest, &link_path);
+        fs::remove_dir_all(&missing_dest).unwrap();
+
+        assert!(scan_deployment_target_internal(&store, "global:claude_code").unwrap().complete);
+        let entry = store
+            .list_target_entries(Some("global:claude_code"))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "quarantine-swap-slot")
+            .expect("scanned quarantine-swap-slot");
+        let stored_before = store
+            .get_broken_link_identity(&entry.id)
+            .unwrap()
+            .expect("stored identity before hook");
+
+        // Flip leaf fingerprint/generation right before quarantine (after planning
+        // already passed!), keeping physical_id and link_target identical.
+        let swapped = Arc::new(AtomicBool::new(false));
+        {
+            let swapped_obs = Arc::clone(&swapped);
+            let _obs_guard = skill_identity::LeafObservationOverrideGuard::new(move |_, obs| {
+                obs.map(|mut o| {
+                    if swapped_obs.load(Ordering::SeqCst) {
+                        o.leaf_fingerprint =
+                            format!("{};fh=1:replaced-before-quarantine", o.leaf_fingerprint);
+                    }
+                    o
+                })
+            });
+            let swapped_hook = Arc::clone(&swapped);
+            let _q_hook = on_before_broken_link_quarantine(move |_| {
+                swapped_hook.store(true, Ordering::SeqCst);
+            });
+
+            let err = remove_broken_link_entry_internal(&store, &entry.id, false).unwrap_err();
+            assert_eq!(err.kind, crate::core::error::ErrorKind::TargetConflict);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("quarantined leaf") && msg.contains("restored entry on disk"),
+                "expected quarantine mismatch + rollback message, got: {msg}"
+            );
+        }
+
+        assert!(
+            swapped.load(Ordering::SeqCst),
+            "before-quarantine hook must have fired"
+        );
+        assert!(
+            fs::symlink_metadata(&link_path).is_ok(),
+            "quarantined link must be rolled back intact to original slot"
+        );
+        let leftover_quarantine: Vec<_> = fs::read_dir(&claude_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".sm-broken-unlink-"))
+            .collect();
+        assert!(
+            leftover_quarantine.is_empty(),
+            "no orphaned quarantine entry may remain after rollback: {leftover_quarantine:?}"
+        );
+        assert!(store.get_target_entry(&entry.id).unwrap().is_some());
+        assert_eq!(
+            store.get_broken_link_identity(&entry.id).unwrap(),
+            Some(stored_before)
+        );
+
+        // Without swap, genuine unchanged link removes cleanly after rollback!
+        let cleaned = remove_broken_link_entry_internal(&store, &entry.id, false)
+            .expect("unchanged link after rollback must clean up cleanly");
+        assert!(cleaned.ok && cleaned.removed_from_disk && cleaned.db_entry_removed);
+        assert!(fs::symlink_metadata(&link_path).is_err());
+        assert!(store.get_target_entry(&entry.id).unwrap().is_none());
     }
 
     #[test]
