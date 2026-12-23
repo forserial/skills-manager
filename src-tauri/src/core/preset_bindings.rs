@@ -1939,17 +1939,16 @@ pub fn reconcile_target_presets(
     opts: TargetReconcileOptions,
 ) -> Result<TargetReconcileResult, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            // Dry-run planning must stay completely lock-free and write-free so it works
+        if opts.dry_run {
+            // Dry-run planning stays lock-free and write-free so it works
             // against read-only stores without touching `.skills-manager.lock`.
-            let _repo_lock = if !opts.dry_run {
-                Some(
-                    RepoLock::acquire_foreground("reconcile target presets")
-                        .map_err(|err| AppError::io(format!("{err:#}")))?,
-                )
-            } else {
-                None
-            };
+            return skill_identity::with_physical_path_cache(|| {
+                reconcile_target_presets_locked(store, target_id, opts, None)
+            });
+        }
+        let _repo_lock = RepoLock::acquire_foreground("reconcile target presets")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(|| {
             reconcile_target_presets_locked(store, target_id, opts, None)
         })
     })
@@ -2311,15 +2310,7 @@ pub fn reconcile_all_bound_targets(
     opts: TargetReconcileOptions,
 ) -> Result<Vec<TargetReconcileResult>, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            let _repo_lock = if !opts.dry_run {
-                Some(
-                    RepoLock::acquire_foreground("reconcile all bound targets")
-                        .map_err(|err| AppError::io(format!("{err:#}")))?,
-                )
-            } else {
-                None
-            };
+        let run_all = || {
             let bindings = list_target_preset_bindings(store, None, preset_id)?;
             let target_ids: BTreeSet<String> = bindings.into_iter().map(|b| b.target_id).collect();
 
@@ -2333,7 +2324,14 @@ pub fn reconcile_all_bound_targets(
                 )?);
             }
             Ok(results)
-        })
+        };
+
+        if opts.dry_run {
+            return skill_identity::with_physical_path_cache(run_all);
+        }
+        let _repo_lock = RepoLock::acquire_foreground("reconcile all bound targets")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(run_all)
     })
 }
 
@@ -2361,7 +2359,21 @@ pub fn unbind_preset_from_target(
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        if dry_run {
+            return skill_identity::with_physical_path_cache(|| {
+                unbind_preset_from_target_in_pass(
+                    store,
+                    target_id,
+                    preset_id,
+                    keep_deployed,
+                    allow_discard_copy_edits,
+                    dry_run,
+                )
+            });
+        }
+        let _repo_lock = RepoLock::acquire_foreground("unbind preset from target")
+            .map_err(|err| AppError::io(format!("{err:#}")))?;
+        skill_identity::with_fresh_physical_path_cache(|| {
             unbind_preset_from_target_in_pass(
                 store,
                 target_id,
@@ -2382,14 +2394,6 @@ fn unbind_preset_from_target_in_pass(
     allow_discard_copy_edits: bool,
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
-    let _repo_lock = if !dry_run {
-        Some(
-            RepoLock::acquire_foreground("unbind preset from target")
-                .map_err(|err| AppError::io(format!("{err:#}")))?,
-        )
-    } else {
-        None
-    };
     let target = store
         .get_deployment_target(target_id)
         .map_err(AppError::db)?
@@ -5239,8 +5243,52 @@ mod tests {
         )
         .unwrap();
 
-        // Seed 6 unrelated on-disk deployments on `other_target` to prove
-        // `PhysicalPathCache` deduplicates stats across all 4 undeploys + 1 deploy.
+        // Seed 6 unrelated on-disk deployments on `other_target` AND 4 resolved +
+        // 2 missing-tail deployments behind a stable aliased parent junction
+        // (`stable_alias_target`) to prove `PhysicalPathCache` deduplicates stats
+        // independently of K across all 4 live removals (`CODEX-SMD1J-4`, `AGY-SMD1J-4`).
+        let stable_real_parent = dunce::canonicalize(fx.tmp.path())
+            .unwrap()
+            .join("stable-real-parent");
+        let stable_real_skills = stable_real_parent.join("skills");
+        fs::create_dir_all(&stable_real_skills).unwrap();
+        let stable_alias_parent = dunce::canonicalize(fx.tmp.path())
+            .unwrap()
+            .join("stable-alias-parent");
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&stable_real_parent, &stable_alias_parent).is_err()
+            {
+                junction::create(&stable_real_parent, &stable_alias_parent).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&stable_real_parent, &stable_alias_parent).unwrap();
+        }
+        let stable_alias_skills = stable_alias_parent.join("skills");
+        let stable_alias_target = DeploymentTargetRecord {
+            id: "instance:codex:stable_alias".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("stable_alias".to_string()),
+            project_id: None,
+            display_name: "Stable Alias".to_string(),
+            skills_dir: stable_alias_skills.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: false,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        fx.store
+            .upsert_deployment_target(&stable_alias_target)
+            .unwrap();
+
         let mut other_paths = Vec::new();
         for idx in 0..6 {
             let sid = format!("other-sk-{idx}");
@@ -5252,7 +5300,44 @@ mod tests {
                 TargetDeployOptions::default(),
             )
             .unwrap();
-            other_paths.push(PathBuf::from(out.target_path));
+            other_paths.push(dunce::canonicalize(&out.target_path).unwrap());
+        }
+        let mut stable_alias_real_paths = Vec::new();
+        for idx in 0..4 {
+            let sid = format!("stable-alias-sk-{idx}");
+            fx.add_skill(&sid);
+            let out = target_deploy::deploy_skill_to_target(
+                &fx.store,
+                &sid,
+                &stable_alias_target.id,
+                TargetDeployOptions::default(),
+            )
+            .unwrap();
+            stable_alias_real_paths.push(dunce::canonicalize(&out.target_path).unwrap());
+        }
+        let mut stable_alias_missing_paths = Vec::new();
+        for idx in 0..2 {
+            let sid = format!("stable-alias-missing-{idx}");
+            fx.add_skill(&sid);
+            let missing_via_alias = stable_alias_skills.join(&sid);
+            let missing_resolved = stable_real_skills.join(&sid);
+            fx.store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-stable-missing-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: stable_alias_target.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: missing_via_alias.to_string_lossy().to_string(),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(1),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+            stable_alias_missing_paths.push(missing_resolved);
         }
 
         // Seed 6 `\\wsl.localhost\freehand\...` rows in BOTH `deployments` and `skill_targets`.
@@ -5326,9 +5411,17 @@ mod tests {
         for other_p in &other_paths {
             let hits = preview_probed.iter().filter(|p| *p == other_p).count();
             assert!(
-                hits <= 2,
-                "unrelated row {} should be stat'd once across all 4 undeploys + 1 deploy, got {hits}",
+                (1..=2).contains(&hits),
+                "unrelated row {} should be stat'd 1..=2 times across all 4 undeploys + 1 deploy, got {hits}",
                 other_p.display()
+            );
+        }
+        for alias_p in &stable_alias_real_paths {
+            let hits = preview_probed.iter().filter(|p| *p == alias_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "stable aliased row {} should be stat'd 1..=2 times in preview, got {hits}",
+                alias_p.display()
             );
         }
 
@@ -5390,9 +5483,25 @@ mod tests {
         for other_p in &other_paths {
             let hits = live_probed.iter().filter(|p| *p == other_p).count();
             assert!(
-                hits <= 2,
-                "live reconcile must not re-stat unrelated {} per skill, got {hits}",
+                (1..=2).contains(&hits),
+                "live reconcile must stat unrelated {} 1..=2 times (independent of K=4), got {hits}",
                 other_p.display()
+            );
+        }
+        for alias_p in &stable_alias_real_paths {
+            let hits = live_probed.iter().filter(|p| *p == alias_p).count();
+            assert!(
+                (1..=2).contains(&hits),
+                "live reconcile must keep stable aliased {} cached across K=4 removals (1..=2 hits), got {hits}",
+                alias_p.display()
+            );
+        }
+        for miss_p in &stable_alias_missing_paths {
+            let hits = live_probed.iter().filter(|p| *p == miss_p).count();
+            assert!(
+                hits == 1,
+                "live reconcile must keep stable aliased missing-tail {} cached across K=4 removals (1 hit), got {hits}",
+                miss_p.display()
             );
         }
     }

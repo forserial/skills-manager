@@ -833,9 +833,13 @@ pub(crate) fn execute_presets_bind(
     dry_run: bool,
 ) -> Result<Vec<PresetBindItemReport>> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        if dry_run {
+            skill_identity::with_physical_path_cache(|| {
+                execute_presets_bind_in_pass(store, preset_ref, target_refs, sync, dry_run)
+            })
+        } else {
             execute_presets_bind_in_pass(store, preset_ref, target_refs, sync, dry_run)
-        })
+        }
     })
 }
 
@@ -1032,7 +1036,18 @@ pub(crate) fn execute_presets_unbind(
     dry_run: bool,
 ) -> Result<Vec<UnbindPresetResult>> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        if dry_run {
+            skill_identity::with_physical_path_cache(|| {
+                execute_presets_unbind_in_pass(
+                    store,
+                    preset_ref,
+                    target_refs,
+                    keep_deployed,
+                    allow_discard_copy_edits,
+                    dry_run,
+                )
+            })
+        } else {
             execute_presets_unbind_in_pass(
                 store,
                 preset_ref,
@@ -1041,7 +1056,7 @@ pub(crate) fn execute_presets_unbind(
                 allow_discard_copy_edits,
                 dry_run,
             )
-        })
+        }
     })
 }
 
@@ -1128,7 +1143,19 @@ pub(crate) fn execute_presets_exclude(
     dry_run: bool,
 ) -> Result<Vec<PresetExclusionItemReport>> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        if dry_run {
+            skill_identity::with_physical_path_cache(|| {
+                execute_presets_exclude_in_pass(
+                    store,
+                    skill_ref,
+                    target_refs,
+                    excluded,
+                    reason,
+                    sync,
+                    dry_run,
+                )
+            })
+        } else {
             execute_presets_exclude_in_pass(
                 store,
                 skill_ref,
@@ -1138,7 +1165,7 @@ pub(crate) fn execute_presets_exclude(
                 sync,
                 dry_run,
             )
-        })
+        }
     })
 }
 
@@ -1392,7 +1419,23 @@ pub(crate) fn execute_presets_sync(
     dry_run: bool,
 ) -> Result<PresetSyncReport> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        // Share one read-only physical cache across `--impact --dry-run`; in
+        // live mode never share pre-lock impact preview observations with
+        // locked reconcile (`CODEX-SMD1J-1`).
+        if dry_run {
+            skill_identity::with_physical_path_cache(|| {
+                execute_presets_sync_in_pass(
+                    store,
+                    target_refs,
+                    preset_ref,
+                    all,
+                    prune_extras,
+                    allow_discard_copy_edits,
+                    impact,
+                    dry_run,
+                )
+            })
+        } else {
             execute_presets_sync_in_pass(
                 store,
                 target_refs,
@@ -1403,7 +1446,7 @@ pub(crate) fn execute_presets_sync(
                 impact,
                 dry_run,
             )
-        })
+        }
     })
 }
 
@@ -1627,7 +1670,19 @@ pub(crate) fn execute_preset_deploy_to_resolved_targets(
     fallback_agents: Option<(serde_json::Value, bool)>,
 ) -> Result<PresetTargetDeployReport> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
+        if dry_run {
+            skill_identity::with_physical_path_cache(|| {
+                execute_preset_deploy_to_resolved_targets_in_pass(
+                    store,
+                    preset,
+                    skill_ids,
+                    targets,
+                    deploy,
+                    dry_run,
+                    fallback_agents,
+                )
+            })
+        } else {
             execute_preset_deploy_to_resolved_targets_in_pass(
                 store,
                 preset,
@@ -1637,7 +1692,7 @@ pub(crate) fn execute_preset_deploy_to_resolved_targets(
                 dry_run,
                 fallback_agents,
             )
-        })
+        }
     })
 }
 
@@ -1799,16 +1854,14 @@ pub(crate) fn run_preset_deploy_to_targets(
     json: bool,
 ) -> Result<()> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            let preset = resolve_preset_ref(store, preset_ref)?;
-            let skill_ids =
-                preset_composition::resolve_preset_effective_skills(store, &preset.id)
-                    .map_err(map_err)?;
-            let targets = resolve_target_refs(store, target_refs, deploy)?;
-            run_preset_deploy_to_resolved_targets(
-                store, &preset, &skill_ids, targets, deploy, dry_run, None, json,
-            )
-        })
+        let preset = resolve_preset_ref(store, preset_ref)?;
+        let skill_ids =
+            preset_composition::resolve_preset_effective_skills(store, &preset.id)
+                .map_err(map_err)?;
+        let targets = resolve_target_refs(store, target_refs, deploy)?;
+        run_preset_deploy_to_resolved_targets(
+            store, &preset, &skill_ids, targets, deploy, dry_run, None, json,
+        )
     })
 }
 

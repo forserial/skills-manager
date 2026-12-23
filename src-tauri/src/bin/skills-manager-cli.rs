@@ -3934,15 +3934,13 @@ fn run_skill_target_deployment(
     opts: TargetDeployOptions,
 ) -> anyhow::Result<SkillTargetDeploymentReport> {
     app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
-        app_lib::core::skill_identity::with_physical_path_cache(|| {
-            run_skill_target_deployment_in_pass(
-                store,
-                references,
-                requested_agents,
-                requested_targets,
-                opts,
-            )
-        })
+        run_skill_target_deployment_in_pass(
+            store,
+            references,
+            requested_agents,
+            requested_targets,
+            opts,
+        )
     })
 }
 
@@ -4798,15 +4796,13 @@ fn run_skill_target_undeploy(
     opts: TargetUndeployOptions,
 ) -> anyhow::Result<SkillTargetUndeployReport> {
     app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
-        app_lib::core::skill_identity::with_physical_path_cache(|| {
-            run_skill_target_undeploy_in_pass(
-                store,
-                references,
-                requested_agents,
-                requested_targets,
-                opts,
-            )
-        })
+        run_skill_target_undeploy_in_pass(
+            store,
+            references,
+            requested_agents,
+            requested_targets,
+            opts,
+        )
     })
 }
 
@@ -7207,17 +7203,15 @@ fn run_preset_mixed_target_and_agent_deployment(
     json: bool,
 ) -> anyhow::Result<()> {
     app_lib::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
-        app_lib::core::skill_identity::with_physical_path_cache(|| {
-            run_preset_mixed_target_and_agent_deployment_in_pass(
-                store,
-                reference,
-                requested_agents,
-                requested_targets,
-                deploy,
-                dry_run,
-                json,
-            )
-        })
+        run_preset_mixed_target_and_agent_deployment_in_pass(
+            store,
+            reference,
+            requested_agents,
+            requested_targets,
+            deploy,
+            dry_run,
+            json,
+        )
     })
 }
 
@@ -10747,6 +10741,16 @@ mod project_tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let _runtime_guard = CliRuntimeOverrideGuard::acquire();
+        // Install the fake stopped WSL probe runner BEFORE registering targets
+        // or deploying seed skills so binary tests (`!cfg(test)` lib) can never
+        // invoke real `wsl.exe` or touch live user shares (`CODEX-SMD1J-5`).
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            WslRunningProbeResult::Confirmed(Vec::new())
+        }));
+
         let scratch = tempfile::tempdir().unwrap();
         let base = scratch.path().join("base");
         let home = scratch.path().join("home");
@@ -10956,12 +10960,13 @@ mod project_tests {
                 .unwrap();
         }
 
-        let probe_calls = Arc::new(AtomicUsize::new(0));
-        let calls_ref = Arc::clone(&probe_calls);
-        let _runner = hermes_profiles::scoped_wsl_probe_runner_override(Arc::new(move || {
-            calls_ref.fetch_add(1, Ordering::SeqCst);
-            WslRunningProbeResult::Confirmed(Vec::new())
-        }));
+        // Verify setup phase used our fake runner (not production `wsl.exe`) and
+        // reset the counter before measuring the 3 CLI phases (`CODEX-SMD1J-5`).
+        let setup_calls = probe_calls.swap(0, Ordering::SeqCst);
+        assert!(
+            setup_calls >= 1,
+            "setup phase with registered WSL targets must exercise the scoped fake runner"
+        );
 
         // (1) `presets sync --target global:cli_sync_local --impact --dry-run`
         //     runs BOTH `preview_target_reconcile_impact` AND `reconcile_target_presets(dry_run=true)`

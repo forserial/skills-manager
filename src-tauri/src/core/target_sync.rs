@@ -22,6 +22,7 @@ use crate::core::baseline::{
     BaselineFile, CommittedRefPin, DeploymentTreeData, IgnoreFile,
 };
 use crate::core::change_notes::MAX_NOTE_CHARS;
+use crate::core::skill_identity;
 use crate::core::skill_store::{SkillRecord, SkillStore};
 use crate::core::skill_update_merge::exposure::{
     ensure_replacement_keeps_local_only, ensure_update_keeps_local_only, CheckFiles, Written,
@@ -895,7 +896,9 @@ pub fn classify_deployment_sync_records(
     target: &DeploymentTargetRecord,
     skill: &SkillRecord,
 ) -> Result<DeploymentSyncStatus> {
-    Ok(observe_and_classify(deployment, target, skill)?.status)
+    hermes_profiles::with_wsl_probe_pass(|| {
+        Ok(observe_and_classify(deployment, target, skill)?.status)
+    })
 }
 
 /// Authoritative eligibility check for converting a tracked copy deployment into
@@ -1351,6 +1354,7 @@ pub fn pull_from_target(
     dry_run: bool,
 ) -> Result<TargetSyncOutcome> {
     hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
         pull_from_target_in_pass(store, deployment_id, force, dry_run)
     })
 }
@@ -1686,6 +1690,7 @@ pub fn push_to_target(
     dry_run: bool,
 ) -> Result<TargetSyncOutcome> {
     hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
         push_to_target_in_pass(store, deployment_id, force, dry_run)
     })
 }
@@ -1991,6 +1996,7 @@ pub fn merge_with_target(
     dry_run: bool,
 ) -> Result<TargetMergeOutcome> {
     hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
         merge_with_target_with_options(
             store,
             deployment_id,
@@ -2498,6 +2504,7 @@ pub fn convert_copy_to_symlink(
     dry_run: bool,
 ) -> Result<ConvertToSymlinkResult> {
     hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
         convert_copy_to_symlink_in_pass(store, deployment_id, dry_run)
     })
 }
@@ -2694,6 +2701,7 @@ pub fn link_identical_for_target(
     dry_run: bool,
 ) -> Result<LinkIdenticalReport> {
     hermes_profiles::with_wsl_probe_pass(|| {
+        let _clear_cache = (!dry_run).then_some(skill_identity::ClearPhysicalPathCacheOnDrop);
         link_identical_for_target_in_pass(store, target_id, dry_run)
     })
 }

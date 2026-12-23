@@ -2693,6 +2693,24 @@ pub fn import_project_skill_to_center_internal(
     agent: String,
     force: bool,
 ) -> Result<ProjectImportResult, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        import_project_skill_to_center_internal_in_pass(
+            store,
+            project_id,
+            skill_relative_path,
+            agent,
+            force,
+        )
+    })
+}
+
+fn import_project_skill_to_center_internal_in_pass(
+    store: &SkillStore,
+    project_id: String,
+    skill_relative_path: String,
+    agent: String,
+    force: bool,
+) -> Result<ProjectImportResult, AppError> {
     // The CLI and the app can write the library at the same time, so the
     // destination is resolved and authorized under the lock: a plan made
     // before it could miss a same-named skill another writer just installed
@@ -3602,6 +3620,17 @@ pub fn plan_project_deploy(
     skill_ids: &[String],
     agents: &[String],
 ) -> Result<Vec<ProjectDeployTarget>, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        plan_project_deploy_in_pass(store, project_id, skill_ids, agents)
+    })
+}
+
+fn plan_project_deploy_in_pass(
+    store: &SkillStore,
+    project_id: &str,
+    skill_ids: &[String],
+    agents: &[String],
+) -> Result<Vec<ProjectDeployTarget>, AppError> {
     let project = get_project_record(store, project_id)?;
     ensure_workspace_path_exists(&project)?;
     if agents.is_empty() {
@@ -4055,6 +4084,17 @@ fn unsafe_removal_reason(sync_status: &str) -> String {
 /// are disabled or uninstalled are accepted, so stale copies can be cleaned.
 /// Copies that match no library skill (`project_only`) are never listed.
 pub fn plan_project_undeploy(
+    store: &SkillStore,
+    project_id: &str,
+    skill_ids: &[String],
+    agents: &[String],
+) -> Result<Vec<ProjectRemovalTarget>, AppError> {
+    target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        plan_project_undeploy_in_pass(store, project_id, skill_ids, agents)
+    })
+}
+
+fn plan_project_undeploy_in_pass(
     store: &SkillStore,
     project_id: &str,
     skill_ids: &[String],

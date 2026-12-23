@@ -1444,10 +1444,12 @@ pub fn discover_and_register_hermes_profiles_with_policy(
     store: &SkillStore,
     local_only: bool,
 ) -> Result<Vec<DeploymentTargetRecord>> {
-    let Some(hermes_root) = resolve_hermes_home_root_with_policy(store, local_only) else {
-        return Ok(Vec::new());
-    };
-    discover_and_register_hermes_profiles_at_with_policy(store, &hermes_root, local_only)
+    with_wsl_probe_pass(|| {
+        let Some(hermes_root) = resolve_hermes_home_root_with_policy(store, local_only) else {
+            return Ok(Vec::new());
+        };
+        discover_and_register_hermes_profiles_at_with_policy(store, &hermes_root, local_only)
+    })
 }
 
 /// Build preview records for Hermes named profiles without writing to SQLite
@@ -1457,6 +1459,15 @@ pub fn preview_hermes_profiles(store: &SkillStore) -> Result<Vec<DeploymentTarge
 }
 
 pub fn preview_hermes_profiles_with_policy(
+    store: &SkillStore,
+    local_only: bool,
+) -> Result<Vec<DeploymentTargetRecord>> {
+    with_wsl_probe_pass(|| {
+        preview_hermes_profiles_with_policy_in_pass(store, local_only)
+    })
+}
+
+fn preview_hermes_profiles_with_policy_in_pass(
     store: &SkillStore,
     local_only: bool,
 ) -> Result<Vec<DeploymentTargetRecord>> {

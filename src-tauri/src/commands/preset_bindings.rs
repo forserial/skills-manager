@@ -14,7 +14,6 @@ use crate::core::{
         TargetPresetExclusionRecord, TargetReconcileImpactPreview, TargetReconcileOptions,
         TargetReconcileResult, UnbindPresetResult,
     },
-    skill_identity,
     skill_store::SkillStore,
     target_registry::hermes_profiles,
 };
@@ -77,19 +76,17 @@ pub(crate) fn bind_preset_to_target_blocking(
     reconcile_now: bool,
 ) -> Result<BindPresetToTargetResponse, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            let binding = preset_bindings::bind_preset_to_target(store, target_id, preset_id)?;
-            let reconcile = if reconcile_now {
-                Some(preset_bindings::reconcile_target_presets(
-                    store,
-                    target_id,
-                    TargetReconcileOptions::default(),
-                )?)
-            } else {
-                None
-            };
-            Ok(BindPresetToTargetResponse { binding, reconcile })
-        })
+        let binding = preset_bindings::bind_preset_to_target(store, target_id, preset_id)?;
+        let reconcile = if reconcile_now {
+            Some(preset_bindings::reconcile_target_presets(
+                store,
+                target_id,
+                TargetReconcileOptions::default(),
+            )?)
+        } else {
+            None
+        };
+        Ok(BindPresetToTargetResponse { binding, reconcile })
     })
 }
 
@@ -102,19 +99,17 @@ pub(crate) fn unbind_preset_from_target_blocking(
     dry_run: bool,
 ) -> Result<UnbindPresetResult, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            // Match CLI smart-unbind default (`false`: undeploy exclusive skills while
-            // preserving shared skills unless `keep_deployed: Some(true)` is requested,
-            // `CODEX-W9-W2-12`).
-            preset_bindings::unbind_preset_from_target(
-                store,
-                target_id,
-                preset_id,
-                keep_deployed.unwrap_or(false),
-                allow_discard_copy_edits,
-                dry_run,
-            )
-        })
+        // Match CLI smart-unbind default (`false`: undeploy exclusive skills while
+        // preserving shared skills unless `keep_deployed: Some(true)` is requested,
+        // `CODEX-W9-W2-12`).
+        preset_bindings::unbind_preset_from_target(
+            store,
+            target_id,
+            preset_id,
+            keep_deployed.unwrap_or(false),
+            allow_discard_copy_edits,
+            dry_run,
+        )
     })
 }
 
@@ -127,25 +122,21 @@ pub(crate) fn set_target_skill_exclusion_blocking(
     reconcile_now: bool,
 ) -> Result<SetTargetSkillExclusionResponse, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            preset_bindings::set_target_skill_exclusion(
-                store, target_id, skill_id, excluded, reason,
-            )?;
-            let reconcile = if reconcile_now {
-                Some(preset_bindings::reconcile_target_presets(
-                    store,
-                    target_id,
-                    TargetReconcileOptions::default(),
-                )?)
-            } else {
-                None
-            };
-            Ok(SetTargetSkillExclusionResponse {
-                target_id: target_id.to_string(),
-                skill_id: skill_id.to_string(),
-                excluded,
-                reconcile,
-            })
+        preset_bindings::set_target_skill_exclusion(store, target_id, skill_id, excluded, reason)?;
+        let reconcile = if reconcile_now {
+            Some(preset_bindings::reconcile_target_presets(
+                store,
+                target_id,
+                TargetReconcileOptions::default(),
+            )?)
+        } else {
+            None
+        };
+        Ok(SetTargetSkillExclusionResponse {
+            target_id: target_id.to_string(),
+            skill_id: skill_id.to_string(),
+            excluded,
+            reconcile,
         })
     })
 }
@@ -157,14 +148,12 @@ pub(crate) fn preview_target_preset_reconcile_blocking(
     include_surface_impact: bool,
 ) -> Result<TargetReconcileImpactPreview, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            preset_bindings::preview_target_reconcile_impact_with_options(
-                store,
-                target_id,
-                prune_extras,
-                include_surface_impact,
-            )
-        })
+        preset_bindings::preview_target_reconcile_impact_with_options(
+            store,
+            target_id,
+            prune_extras,
+            include_surface_impact,
+        )
     })
 }
 

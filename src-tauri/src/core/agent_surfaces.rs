@@ -444,6 +444,15 @@ pub fn list_agent_surfaces(
     store: &SkillStore,
     include_hidden: bool,
 ) -> Result<Vec<AgentSurfaceSpec>> {
+    crate::core::target_registry::hermes_profiles::with_wsl_probe_pass(|| {
+        list_agent_surfaces_in_pass(store, include_hidden)
+    })
+}
+
+fn list_agent_surfaces_in_pass(
+    store: &SkillStore,
+    include_hidden: bool,
+) -> Result<Vec<AgentSurfaceSpec>> {
     let home = effective_home_dir();
     let all_targets = store.list_deployment_targets()?;
     let target_by_id: HashMap<&str, &DeploymentTargetRecord> = all_targets

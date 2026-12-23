@@ -59,10 +59,8 @@ pub fn deploy_skill_to_target_internal(
     opts: TargetDeployOptions,
 ) -> Result<TargetDeployOutcome, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            mute_target_root_if_live(store, target_id, opts.dry_run);
-            target_deploy::deploy_skill_to_target(store, skill_id, target_id, opts)
-        })
+        mute_target_root_if_live(store, target_id, opts.dry_run);
+        target_deploy::deploy_skill_to_target(store, skill_id, target_id, opts)
     })
 }
 
@@ -73,10 +71,8 @@ pub fn undeploy_skill_from_target_internal(
     opts: TargetUndeployOptions,
 ) -> Result<TargetUndeployOutcome, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            mute_target_root_if_live(store, target_id, opts.dry_run);
-            target_deploy::undeploy_skill_from_target(store, skill_id, target_id, opts)
-        })
+        mute_target_root_if_live(store, target_id, opts.dry_run);
+        target_deploy::undeploy_skill_from_target(store, skill_id, target_id, opts)
     })
 }
 
@@ -87,10 +83,8 @@ pub fn batch_deploy_to_target_internal(
     opts: TargetDeployOptions,
 ) -> Result<BatchTargetDeployOutcome, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            mute_target_root_if_live(store, target_id, opts.dry_run);
-            target_deploy::batch_deploy_to_target(store, skill_ids, target_id, opts)
-        })
+        mute_target_root_if_live(store, target_id, opts.dry_run);
+        target_deploy::batch_deploy_to_target(store, skill_ids, target_id, opts)
     })
 }
 
@@ -154,17 +148,15 @@ pub fn relink_tracked_deployment_internal(
     expect_broken_link: Option<bool>,
 ) -> Result<TargetDeployOutcome, AppError> {
     hermes_profiles::with_wsl_probe_pass(|| {
-        skill_identity::with_physical_path_cache(|| {
-            if let Ok(Some(dep)) = store.get_deployment(deployment_id) {
-                mute_target_root_if_live(store, &dep.target_id, false);
-            }
-            target_deploy::relink_tracked_deployment(
-                store,
-                deployment_id,
-                expected_link_target,
-                expect_broken_link,
-            )
-        })
+        if let Ok(Some(dep)) = store.get_deployment(deployment_id) {
+            mute_target_root_if_live(store, &dep.target_id, false);
+        }
+        target_deploy::relink_tracked_deployment(
+            store,
+            deployment_id,
+            expected_link_target,
+            expect_broken_link,
+        )
     })
 }
 

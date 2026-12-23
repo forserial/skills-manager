@@ -3746,6 +3746,18 @@ pub fn adopt_target_entry_internal(
     prefer_link: Option<bool>,
     dry_run: bool,
 ) -> Result<AdoptResultDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        adopt_target_entry_internal_in_pass(store, entry_id, name_override, prefer_link, dry_run)
+    })
+}
+
+fn adopt_target_entry_internal_in_pass(
+    store: &SkillStore,
+    entry_id: &str,
+    name_override: Option<String>,
+    prefer_link: Option<bool>,
+    dry_run: bool,
+) -> Result<AdoptResultDto, AppError> {
     let initial_entry = store
         .get_target_entry(entry_id)
         .map_err(AppError::db)?
@@ -4184,6 +4196,15 @@ pub fn adopt_target_entry_internal(
 /// `push_to_target(id, force=true)` (which stamps `deployed_tree_oid`) to
 /// reconcile the matched library skill and target directory.
 pub fn bind_diverged_inbox_entry_as_copy_internal(
+    store: &SkillStore,
+    entry_id: &str,
+) -> Result<target_sync::DeploymentSyncStatus, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        bind_diverged_inbox_entry_as_copy_internal_in_pass(store, entry_id)
+    })
+}
+
+fn bind_diverged_inbox_entry_as_copy_internal_in_pass(
     store: &SkillStore,
     entry_id: &str,
 ) -> Result<target_sync::DeploymentSyncStatus, AppError> {
@@ -4951,6 +4972,16 @@ pub(crate) fn inspect_deployment_pointers_readonly(
 /// only where `skill_targets.target_path` matches the reconciled deployment's
 /// `target_path`, inside a CAS-fenced SQLite write transaction.
 pub fn reconcile_global_deployment_pointers_internal(
+    store: &SkillStore,
+    target_id_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<PointerReconcileReportDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        reconcile_global_deployment_pointers_internal_in_pass(store, target_id_filter, dry_run)
+    })
+}
+
+fn reconcile_global_deployment_pointers_internal_in_pass(
     store: &SkillStore,
     target_id_filter: Option<&str>,
     dry_run: bool,
@@ -5808,8 +5839,20 @@ pub fn remove_broken_link_entry_internal(
     entry_id: &str,
     dry_run: bool,
 ) -> Result<RemoveBrokenLinkOutcomeDto, AppError> {
+    hermes_profiles::with_wsl_probe_pass(|| {
+        remove_broken_link_entry_internal_in_pass(store, entry_id, dry_run)
+    })
+}
+
+fn remove_broken_link_entry_internal_in_pass(
+    store: &SkillStore,
+    entry_id: &str,
+    dry_run: bool,
+) -> Result<RemoveBrokenLinkOutcomeDto, AppError> {
     if dry_run {
-        let plan = validate_broken_link_removal_plan(store, entry_id)?;
+        let plan = skill_identity::with_physical_path_cache(|| {
+            validate_broken_link_removal_plan(store, entry_id)
+        })?;
         return Ok(RemoveBrokenLinkOutcomeDto {
             ok: true,
             dry_run: true,
@@ -5854,15 +5897,18 @@ pub fn remove_broken_link_entry_internal(
             )
             .map_err(|err| AppError::io(format!("{err:#}")))?;
 
-            let plan = validate_broken_link_removal_plan(store, entry_id)?;
-            let reload_snap = store
-                .snapshot_deployment_targets_with_epochs(&plan.target.id)
-                .map_err(AppError::db)?;
-            let reload_ids = collect_root_sharing_target_ids(
-                &reload_snap.tool_settings,
-                &plan.target,
-                &reload_snap.all_targets_with_epochs,
-            );
+            let (plan, reload_ids) = skill_identity::with_fresh_physical_path_cache(|| {
+                let plan = validate_broken_link_removal_plan(store, entry_id)?;
+                let reload_snap = store
+                    .snapshot_deployment_targets_with_epochs(&plan.target.id)
+                    .map_err(AppError::db)?;
+                let reload_ids = collect_root_sharing_target_ids(
+                    &reload_snap.tool_settings,
+                    &plan.target,
+                    &reload_snap.all_targets_with_epochs,
+                );
+                Ok::<_, AppError>((plan, reload_ids))
+            })?;
             let held: HashSet<&str> = lock_ids.iter().map(String::as_str).collect();
             if reload_ids.iter().all(|id| held.contains(id.as_str())) {
                 acquired = Some((lock, plan));
@@ -12045,6 +12091,187 @@ mod tests {
         assert_eq!(
             reason_after.as_deref(),
             Some("Could not verify deployment ownership; refresh and retry")
+        );
+    }
+
+    #[test]
+    fn remove_broken_link_and_bind_diverged_invoke_wsl_probe_at_most_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let scratch = central_repo::Scratch::new();
+        let store = SkillStore::new(&scratch.path().join("skills.db")).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let running_mode = Arc::new(std::sync::Mutex::new(
+            hermes_profiles::WslRunningProbeResult::Confirmed(Vec::new()),
+        ));
+        let calls_ref = Arc::clone(&probe_calls);
+        let mode_ref = Arc::clone(&running_mode);
+        let _runner = hermes_profiles::scoped_test_wsl_probe_runner(Arc::new(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            mode_ref.lock().unwrap().clone()
+        }));
+
+        // (1) Local target with a broken link + multiple WSL deployment rows in store.
+        let local_root = scratch.path().join("broken-link-root");
+        fs::create_dir_all(&local_root).unwrap();
+        let local_target = DeploymentTargetRecord {
+            id: "instance:codex:broken-wsl-probe".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "codex".to_string(),
+            instance_key: Some("broken-wsl-probe".to_string()),
+            project_id: None,
+            display_name: "Broken WSL Probe".to_string(),
+            skills_dir: local_root.to_string_lossy().to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let wsl_target = DeploymentTargetRecord {
+            id: "instance:hermes:wsl:freehand".to_string(),
+            kind: TargetKind::AgentInstance,
+            agent_key: "hermes".to_string(),
+            instance_key: Some("wsl:freehand".to_string()),
+            project_id: None,
+            display_name: "Hermes (WSL freehand)".to_string(),
+            skills_dir: r"\\wsl.localhost\freehand\home\u\.hermes\skills".to_string(),
+            disabled_dir: None,
+            recursive_scan: true,
+            sync_mode_override: Some("copy".to_string()),
+            auto_link_identical: false,
+            discovery_source: "wsl_manual".to_string(),
+            enabled: true,
+            hidden: false,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_deployment_target(&local_target).unwrap();
+        store.upsert_deployment_target(&wsl_target).unwrap();
+
+        for idx in 0..4 {
+            let sid = format!("wsl-dep-broken-{idx}");
+            store
+                .insert_skill(&SkillRecord {
+                    id: sid.clone(),
+                    name: sid.clone(),
+                    description: None,
+                    source_type: "local".to_string(),
+                    source_ref: None,
+                    source_ref_resolved: None,
+                    source_subpath: None,
+                    source_branch: None,
+                    source_revision: None,
+                    remote_revision: None,
+                    central_path: central_repo::skills_dir()
+                        .join(&sid)
+                        .to_string_lossy()
+                        .to_string(),
+                    content_hash: None,
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                    status: "ok".to_string(),
+                    update_status: "local_only".to_string(),
+                    last_checked_at: None,
+                    last_check_error: None,
+                })
+                .unwrap();
+            store
+                .upsert_deployment(&DeploymentRecord {
+                    id: format!("dep-wsl-broken-{idx}"),
+                    skill_id: sid.clone(),
+                    target_id: wsl_target.id.clone(),
+                    relative_path: sid.clone(),
+                    target_path: format!(
+                        r"\\wsl.localhost\freehand\home\u\.hermes\skills\{sid}"
+                    ),
+                    mode: "copy".to_string(),
+                    enabled: true,
+                    status: "ok".to_string(),
+                    synced_at: Some(now),
+                    last_error: None,
+                    source_hash: None,
+                    deployed_tree_oid: None,
+                })
+                .unwrap();
+        }
+
+        let gone = scratch.path().join("gone-for-wsl-probe");
+        fs::create_dir_all(&gone).unwrap();
+        let link_slot = local_root.join("dangling-wsl-probe");
+        create_link_dir(&gone, &link_slot);
+        fs::remove_dir_all(&gone).unwrap();
+        scan_deployment_target_internal(&store, &local_target.id).unwrap();
+        let entry = store
+            .list_target_entries(Some(&local_target.id))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.relative_path == "dangling-wsl-probe")
+            .expect("scanned broken link");
+
+        probe_calls.store(0, Ordering::SeqCst);
+        let dry1 = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap();
+        assert!(dry1.ok && dry1.dry_run);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "remove_broken_link_entry_internal must invoke WSL probe at most once"
+        );
+        let dry2 = remove_broken_link_entry_internal(&store, &entry.id, true).unwrap();
+        assert!(dry2.ok && dry2.dry_run);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "second remove_broken_link_entry_internal must re-probe fresh"
+        );
+
+        // (2) Two running-path checks inside `bind_diverged_inbox_entry_as_copy_internal`
+        //     under a fake running distro, exiting cleanly BEFORE any real UNC access
+        //     because the synthetic entry is not `LibraryDiverged` (`CODEX-SMD1J-3`).
+        *running_mode.lock().unwrap() =
+            hermes_profiles::WslRunningProbeResult::Confirmed(vec!["freehand".to_string()]);
+        let wsl_entry = TargetEntryRecord {
+            id: "entry-wsl-running-early-exit".to_string(),
+            target_id: wsl_target.id.clone(),
+            relative_path: "demo".to_string(),
+            found_path: r"\\wsl.localhost\freehand\home\u\.hermes\skills\demo".to_string(),
+            frontmatter_name: Some("demo".to_string()),
+            fingerprint: None,
+            ownership_class: OwnershipClass::AgentAuthored,
+            matched_skill_id: None,
+            user_disposition: UserDisposition::Inbox,
+            owner_hint: None,
+            link_target: None,
+            first_seen_at: now,
+            last_seen_at: now,
+        };
+        store.upsert_target_entry(&wsl_entry).unwrap();
+
+        let fs_log = skill_identity::FsAccessLogGuard::start();
+        probe_calls.store(0, Ordering::SeqCst);
+        assert!(bind_diverged_inbox_entry_as_copy_internal(&store, &wsl_entry.id).is_err());
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "bind_diverged_inbox_entry_as_copy_internal must share one WSL probe across both running-path checks"
+        );
+        assert!(bind_diverged_inbox_entry_as_copy_internal(&store, &wsl_entry.id).is_err());
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "second bind_diverged_inbox_entry_as_copy_internal must re-probe fresh"
+        );
+        assert!(
+            fs_log.snapshot().is_empty(),
+            "safe early exit must issue 0 real UNC filesystem calls"
         );
     }
 }
